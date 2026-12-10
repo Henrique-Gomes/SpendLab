@@ -1,0 +1,17 @@
+schema: spec-driven
+
+# Project context: constraints an agent cannot infer from the code alone.
+context: |
+  SpendLab is one Next.js app plus Postgres. Simulation and optimization are
+  synchronous HTTP calls; no worker, queue, Run table, retries, or dataset snapshots.
+  The policy editor is a fixed form; no generic condition/rule builder.
+  Labels (expectedAction, riskType, riskScore) never enter PolicyContext or the evaluator.
+  Preserve the deterministic seed and documented demo numbers.
+  Verify specs with `openspec validate --all`; code with `npm run verify`.
+
+# Per-artifact rules for spec deltas and main specs.
+rules:
+  specs:
+    - Write requirements as observable behavior with at least one WHEN/THEN scenario.
+    - Never specify async runs, workers, queues, or dataset snapshots.
+    - Use the current code and seed numbers, not historical docs.

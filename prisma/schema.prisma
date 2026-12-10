@@ -1,0 +1,178 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Department {
+  id        String     @id
+  name      String
+  employees Employee[]
+  createdAt DateTime   @default(now())
+}
+
+model Employee {
+  id           String            @id
+  name         String
+  departmentId String
+  department   Department        @relation(fields: [departmentId], references: [id])
+  seniority    String
+  country      String
+  transactions Transaction[]
+  approvals    ApprovalRequest[]
+
+  @@index([departmentId])
+}
+
+model Merchant {
+  id             String            @id
+  name           String
+  category       String
+  country        String
+  approvedVendor Boolean           @default(false)
+  transactions   Transaction[]
+  approvals      ApprovalRequest[]
+
+  @@index([category])
+}
+
+model Policy {
+  id              String          @id
+  name            String
+  description     String?
+  activeVersionId String?         @unique
+  activeVersion   PolicyVersion?  @relation("ActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull)
+  versions        PolicyVersion[] @relation("PolicyVersions")
+  createdAt       DateTime        @default(now())
+}
+
+model PolicyVersion {
+  id         String                @id
+  policyId   String
+  policy     Policy                @relation("PolicyVersions", fields: [policyId], references: [id], onDelete: Cascade)
+  version    Int
+  config     Json
+  configHash String
+  status     String
+  metrics    Json?
+  note       String?
+  createdAt  DateTime              @default(now())
+  activeFor  Policy?               @relation("ActiveVersion")
+  decisions  TransactionDecision[]
+
+  @@unique([policyId, version])
+  @@index([policyId, status])
+}
+
+model Transaction {
+  id                String               @id
+  employeeId        String
+  employee          Employee             @relation(fields: [employeeId], references: [id])
+  merchantId        String
+  merchant          Merchant             @relation(fields: [merchantId], references: [id])
+  approvalRequestId String?
+  approvalRequest   ApprovalRequest?     @relation(fields: [approvalRequestId], references: [id])
+  amountCents       Int
+  currency          String               @default("USD")
+  occurredAt        DateTime
+  description       String
+  isStory           Boolean              @default(false)
+  decision          TransactionDecision?
+  feature           PolicyFeatureRow?
+  createdAt         DateTime             @default(now())
+
+  @@index([occurredAt])
+  @@index([employeeId, occurredAt])
+  @@index([merchantId])
+}
+
+model TransactionDecision {
+  id              String        @id
+  transactionId   String        @unique
+  transaction     Transaction   @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  policyVersionId String
+  policyVersion   PolicyVersion @relation(fields: [policyVersionId], references: [id])
+  action          String
+  reviewTier      String?
+  reason          String
+  matchedRules    Json
+  decidedAt       DateTime      @default(now())
+
+  @@index([policyVersionId])
+  @@index([action])
+}
+
+model ApprovalRequest {
+  id           String        @id
+  employeeId   String
+  employee     Employee      @relation(fields: [employeeId], references: [id])
+  merchantId   String?
+  merchant     Merchant?     @relation(fields: [merchantId], references: [id])
+  amountCents  Int
+  category     String?
+  status       String
+  approverId   String?
+  expiresAt    DateTime?
+  createdAt    DateTime      @default(now())
+  transactions Transaction[]
+
+  @@index([employeeId, status])
+}
+
+model PolicyFeatureRow {
+  transactionId                     String      @id
+  transaction                       Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  featureVersion                    String
+  occurredAt                        DateTime
+  employeeId                        String
+  employeeName                      String
+  departmentId                      String
+  departmentName                    String
+  seniority                         String
+  employeeCountry                   String
+  merchantId                        String
+  merchantName                      String
+  merchantCategory                  String
+  merchantCountry                   String
+  approvedVendor                    Boolean
+  amountCents                       Int
+  currency                          String
+  hourOfDay                         Int
+  dayOfWeek                         Int
+  isWeekend                         Boolean
+  employeeDailySpendCents           Int
+  employeeMonthlySpendCents         Int
+  departmentMonthlySpendCents       Int
+  employeeCategoryMonthlySpendCents Int
+  employeeTxnCount24h               Int
+  employeeTxnCount7d                Int
+  employeeMerchantTxnCount30d       Int
+  duplicateCount48h                 Int
+  amountZscore                      Float
+  isNewMerchant                     Boolean
+  countryMismatch                   Boolean
+  expectedAction                    String
+  riskType                          String
+  riskScore                         Int
+  isStory                           Boolean     @default(false)
+  createdAt                         DateTime    @default(now())
+
+  @@index([featureVersion, occurredAt])
+  @@index([occurredAt])
+  @@index([departmentId])
+  @@index([merchantCategory])
+  @@index([amountCents])
+}
+
+model FeatureMeta {
+  id                String    @id
+  featureVersion    String
+  fingerprint       String
+  seed              Int
+  rowCount          Int
+  lastTransactionAt DateTime?
+  seededAt          DateTime  @default(now())
+}

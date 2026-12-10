@@ -1,0 +1,135 @@
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { getPolicy } from "@/lib/policies";
+import type { Metrics } from "@/lib/domain/metrics";
+import { diffPolicy } from "@/lib/domain/diff";
+import { parsePolicyConfig } from "@/lib/domain/policy";
+import { dateOnly, money, percent } from "@/lib/format";
+import { VersionDiffTable } from "@/components/version-diff";
+import {
+  PageHeader,
+  StatusBadge,
+  buttonPrimaryClass,
+  buttonSecondaryClass,
+  cardClass,
+  eyebrowClass,
+} from "@/components/ui";
+
+export const dynamic = "force-dynamic";
+
+function MetricsColumn({
+  title,
+  version,
+  metrics,
+}: {
+  title: string;
+  version: number;
+  metrics: Metrics | null;
+}) {
+  return (
+    <div className={`${cardClass} p-5`}>
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className={eyebrowClass}>{title}</p>
+          <p className="mt-1 text-lg font-semibold text-slate-950">v{version}</p>
+        </div>
+        <StatusBadge status={metrics ? "active" : "draft"} />
+      </div>
+      {metrics ? (
+        <div className="mt-4 grid grid-cols-2 gap-3">
+          {[
+            ["Review", percent(metrics.reviewRate)],
+            ["Bad approvals", percent(metrics.badApprovalRate)],
+            ["Allow", percent(metrics.allowRate)],
+            ["Deny", percent(metrics.denyRate)],
+            ["Review cost", money(metrics.reviewCostCents)],
+            ["Risk catch", percent(metrics.riskCatchRate)],
+          ].map(([label, value]) => (
+            <div key={label} className="rounded-lg bg-slate-50 p-3">
+              <p className={eyebrowClass}>{label}</p>
+              <p className="mt-1.5 text-base font-semibold text-slate-900">{value}</p>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="mt-4 text-sm text-slate-500">No metrics stored for this version.</p>
+      )}
+    </div>
+  );
+}
+
+export default async function ComparePage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ from?: string; to?: string }>;
+}) {
+  const { id } = await params;
+  const query = await searchParams;
+  const policy = await getPolicy(id);
+  if (!policy || policy.versions.length === 0) notFound();
+
+  const activeVersion = policy.activeVersion?.version;
+  const latestVersion = policy.versions[0]?.version;
+  const fromNumber = Number(query.from ?? activeVersion ?? latestVersion);
+  const toNumber = Number(query.to ?? policy.versions.find((version) => version.version !== fromNumber)?.version ?? activeVersion ?? latestVersion);
+  const fromVersion = policy.versions.find((version) => version.version === fromNumber) ?? policy.versions.at(-1);
+  const toVersion = policy.versions.find((version) => version.version === toNumber) ?? policy.versions[0];
+  if (!fromVersion || !toVersion) notFound();
+
+  const fromConfig = parsePolicyConfig(fromVersion.config);
+  const toConfig = parsePolicyConfig(toVersion.config);
+  const diffs = diffPolicy(fromConfig, toConfig);
+  const fromMetrics = fromVersion.metrics as unknown as Metrics | null;
+  const toMetrics = toVersion.metrics as unknown as Metrics | null;
+
+  return (
+    <div>
+      <PageHeader
+        eyebrow="Compare"
+        title={`v${fromVersion.version} → v${toVersion.version}`}
+        description="Structural differences between two immutable policy versions. Direction is relative to the left version."
+        actions={
+          <>
+            <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
+              Back to policy
+            </Link>
+            <Link className={buttonPrimaryClass} href="/simulator">
+              Simulate a version
+            </Link>
+          </>
+        }
+      />
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <MetricsColumn title="From" version={fromVersion.version} metrics={fromMetrics} />
+        <MetricsColumn title="To" version={toVersion.version} metrics={toMetrics} />
+      </div>
+
+      <div className="mt-6">
+        <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className={eyebrowClass}>Structural diff</p>
+            <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">
+              {diffs.length} changed parameters
+            </h2>
+          </div>
+          <p className="text-xs text-slate-500">
+            Created {dateOnly(fromVersion.createdAt)} → {dateOnly(toVersion.createdAt)}
+          </p>
+        </div>
+        <VersionDiffTable diffs={diffs} />
+      </div>
+
+      <div className="mt-6 flex flex-wrap gap-2">
+        <Link className={buttonSecondaryClass} href={`/policies/${policy.id}/v/${fromVersion.version}`}>
+          Open v{fromVersion.version}
+        </Link>
+        <Link className={buttonSecondaryClass} href={`/policies/${policy.id}/v/${toVersion.version}`}>
+          Open v{toVersion.version}
+        </Link>
+      </div>
+    </div>
+  );
+}

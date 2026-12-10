@@ -1,0 +1,133 @@
+# Spec Delta
+
+## Purpose
+
+Shows the sandbox's baseline KPIs, active policy, dataset status, story rows, and navigation so an operator can understand the starting point before simulating.
+
+## ADDED Requirements
+
+### Requirement: Dashboard shows baseline KPIs
+
+The dashboard SHALL show the active policy's baseline review rate, bad approvals, review cost, and spend coverage, together with the review and denial counts. These values SHALL come from the active version's stored metrics and the live dataset, not from a run record.
+
+#### Scenario: Seeded dashboard shows the baseline
+
+- **WHEN** an operator opens the dashboard after seeding
+- **THEN** the KPI cards show the active policy's baseline metrics
+
+#### Scenario: No run is required
+
+- **WHEN** the dashboard loads without any simulation or optimization result
+- **THEN** the KPI cards still render from stored policy metrics
+
+### Requirement: Dashboard identifies the active policy
+
+The dashboard SHALL show the active policy's name, version, status, and configuration hash, along with the four limit values and the near-cap band. It SHALL provide links to open the policy and run a simulation.
+
+#### Scenario: Active version is visible
+
+- **WHEN** the dashboard loads
+- **THEN** the active policy name, version, status, and hash are visible
+
+#### Scenario: Limits are visible
+
+- **WHEN** the dashboard loads
+- **THEN** the per-transaction, employee-monthly, department-monthly, and near-cap values are shown
+
+### Requirement: Dashboard shows the decision mix
+
+The dashboard SHALL show the active policy's allow, review, and deny counts and rates as a decision-mix visualization over the dataset.
+
+#### Scenario: Decision mix matches the metrics
+
+- **WHEN** the dashboard loads
+- **THEN** the allow, review, and deny counts match the active version's stored metrics
+
+#### Scenario: Review-heavy baseline is apparent
+
+- **WHEN** the seeded baseline is active
+- **THEN** the decision mix shows review as the dominant outcome
+
+### Requirement: Dashboard shows dataset status
+
+The dashboard SHALL show the transaction count, employee count, merchant count, dataset window, feature version, feature-row count, and fingerprint. The dataset block SHALL make clear that the feature table is live and pinned by cutoff rather than a snapshot.
+
+#### Scenario: Dataset block matches the seed
+
+- **WHEN** the dashboard loads after seeding
+- **THEN** the transaction, employee, and merchant counts and the feature fingerprint match the seeded dataset
+
+#### Scenario: Live-table status is visible
+
+- **WHEN** the operator reads the dataset block
+- **THEN** it names the feature version and feature-row count
+
+### Requirement: Dashboard shows story rows
+
+The dashboard SHALL show up to seven story transactions ordered by occurrence time descending. Each row SHALL show date, employee, merchant, category, amount, expected action, and risk type.
+
+#### Scenario: Story rows are present
+
+- **WHEN** the seeded dataset is active
+- **THEN** the story table shows at least one row from the seeded story set
+
+#### Scenario: Story rows are capped
+
+- **WHEN** more than seven story rows exist
+- **THEN** the dashboard shows at most seven
+
+### Requirement: Missing seed has an empty state
+
+When the dataset metadata or active policy is missing, the dashboard SHALL render an empty state explaining that the dataset is not seeded and SHALL link to the data setup screen. It SHALL NOT crash or show fabricated metrics.
+
+#### Scenario: Empty state appears
+
+- **WHEN** the dashboard loads without dataset metadata
+- **THEN** it shows the not-seeded empty state and a link to the data screen
+
+#### Scenario: No fabricated numbers
+
+- **WHEN** the dataset is missing
+- **THEN** the dashboard does not display KPI values
+
+### Requirement: Navigation exposes the product areas
+
+The application navigation SHALL offer Dashboard, Policies, Simulator, Optimizer, and Data. The selected area SHALL be identifiable, and each link SHALL open the corresponding screen.
+
+#### Scenario: All areas are reachable
+
+- **WHEN** an operator uses the navigation
+- **THEN** each of the five product areas opens
+
+#### Scenario: Current area is identifiable
+
+- **WHEN** an operator is on a screen
+- **THEN** the navigation marks that area as active
+
+### Requirement: Decision vocabulary is fixed
+
+The primary UI SHALL use exactly Approve, Review, and Deny for decision outcomes. It SHALL NOT show raw policy JSON, confidence scores, or unexplained aggregate numbers in place of these labels.
+
+#### Scenario: Decisions use the fixed vocabulary
+
+- **WHEN** a decision appears in the dashboard, simulator, or optimizer
+- **THEN** its action is rendered as Approve, Review, or Deny
+
+#### Scenario: No raw JSON is primary UI
+
+- **WHEN** an operator views a decision summary
+- **THEN** the summary is not a raw JSON payload
+
+### Requirement: Data screen shows feature metadata and reset
+
+The data screen SHALL show transaction, spend, employee, merchant, and policy-version counts; feature version, row count, seed, last transaction date, fingerprint, and seeded date; and a reset action that warns drafts will be lost. Dataset lifecycle behavior SHALL follow the dataset capability.
+
+#### Scenario: Data screen matches the seed
+
+- **WHEN** an operator opens the data screen
+- **THEN** the counts and feature metadata match the seeded dataset
+
+#### Scenario: Reset warning is visible
+
+- **WHEN** the operator views the reset action
+- **THEN** the screen states that drafts will be lost

@@ -1,0 +1,80 @@
+import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "./db";
+import { parsePolicyConfig, type PolicyConfig } from "./domain/policy";
+import { evaluatePolicy } from "./domain/evaluator";
+import { computeMetrics } from "./domain/metrics";
+import { hashConfig } from "./hash";
+import { loadFeatureRows, toScoredRow } from "./sim/simulate";
+
+export async function listPolicies() {
+  return prisma.policy.findMany({
+    include: {
+      activeVersion: true,
+      versions: { orderBy: { version: "desc" } },
+    },
+    orderBy: { createdAt: "asc" },
+  });
+}
+
+export async function getPolicy(id: string) {
+  return prisma.policy.findUnique({
+    where: { id },
+    include: {
+      activeVersion: true,
+      versions: { orderBy: { version: "desc" } },
+    },
+  });
+}
+
+export async function getPolicyVersion(policyId: string, version: number) {
+  return prisma.policyVersion.findUnique({
+    where: { policyId_version: { policyId, version } },
+    include: { policy: true },
+  });
+}
+
+export async function createPolicyVersion(params: {
+  policyId: string;
+  config: PolicyConfig;
+  note?: string;
+}) {
+  const policy = await prisma.policy.findUnique({ where: { id: params.policyId } });
+  if (!policy) throw new Error("POLICY_NOT_FOUND");
+
+  const config = parsePolicyConfig(params.config);
+  const latest = await prisma.policyVersion.aggregate({
+    where: { policyId: params.policyId },
+    _max: { version: true },
+  });
+  const nextVersion = (latest._max.version ?? 0) + 1;
+  const { rows } = await loadFeatureRows();
+  const metrics = computeMetrics(
+    rows.map((row) => ({
+      row: toScoredRow(row),
+      decision: evaluatePolicy(row, config),
+    })),
+  );
+
+  return prisma.policyVersion.create({
+    data: {
+      id: `pv_${randomUUID()}`,
+      policyId: params.policyId,
+      version: nextVersion,
+      config: config as unknown as Prisma.InputJsonValue,
+      configHash: hashConfig(config),
+      status: "draft",
+      metrics: metrics as unknown as Prisma.InputJsonValue,
+      note: params.note ?? "Draft version",
+    },
+  });
+}
+
+export async function comparePolicyVersions(policyId: string, fromVersion: number, toVersion: number) {
+  const [from, to] = await Promise.all([
+    getPolicyVersion(policyId, fromVersion),
+    getPolicyVersion(policyId, toVersion),
+  ]);
+  if (!from || !to) throw new Error("POLICY_VERSION_NOT_FOUND");
+  return { from, to };
+}

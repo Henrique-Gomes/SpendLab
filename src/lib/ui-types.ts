@@ -1,0 +1,121 @@
+import type { Action, Decision, ReviewTier } from "@/lib/domain/evaluator";
+import type { Metrics } from "@/lib/domain/metrics";
+import type { PolicyConfig } from "@/lib/domain/policy";
+
+export type PolicyVersionView = {
+  id: string;
+  version: number;
+  status: string;
+  config: PolicyConfig;
+  configHash: string;
+  metrics: Metrics | null;
+  note: string | null;
+  createdAt: string;
+};
+
+export type PolicyView = {
+  id: string;
+  name: string;
+  description: string | null;
+  activeVersionId: string | null;
+  activeVersion: PolicyVersionView | null;
+  versions: PolicyVersionView[];
+};
+
+export type CompactDecisionView = {
+  transactionId: string;
+  occurredAt: string;
+  amountCents: number;
+  employeeId: string;
+  employeeName: string;
+  departmentId: string;
+  departmentName: string;
+  merchantId: string;
+  merchantName: string;
+  merchantCategory: string;
+  merchantCountry: string;
+  approvedVendor: boolean;
+  action: Action;
+  reviewTier: ReviewTier;
+  reason: string;
+  primary: { id: string; label: string; severity: "review" | "deny"; message: string } | null;
+  matchedCount: number;
+  baselineAction: Action | null;
+  changed: boolean;
+  isStory: boolean;
+  expectedAction: string;
+  riskType: string;
+  riskScore: number;
+};
+
+export type FlipView = {
+  transactionId: string;
+  amountCents: number;
+  employeeName: string;
+  merchantName: string;
+  merchantCategory: string;
+  from: Action;
+  to: Action;
+  reason: string;
+};
+
+export type SimulationView = {
+  policyVersion: { id: string; version: number; status: string };
+  baselineVersion: { id: string; version: number; status: string } | null;
+  dataset: {
+    featureVersion: string;
+    fingerprint: string;
+    rows: number;
+    asOf: string;
+    from: string | null;
+    to: string | null;
+  };
+  metrics: Metrics;
+  baselineMetrics: Metrics | null;
+  decisions: CompactDecisionView[];
+  flips: {
+    total: number;
+    toAllow: number;
+    toReview: number;
+    toDeny: number;
+    sample: FlipView[];
+  };
+};
+
+export type FeatureDetailView = {
+  transactionId: string;
+  occurredAt: string;
+  amountCents: number;
+  currency: string;
+  employeeName: string;
+  departmentName: string;
+  seniority: string;
+  employeeCountry: string;
+  merchantName: string;
+  merchantCategory: string;
+  merchantCountry: string;
+  approvedVendor: boolean;
+  hourOfDay: number;
+  dayOfWeek: number;
+  isWeekend: boolean;
+  employeeDailySpendCents: number;
+  employeeMonthlySpendCents: number;
+  departmentMonthlySpendCents: number;
+  employeeCategoryMonthlySpendCents: number;
+  employeeTxnCount24h: number;
+  employeeTxnCount7d: number;
+  employeeMerchantTxnCount30d: number;
+  duplicateCount48h: number;
+  amountZscore: number;
+  isNewMerchant: boolean;
+  countryMismatch: boolean;
+  expectedAction: string;
+  riskType: string;
+  riskScore: number;
+};
+
+export type EvaluationDetailView = {
+  row: FeatureDetailView;
+  decision: Decision;
+  policyVersion: { id: string; version: number; status: string };
+};

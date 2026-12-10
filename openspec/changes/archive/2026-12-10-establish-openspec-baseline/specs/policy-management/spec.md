@@ -1,0 +1,115 @@
+# Spec Delta
+
+## Purpose
+
+Lets a finance operator inspect versioned spending policies, save a draft from a fixed-form editor, and compare versions without mutating history.
+
+## ADDED Requirements
+
+### Requirement: Policy versions are immutable
+
+Each policy version SHALL retain its version number, status, configuration, configuration hash, optional note, and optional stored metrics for the lifetime of the policy. Editing a policy SHALL create a new version and SHALL NOT modify an existing version.
+
+#### Scenario: Saving a change creates a new version
+
+- **WHEN** an operator saves a policy change
+- **THEN** the system creates a new version with the next version number and leaves prior versions unchanged
+
+#### Scenario: Existing version is not rewritten
+
+- **WHEN** an operator opens an existing version
+- **THEN** the system displays its stored configuration and hash without mutating it
+
+### Requirement: New versions are drafts
+
+The system SHALL create every new policy version with status `draft`. The seeded policy SHALL expose one active version, and the current build SHALL NOT provide an activation endpoint or mutate the active pointer through the API.
+
+#### Scenario: New version is a draft
+
+- **WHEN** a version is saved
+- **THEN** its status is `draft`
+
+#### Scenario: No activation path
+
+- **WHEN** a client inspects the available policy API
+- **THEN** no endpoint activates or archives a version
+
+### Requirement: Policy configuration is a fixed schema
+
+The policy configuration SHALL contain a schema version, USD currency, UTC timezone, four monetary limits, a near-cap percentage, seven rule groups, a blocked-category list, and an approved-vendor bypass. It SHALL NOT accept arbitrary conditions, user-defined rule trees, or structural additions.
+
+#### Scenario: Fixed fields are accepted
+
+- **WHEN** a client submits a configuration containing the documented fields
+- **THEN** the system accepts it after validation
+
+#### Scenario: Structural extension is rejected
+
+- **WHEN** a client submits a configuration with an unknown rule shape or an extra condition tree
+- **THEN** the system rejects the configuration as invalid
+
+### Requirement: Configuration values are bounded
+
+The system SHALL enforce bounds on every numeric policy value. Per-transaction cap SHALL be 10,000–500,000 cents; employee monthly cap 100,000–20,000,000 cents; department monthly cap 500,000–500,000,000 cents; employee-category monthly cap 50,000–5,000,000 cents; near-cap percentage 0.01–0.5; velocity limits 1–50 in 24 hours and 1–200 in 7 days; duplicate threshold 1–10; outlier z-score 1–5; blocked categories at most 12.
+
+#### Scenario: Out-of-range value is rejected
+
+- **WHEN** a client submits a per-transaction cap below 10,000 cents
+- **THEN** the system rejects the configuration with a validation error
+
+#### Scenario: Boundary value is accepted
+
+- **WHEN** a client submits a per-transaction cap of 10,000 cents
+- **THEN** the system accepts the configuration
+
+### Requirement: Saving a version validates and records metrics
+
+The version endpoint SHALL validate the configuration, create one draft version, and return 201 with the created version. An invalid configuration SHALL return 400 and an unknown policy SHALL return 404. On success the system SHALL compute full-dataset metrics and store them on the version.
+
+#### Scenario: Valid draft is created
+
+- **WHEN** a client posts a valid configuration to a policy's version endpoint
+- **THEN** the system returns 201 with a new draft version and stored metrics
+
+#### Scenario: Invalid draft is rejected
+
+- **WHEN** a client posts an invalid configuration
+- **THEN** the system returns 400 and creates no version
+
+#### Scenario: Unknown policy is rejected
+
+- **WHEN** a client posts to a policy id that does not exist
+- **THEN** the system returns 404
+
+### Requirement: Versions can be compared structurally
+
+The compare endpoint SHALL return leaf-level differences between two versions of the same policy. Each difference SHALL include the path, before value, after value, direction (`tighter`, `looser`, or `neutral`), and a human-readable label. Comparing an unknown version SHALL return 404.
+
+#### Scenario: Tightening a limit is reported
+
+- **WHEN** a client compares a version with a lower per-transaction cap to the version with the higher cap
+- **THEN** the difference direction is `tighter`
+
+#### Scenario: Loosening a rule is reported
+
+- **WHEN** a client disables a review rule in the later version
+- **THEN** the difference direction is `looser`
+
+#### Scenario: Unknown version is rejected
+
+- **WHEN** a client compares a version number that does not exist
+- **THEN** the system returns 404
+
+### Requirement: The editor exposes only fixed fields
+
+The policy editor SHALL present the four limits, near-cap percentage, rule toggles and numeric thresholds, blocked categories, and approved-vendor bypass as fixed form controls. It SHALL NOT offer a generic condition builder or add/remove controls for rules.
+
+#### Scenario: Editor shows fixed controls
+
+- **WHEN** an operator opens the policy editor
+- **THEN** the editor shows the documented fields as fixed controls
+
+#### Scenario: No rule builder is offered
+
+- **WHEN** an operator looks for a way to add a custom condition
+- **THEN** no such control exists in the editor

@@ -1,0 +1,231 @@
+# policy-optimization Specification
+
+## Purpose
+
+Searches selected policy knobs under explicit guardrails and returns a deterministic candidate with train and validation metrics, diffs, flips, and feasibility.
+
+## Requirements
+
+### Requirement: Optimization is synchronous
+
+`POST /api/optimize` SHALL perform the search in the request and return the complete result with status 200. The response SHALL NOT contain a run id, job status, progress, or cancellation handle, and the system SHALL NOT require polling.
+
+#### Scenario: Client receives the candidate directly
+
+- **WHEN** a client posts a valid optimization request
+- **THEN** the response is 200 and contains the candidate, metrics, diffs, and flips
+
+#### Scenario: No job lifecycle exists
+
+- **WHEN** a client inspects the optimization response
+- **THEN** there is no run id, status URL, progress field, or cancel endpoint
+
+### Requirement: Optimization accepts explicit thresholds
+
+The optimizer SHALL accept a required baseline version id and optional knob ids, target review reduction, minimum review reduction, maximum bad-approval relative increase, maximum false-rejection rate delta, maximum deny-rate delta, seed, maximum evaluations, and maximum wall-clock milliseconds. Defaults SHALL be 0.3, 0.2, 0.05, 0.01, 0.01, 1337, 300, and 20000 respectively.
+
+#### Scenario: Defaults are applied
+
+- **WHEN** a client posts only a baseline version id
+- **THEN** the result records the documented default thresholds, seed, and budgets
+
+#### Scenario: Client overrides thresholds
+
+- **WHEN** a client supplies a different minimum review reduction
+- **THEN** that value is used in feasibility and echoed in the result
+
+### Requirement: Optimization request values are bounded
+
+Target and minimum review reduction SHALL be between 0 and 0.9. Maximum bad-approval relative increase SHALL be between 0 and 1. False-rejection and deny-rate deltas SHALL be between 0 and 0.1. Maximum evaluations SHALL be 10–600, and maximum wall-clock milliseconds SHALL be 1,000–30,000. A request outside these bounds SHALL return 400.
+
+#### Scenario: Out-of-range budget is rejected
+
+- **WHEN** a client requests more than 600 evaluations
+- **THEN** the system returns 400
+
+#### Scenario: Boundary is accepted
+
+- **WHEN** a client requests exactly 600 evaluations
+- **THEN** the system accepts the request
+
+### Requirement: Search space is limited to 17 knobs
+
+The optimizer SHALL expose exactly 17 knobs: five monetary limits and twelve rule or toggle knobs. The default selection SHALL be after-hours review, weekend review, and new-merchant review. Every candidate value SHALL stay within the knob's bounds and on its step grid, and the search SHALL NOT add, remove, or rename policy fields.
+
+#### Scenario: Default selection is three knobs
+
+- **WHEN** a client does not supply knob ids
+- **THEN** the result records after-hours, weekend, and new-merchant as the selected knobs
+
+#### Scenario: Structural edits are impossible
+
+- **WHEN** the optimizer proposes a candidate
+- **THEN** every policy field outside the selected knobs is unchanged
+
+### Requirement: Search uses train and validation splits
+
+The system SHALL split rows at `2025-07-01T00:00:00Z`: train rows occur before that instant and validation rows occur at or after it. The search SHALL use train rows only, and validation SHALL be evaluated only for the final candidates.
+
+#### Scenario: Validation does not guide the search
+
+- **WHEN** the optimizer evaluates neighbors
+- **THEN** those evaluations use train rows only
+
+#### Scenario: Final candidate has validation metrics
+
+- **WHEN** the search finishes
+- **THEN** the result reports train, validation, and full-dataset metrics for the baseline and candidate
+
+### Requirement: Guardrails constrain the candidate
+
+The candidate SHALL satisfy four constraints on both train and validation: review reduction of at least the minimum; bad-approval rate at most the baseline times one plus the relative maximum; false-rejection rate at most the baseline plus the delta; and deny rate at most the baseline plus the delta. A candidate violating any constraint SHALL be reported as infeasible.
+
+#### Scenario: Bad-approval guardrail blocks a candidate
+
+- **WHEN** a candidate raises the bad-approval rate beyond the allowed relative increase
+- **THEN** the candidate is infeasible and the violation is reported
+
+#### Scenario: Validation violation is reported
+
+- **WHEN** a candidate passes on train but fails the review-reduction threshold on validation
+- **THEN** the result is infeasible and names the validation violation
+
+### Requirement: Search is a deterministic coordinate hill climb
+
+The search SHALL start from the baseline, try each selected knob's toggle or plus/minus step neighbor, accept only a guardrail-passing strict review-rate improvement, halve numeric steps when no neighbor improves, and stop when the budget is exhausted or no numeric step remains. It SHALL use no random numbers.
+
+#### Scenario: Improvement is accepted only when it beats the current candidate
+
+- **WHEN** a neighbor improves the train review rate and passes the guardrails
+- **THEN** it becomes the new current candidate and a history entry is recorded
+
+#### Scenario: Step halving occurs when no neighbor improves
+
+- **WHEN** no neighbor improves the train review rate
+- **THEN** numeric steps are halved and the search continues until the minimum step or budget
+
+### Requirement: Result reports the full optimization contract
+
+The response SHALL include baseline and candidate configurations with train, validation, and full metrics; the candidate hash; score; feasibility with review reductions and guardrail deltas; policy diffs; flips; history; warnings; budget; selected knob ids; thresholds; seed; algorithm version; and dataset metadata. The baseline score SHALL be 100, and the candidate score SHALL be the candidate full-dataset review rate divided by the baseline full-dataset review rate times 100.
+
+#### Scenario: Result can be replayed
+
+- **WHEN** a client inspects a successful result
+- **THEN** it can identify the baseline, candidate config, dataset, seed, algorithm version, and budget
+
+#### Scenario: Candidate score is normalized to the baseline
+
+- **WHEN** the candidate has 20.4 percent review and the baseline has 57.9 percent
+- **THEN** the candidate score is approximately 35.2
+
+### Requirement: Feasibility is reported explicitly
+
+The result SHALL set `feasible` to true only when the minimum review reduction is met on train and validation and all three guardrails hold on both splits. It SHALL list every violation. When no candidate is feasible, the optimizer SHALL return a best-effort candidate with `feasible` false and the `NO_FEASIBLE_CANDIDATE` warning.
+
+#### Scenario: Feasible candidate
+
+- **WHEN** a candidate meets every constraint on both splits
+- **THEN** `feasible` is true and no violations are listed
+
+#### Scenario: Infeasible run still returns a candidate
+
+- **WHEN** no candidate meets every constraint
+- **THEN** the response contains the best-effort candidate and `NO_FEASIBLE_CANDIDATE`
+
+### Requirement: Diffs and flips describe the change
+
+The result SHALL include policy diffs with path, before, after, direction, and label, plus flips with total and destination counts and a sample of at most 50 flips. Each flip SHALL include transaction identity, amount, employee and merchant names, category, from-action, to-action, and reason.
+
+#### Scenario: Default run shows three diffs
+
+- **WHEN** the default three-knob run produces the documented candidate
+- **THEN** the result contains three policy diffs
+
+#### Scenario: Flip sample is capped
+
+- **WHEN** more than 50 actions change
+- **THEN** the sample contains 50 flips and the totals contain the full counts
+
+### Requirement: Warnings and budget are reported
+
+The result SHALL report evaluations used, elapsed milliseconds, both budget limits, and whether the budget was exhausted. It SHALL include applicable warnings from `NO_FEASIBLE_CANDIDATE`, `BUDGET_EXHAUSTED`, `INSUFFICIENT_REVIEW_REDUCTION`, `NO_FLIPS`, and `BASELINE_RETURNED`.
+
+#### Scenario: Budget exhaustion is visible
+
+- **WHEN** the search stops because it reached a budget limit
+- **THEN** `exhausted` is true and `BUDGET_EXHAUSTED` is present
+
+#### Scenario: Unchanged baseline is visible
+
+- **WHEN** the best candidate equals the baseline
+- **THEN** `BASELINE_RETURNED` is present
+
+### Requirement: Target and minimum reduction have distinct roles
+
+The result SHALL echo `targetReviewReduction` for reporting. The enforced feasibility threshold SHALL be `minReviewReduction`; the target value SHALL NOT change the search or feasibility result in the current build.
+
+#### Scenario: Target is recorded
+
+- **WHEN** a client supplies a target review reduction
+- **THEN** the result echoes that value
+
+#### Scenario: Minimum controls feasibility
+
+- **WHEN** the candidate reaches the minimum but not the target
+- **THEN** the candidate can still be feasible
+
+### Requirement: Accepting creates one draft
+
+Accepting a candidate SHALL post the candidate configuration to the policy version endpoint and create exactly one draft version. Accepting SHALL NOT activate the draft, create a second version, or call an optimizer accept endpoint.
+
+#### Scenario: Accept creates a draft
+
+- **WHEN** the operator accepts a feasible candidate
+- **THEN** one new draft version is created from the candidate configuration
+
+#### Scenario: Accept does not activate
+
+- **WHEN** the draft is created
+- **THEN** the active version and the baseline version remain unchanged
+
+### Requirement: Optimization errors are explicit
+
+The optimizer SHALL return 404 for an unknown baseline version, 422 when the dataset is not seeded or has insufficient rows, 400 when no valid knob is selected, and 500 for an unexpected failure.
+
+#### Scenario: Unknown baseline is rejected
+
+- **WHEN** a client posts a baseline version id that does not exist
+- **THEN** the system returns 404
+
+#### Scenario: No knobs is rejected
+
+- **WHEN** a client selects only unknown knob ids
+- **THEN** the system returns 400
+
+### Requirement: Optimizer UI exposes the contract
+
+The optimizer screen SHALL let the operator select knobs and thresholds, run the search, view train and validation metrics, inspect the policy diff and flips, and accept the candidate as a draft.
+
+#### Scenario: Operator runs and accepts
+
+- **WHEN** the operator runs the optimizer and accepts a feasible candidate
+- **THEN** the screen shows the new draft version and keeps the baseline visible
+
+#### Scenario: Operator sees an infeasible result
+
+- **WHEN** the run is infeasible
+- **THEN** the screen shows the warnings and the best-effort candidate without offering a silent activation
+
+### Requirement: Optimization is deterministic under a fixed evaluation budget
+
+For the same baseline, rows, selected knobs, thresholds, and evaluation budget, the optimizer SHALL return the same candidate, diffs, flips, and history. The wall-clock budget MAY truncate the search, so identical results are guaranteed only when the evaluation budget is the binding limit.
+
+#### Scenario: Repeat run is identical
+
+- **WHEN** the same request is sent twice with the same evaluation budget
+- **THEN** the candidate and history are identical
+
+#### Scenario: Wall-clock truncation can vary
+
+- **WHEN** the wall-clock budget is the binding limit
+- **THEN** the result may differ because the search stopped at a different evaluation

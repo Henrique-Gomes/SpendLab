@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spendlab
+      POSTGRES_PASSWORD: spendlab
+      POSTGRES_DB: spendlab
+    ports:
+      - "5433:5432"
+    volumes:
+      - spendlab-fresh-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendlab -d spendlab"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  init:
+    build:
+      context: .
+      target: init
+    command: sh -c "npx prisma migrate deploy && npm run db:seed"
+    environment:
+      DATABASE_URL: postgresql://spendlab:spendlab@db:5432/spendlab?schema=public
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    build:
+      context: .
+      target: web
+    command: node server.js
+    environment:
+      DATABASE_URL: postgresql://spendlab:spendlab@db:5432/spendlab?schema=public
+      NODE_ENV: production
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+
+volumes:
+  spendlab-fresh-data:
