@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPolicy } from "@/lib/policies";
+import { POLICY_STATUS } from "@/lib/domain/policy-lifecycle";
 import type { Metrics } from "@/lib/domain/metrics";
 import { parsePolicyConfig } from "@/lib/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@/lib/hash";
+import { ActivateButton } from "@/components/activate-button";
 import {
   PageHeader,
   StatusBadge,
@@ -246,6 +248,13 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
                       </td>
                       <td className="px-5 py-3">
                         <div className="flex justify-end gap-3 text-xs font-semibold">
+                          {version.status === POLICY_STATUS.draft ? (
+                            <ActivateButton
+                              policyId={policy.id}
+                              versionId={version.id}
+                              versionNumber={version.version}
+                            />
+                          ) : null}
                           <Link className="text-slate-500 hover:text-slate-950" href={`/policies/${policy.id}/v/${version.version}`}>
                             Open
                           </Link>

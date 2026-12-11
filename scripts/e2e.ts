@@ -16,6 +16,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return payload;
 }
 
+async function status(path: string, init?: RequestInit): Promise<number> {
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+  });
+  await response.arrayBuffer();
+  return response.status;
+}
+
 function log(step: string) {
   console.log(`✓ ${step}`);
 }
@@ -130,7 +139,81 @@ async function main() {
   assert.equal(draftRun.decisions.length, 30_010);
   log(`draft simulation (${(draftRun.metrics.reviewRate * 100).toFixed(1)}% review)`);
 
+  const activationPath = `/api/policies/${policy.id}/activate`;
+
+  const unknownStatus = await status(activationPath, {
+    method: "POST",
+    body: JSON.stringify({ versionId: "pv_missing" }),
+  });
+  assert.equal(unknownStatus, 404);
+  log("activation rejects an unknown version");
+
+  const idempotent = await request<{
+    policy: { activeVersionId: string; activeVersion: { id: string; status: string } | null };
+  }>(activationPath, {
+    method: "POST",
+    body: JSON.stringify({ versionId: active.id }),
+  });
+  assert.equal(idempotent.policy.activeVersionId, active.id);
+  log("activation is idempotent for the seeded active version");
+
+  const activation = await request<{
+    policy: { activeVersionId: string; activeVersion: { id: string; status: string } | null };
+  }>(activationPath, {
+    method: "POST",
+    body: JSON.stringify({ versionId: draft.version.id }),
+  });
+  assert.equal(activation.policy.activeVersionId, draft.version.id);
+  assert.equal(activation.policy.activeVersion?.status, "active");
+  log(`activated v${draft.version.version}`);
+
+  const archivedStatus = await status(activationPath, {
+    method: "POST",
+    body: JSON.stringify({ versionId: active.id }),
+  });
+  assert.equal(archivedStatus, 400);
+  log("activation rejects the archived previous version");
+
+  const activePolicies = await request<{
+    policies: {
+      id: string;
+      activeVersionId: string | null;
+      versions: { id: string; version: number; status: string }[];
+    }[];
+  }>("/api/policies");
+  const activePolicy = activePolicies.policies.find((item) => item.id === policy.id);
+  assert.equal(activePolicy?.activeVersionId, draft.version.id);
+  const activeVersion = activePolicy?.versions.find((item) => item.id === draft.version.id);
+  assert.equal(activeVersion?.status, "active");
+
+  const activeRun = await request<{
+    metrics: { reviewRate: number };
+    decisions: unknown[];
+  }>("/api/simulate", {
+    method: "POST",
+    body: JSON.stringify({
+      policyVersionId: draft.version.id,
+      baselineVersionId: active.id,
+      from: "2025-01-01T00:00:00.000Z",
+      to: "2025-11-30T23:59:59.999Z",
+    }),
+  });
+  assert.equal(activeRun.decisions.length, 30_010);
+  assert.ok(activeRun.metrics.reviewRate < baseline.metrics.reviewRate);
+  log(`active simulation (${(activeRun.metrics.reviewRate * 100).toFixed(1)}% review)`);
+
   await request("/api/data/reset", { method: "POST", body: "{}" });
+  const afterReset = await request<{
+    policies: {
+      id: string;
+      activeVersionId: string | null;
+      versions: { id: string; version: number; status: string }[];
+    }[];
+  }>("/api/policies");
+  const resetPolicy = afterReset.policies.find((item) => item.id === policy.id);
+  assert.equal(resetPolicy?.activeVersionId, active.id);
+  const resetActive = resetPolicy?.versions.find((item) => item.id === active.id);
+  assert.equal(resetActive?.status, "active");
   log("reset back to baseline");
 
   console.log("\nGolden path passed.");

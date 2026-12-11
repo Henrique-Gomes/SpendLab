@@ -24,7 +24,7 @@ npm run db:seed
 npm run dev
 ```
 
-Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds; drafts are lost.
+Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds; drafts and any activation are lost.
 
 ## Demo flow
 
@@ -33,6 +33,7 @@ Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and re
 3. Optimizer: select knobs, run the guarded search, inspect the diff and flips.
 4. Accept the candidate as a draft from the optimizer.
 5. Re-run the simulator with the draft against v1.
+6. Activate the draft; the dashboard and simulator default to it.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
@@ -82,6 +83,7 @@ No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt 
 | `POST /api/data/reset` | Truncate and reseed |
 | `GET /api/policies`, `/api/policies/:id` | Policy versions |
 | `POST /api/policies/:id/versions` | Save a draft (policy editor or optimizer accept) |
+| `POST /api/policies/:id/activate` | Activate a draft; archives the previous active |
 | `GET /api/policies/:id/compare?from=&to=` | Structural diff |
 | `POST /api/simulate` | Full replay; metrics + compact decisions + flips |
 | `GET /api/evaluate` | One transaction's full check list |
@@ -100,14 +102,14 @@ Label fields in responses:
 - Train/validation time split; validation never guides the search.
 - Guardrails: bad approvals ≤ +5% relative, false rejections +1pp, deny rate +1pp.
 - Returns candidate config, train/validation/full metrics, diffs, flips, feasibility and budget.
-- Accepting creates exactly one draft; no activation, no `Run` record.
+- Accepting creates exactly one draft; activation is a separate explicit step; no `Run` record.
 - Hard wall-clock budget; no retries, no background job.
 
 ## Commands
 
 ```bash
 npm run verify   # lint + tests + production build
-npm run e2e      # reset → simulate → optimize → accept → compare → simulate → reset
+npm run e2e      # reset → simulate → optimize → accept → compare → simulate → activate → reset
 npm run db:seed
 npm run db:migrate
 openspec list --specs

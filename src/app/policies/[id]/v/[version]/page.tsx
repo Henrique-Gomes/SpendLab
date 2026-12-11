@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPolicy } from "@/lib/policies";
+import { POLICY_STATUS } from "@/lib/domain/policy-lifecycle";
 import { parsePolicyConfig } from "@/lib/domain/policy";
+import { ActivateButton } from "@/components/activate-button";
 import { PolicyEditor } from "@/components/policy-editor";
 import { PageHeader, buttonSecondaryClass } from "@/components/ui";
 
@@ -26,12 +28,28 @@ export default async function PolicyVersionPage({
     <div>
       <PageHeader
         eyebrow={`Policy · v${policyVersion.version}`}
-        title={policyVersion.status === "active" ? "Edit active policy as a draft" : "Edit draft policy"}
+        title={
+          policyVersion.status === POLICY_STATUS.active
+            ? "Edit active policy as a draft"
+            : policyVersion.status === POLICY_STATUS.archived
+              ? "Edit archived policy as a draft"
+              : "Edit draft policy"
+        }
         description="This fixed set of knobs is the policy editor. Saving creates a new immutable version; the active policy is not overwritten."
         actions={
-          <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
-            Back to policy
-          </Link>
+          <>
+            <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
+              Back to policy
+            </Link>
+            {policyVersion.status === POLICY_STATUS.draft ? (
+              <ActivateButton
+                policyId={policy.id}
+                versionId={policyVersion.id}
+                versionNumber={policyVersion.version}
+                className={buttonSecondaryClass}
+              />
+            ) : null}
+          </>
         }
       />
       <PolicyEditor

@@ -25,13 +25,15 @@ Open `http://localhost:3000`. The data screen should show 30,010 transactions, $
 | 2:05 | **Accept.** Accept the candidate. It creates one draft version; it does not activate it. |
 | 2:15 | **Compare.** Compare version 1 with the draft. Show the three diffs and the direction labels. |
 | 2:30 | **Re-simulate.** Run the draft with version 1 as the baseline. Show fewer reviews, the guardrail badges, and a sample flip with its reason. |
-| 2:50 | **Reset.** Open the data screen and reset. Counts and fingerprint return to the seeded baseline; drafts are discarded. |
+| 2:45 | **Activate.** Open the draft and activate it. The previous version is archived; the dashboard and simulator default to the draft. |
+| 2:55 | **Reset.** Open the data screen and reset. Counts and fingerprint return to the seeded baseline; drafts and the activation are discarded. |
 
 ## What not to claim
 
 - There is no worker, queue, progress bar, polling, or cancel. The simulation and optimization are single HTTP requests.
 - There is no pre-seeded draft version. The optimizer's accept action creates it.
 - There is no auth, approval inbox, card network, virtual card, PO/ERP matching, or production payment path.
+- Activation is a one-click sandbox action with a confirmation; there is no approval workflow or role check.
 - Decision paging is client-side. The full simulation response is roughly 19 MB at 30k rows.
 
 ## Fallbacks

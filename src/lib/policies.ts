@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "./db";
 import { parsePolicyConfig, type PolicyConfig } from "./domain/policy";
 import { evaluatePolicy } from "./domain/evaluator";
+import { decideActivation, POLICY_STATUS } from "./domain/policy-lifecycle";
 import { computeMetrics } from "./domain/metrics";
 import { hashConfig } from "./hash";
 import { loadLabeledRows, toScoredRow } from "./sim/simulate";
@@ -67,6 +68,56 @@ export async function createPolicyVersion(params: {
       metrics: metrics as unknown as Prisma.InputJsonValue,
       note: params.note ?? "Draft version",
     },
+  });
+}
+
+export async function activatePolicyVersion(policyId: string, versionId: string) {
+  const [policy, version] = await Promise.all([
+    prisma.policy.findUnique({
+      where: { id: policyId },
+      select: { id: true, activeVersionId: true },
+    }),
+    prisma.policyVersion.findUnique({
+      where: { id: versionId },
+      select: { id: true, policyId: true, status: true },
+    }),
+  ]);
+
+  if (!policy) throw new Error("POLICY_NOT_FOUND");
+
+  const decision = decideActivation({
+    version,
+    policyId,
+    activeVersionId: policy.activeVersionId,
+  });
+
+  if (decision.kind === "not_found") throw new Error("POLICY_VERSION_NOT_FOUND");
+  if (decision.kind === "wrong_policy") throw new Error("VERSION_NOT_IN_POLICY");
+  if (decision.kind === "not_draft") throw new Error("VERSION_NOT_ACTIVATABLE");
+
+  if (decision.kind === "already_active") {
+    const current = await getPolicy(policyId);
+    if (!current) throw new Error("POLICY_NOT_FOUND");
+    return current;
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await tx.policyVersion.updateMany({
+      where: { policyId, status: POLICY_STATUS.active },
+      data: { status: POLICY_STATUS.archived },
+    });
+    await tx.policyVersion.update({
+      where: { id: versionId },
+      data: { status: POLICY_STATUS.active },
+    });
+    return tx.policy.update({
+      where: { id: policyId },
+      data: { activeVersionId: versionId },
+      include: {
+        activeVersion: true,
+        versions: { orderBy: { version: "desc" } },
+      },
+    });
   });
 }
 

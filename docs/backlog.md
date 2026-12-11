@@ -7,7 +7,7 @@ Deferred work and options that are not part of the current behavior contract. Cu
 | Item | Why it is deferred | Revisit trigger |
 | --- | --- | --- |
 | `targetReviewReduction` is echoed but not enforced | `minReviewReduction` is the current feasibility threshold; changing the search contract needs a behavior change | A product decision that the target must drive feasibility |
-| No policy activation endpoint | The demo creates drafts and simulates them; activation is a workflow feature | Policy approval or promotion workflow |
+| Policy activation has no approval or RBAC | Activation is a one-click sandbox action; a production workflow needs roles and an approval step | An approval or RBAC requirement |
 | `Transaction`/`TransactionDecision`/`ApprovalRequest` are schema-only | No internal-payments API or inbox is implemented; specifying them would invent behavior | A real approval path or ledger write path |
 | Simulation response is ~19 MB at 30k rows | Client-side paging works for the demo | Larger datasets or a paging/latency requirement |
 | Wall-clock budget can truncate optimizer search | The evaluation budget is the deterministic limit | A need for bit-identical results under wall-clock limits |
@@ -26,7 +26,7 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 
 | Option | Status | Note |
 | --- | --- | --- |
-| Policy activation/archival workflow | Deferred | Add only with an approval or promotion workflow. |
+| Approval/RBAC around policy activation | Deferred | Activation exists; roles and an approval step are not part of the sandbox. |
 | Internal payments API and approval ledger writes | Deferred | The schema exists; no route writes it. Keep the sandbox as the focus. |
 | Server-side decision paging or result artifact | Deferred | Client paging is enough at 30k; revisit at 3M or when the response size hurts. |
 | Async run model with progress/cancel | Rejected for v1 | It was removed deliberately; revisit only if progress/cancel becomes a requirement. |
@@ -58,12 +58,13 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 | Optimizer misses its budget | Sampling, masks, prefix sums, successive halving, or a columnar engine. |
 | Multiple deployables or independent scaling | Worker split, then service extraction. |
 | A real approval path | Internal-payments API, approval records, idempotency by transaction id. |
+| An approval or RBAC requirement around activation | Add roles and an approval step before the active pointer changes. |
 | A decision that should read the risk-engine score | A fixed policy rule plus an optimizer knob, with a policy schema change. |
 | A real chargeback, audit, or manager-override source | Outcome ingestion endpoint or importer, with per-source delays feeding the label view. |
 
 ## Open questions
 
 - Should the optimizer enforce `targetReviewReduction`, or should the target be removed from the request?
-- Does the demo ever need policy activation, or is draft-only enough?
+- Should activation require an approval step or RBAC before the sandbox becomes a production workflow?
 - When does the 19 MB response become a product problem rather than a demo detail?
 - Should the approval tables be removed until an approval path exists?
