@@ -1,9 +1,10 @@
 import type { Decision, PolicyContext } from "./evaluator";
+import type { RiskOutcome } from "./labels";
 
 export type ScoredRow = PolicyContext & {
-  expectedAction: string;
   riskType: string;
   riskScore: number;
+  riskOutcome: RiskOutcome;
 };
 
 export type ScoredDecision = {
@@ -13,6 +14,9 @@ export type ScoredDecision = {
 
 export type Metrics = {
   total: number;
+  labeled: number;
+  unknown: number;
+  coverage: number;
   allow: number;
   review: number;
   deny: number;
@@ -38,17 +42,28 @@ export type Metrics = {
 
 const rate = (part: number, total: number) => (total === 0 ? 0 : part / total);
 
+const isBad = (row: ScoredRow) => row.riskOutcome === "bad";
+const isClean = (row: ScoredRow) => row.riskOutcome === "clean";
+const isLabeled = (row: ScoredRow) => isBad(row) || isClean(row);
+
+/**
+ * Decision-mix counts cover every evaluated row. Label-dependent rates use only matured
+ * labels (`bad`/`clean`); `unknown` rows are excluded from those rates and reported.
+ */
 export function computeMetrics(results: ScoredDecision[]): Metrics {
   let allow = 0;
   let review = 0;
   let deny = 0;
+  let labeled = 0;
+  let labeledAllows = 0;
+  let labeledReviews = 0;
+  let labeledBad = 0;
   let badApprovals = 0;
   let badApprovalAmountCents = 0;
   let falseRejections = 0;
   let unnecessaryReviews = 0;
   let reviewBad = 0;
-  let expectedRisk = 0;
-  let caughtRisk = 0;
+  let caughtBad = 0;
   let approvedAmountCents = 0;
   let totalAmountCents = 0;
 
@@ -61,31 +76,34 @@ export function computeMetrics(results: ScoredDecision[]): Metrics {
     cat.total += 1;
     totalAmountCents += row.amountCents;
 
-    const labelRisk = row.expectedAction !== "allow";
-    if (labelRisk) expectedRisk += 1;
+    const labeledRow = isLabeled(row);
+    if (labeledRow) labeled += 1;
+    if (isBad(row)) labeledBad += 1;
 
     if (decision.action === "allow") {
       allow += 1;
       approvedAmountCents += row.amountCents;
-      if (labelRisk) {
+      if (labeledRow) labeledAllows += 1;
+      if (isBad(row)) {
         badApprovals += 1;
         badApprovalAmountCents += row.amountCents;
       }
     } else if (decision.action === "review") {
       review += 1;
       cat.review += 1;
-      if (labelRisk) {
+      if (labeledRow) labeledReviews += 1;
+      if (isBad(row)) {
         reviewBad += 1;
-        caughtRisk += 1;
-      } else {
+        caughtBad += 1;
+      } else if (isClean(row)) {
         unnecessaryReviews += 1;
         falseRejections += 1;
       }
     } else {
       deny += 1;
       cat.deny += 1;
-      if (labelRisk) caughtRisk += 1;
-      else falseRejections += 1;
+      if (isBad(row)) caughtBad += 1;
+      else if (isClean(row)) falseRejections += 1;
     }
 
     categories.set(category, cat);
@@ -100,6 +118,9 @@ export function computeMetrics(results: ScoredDecision[]): Metrics {
   const total = results.length;
   return {
     total,
+    labeled,
+    unknown: total - labeled,
+    coverage: rate(labeled, total),
     allow,
     review,
     deny,
@@ -107,15 +128,15 @@ export function computeMetrics(results: ScoredDecision[]): Metrics {
     reviewRate: rate(review, total),
     denyRate: rate(deny, total),
     badApprovals,
-    badApprovalRate: rate(badApprovals, allow),
+    badApprovalRate: rate(badApprovals, labeledAllows),
     badApprovalAmountCents,
     reviewCostCents: review * 1_200 + deny * 200,
     falseRejections,
-    falseRejectionRate: rate(falseRejections, total),
+    falseRejectionRate: rate(falseRejections, labeled),
     unnecessaryReviews,
-    unnecessaryReviewRate: rate(unnecessaryReviews, total),
-    reviewPrecision: rate(reviewBad, review),
-    riskCatchRate: rate(caughtRisk, expectedRisk),
+    unnecessaryReviewRate: rate(unnecessaryReviews, labeled),
+    reviewPrecision: rate(reviewBad, labeledReviews),
+    riskCatchRate: rate(caughtBad, labeledBad),
     spendCoverage: rate(approvedAmountCents, totalAmountCents),
     approvedAmountCents,
     totalAmountCents,

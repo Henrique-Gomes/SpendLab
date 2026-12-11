@@ -1,9 +1,13 @@
 import { Prisma } from "@prisma/client";
+import { calibrateScores } from "./domain/calibration";
 import { evaluatePolicy, type PolicyContext } from "./domain/evaluator";
+import { DEFAULT_LABEL_AS_OF, deriveLabels } from "./domain/labels";
 import { computeMetrics, type ScoredRow } from "./domain/metrics";
+import { generateOutcomeEvents } from "./domain/outcomes";
 import { BLOCKED_CATEGORIES, defaultPolicyConfig } from "./domain/policy";
 import { prisma } from "./db";
 import { hashConfig, sha256 } from "./hash";
+import { RISK_ENGINE_VERSION, riskEngineScore } from "./risk-engine";
 
 const SEED = 1337;
 const FEATURE_VERSION = "features-v1";
@@ -113,9 +117,12 @@ type FeatureRow = {
   amountZscore: number;
   isNewMerchant: boolean;
   countryMismatch: boolean;
+  /** Seed-internal risk label used only to generate outcome events; not a `PolicyFeatureRow` column. */
   expectedAction: string;
   riskType: string;
   riskScore: number;
+  riskEngineVersion: string;
+  riskScoreAsOf: Date;
   isStory: boolean;
 };
 
@@ -513,7 +520,9 @@ function buildFeatureRows(
       countryMismatch,
       expectedAction: label.expectedAction,
       riskType: label.riskType,
-      riskScore: label.riskScore,
+      riskScore: riskEngineScore(tx.id, label.riskScore),
+      riskEngineVersion: RISK_ENGINE_VERSION,
+      riskScoreAsOf: tx.occurredAt,
       isStory: tx.isStory,
     };
   });
@@ -539,7 +548,7 @@ export type SeedSummary = {
 
 export async function seedDatabase(): Promise<SeedSummary> {
   await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE "TransactionDecision", "PolicyFeatureRow", "Transaction", "ApprovalRequest", "Employee", "Merchant", "Department", "PolicyVersion", "Policy", "FeatureMeta" CASCADE',
+    'TRUNCATE TABLE "OutcomeEvent", "TransactionDecision", "PolicyFeatureRow", "Transaction", "ApprovalRequest", "Employee", "Merchant", "Department", "PolicyVersion", "Policy", "FeatureMeta" CASCADE',
   );
 
   const rng = mulberry32(SEED);
@@ -590,15 +599,41 @@ export async function seedDatabase(): Promise<SeedSummary> {
 
   for (const chunk of chunks(rows, 500)) {
     await prisma.policyFeatureRow.createMany({
-      data: chunk as Prisma.PolicyFeatureRowCreateManyInput[],
+      // The seed's internal risk label drives outcome generation; it is not a stored column.
+      data: chunk.map(({ expectedAction, ...input }) => {
+        void expectedAction;
+        return input;
+      }),
     });
   }
 
+  const outcomeEvents = generateOutcomeEvents(rows, config);
+  for (const chunk of chunks(outcomeEvents, 5_000)) {
+    await prisma.outcomeEvent.createMany({ data: chunk });
+  }
+
+  const labelByTransaction = new Map(
+    deriveLabels(rows, outcomeEvents, DEFAULT_LABEL_AS_OF).map((label) => [
+      label.transactionId,
+      label,
+    ]),
+  );
   const scored = rows.map((row) => ({
-    row: row as unknown as ScoredRow,
+    row: {
+      ...(row as unknown as ScoredRow),
+      riskOutcome: labelByTransaction.get(row.transactionId)?.riskOutcome ?? "unknown",
+    },
     decision: evaluatePolicy(row as unknown as PolicyContext, config),
   }));
   const metrics = computeMetrics(scored);
+  const calibration = calibrateScores(
+    scored.map(({ row, decision }) => ({
+      riskScore: row.riskScore,
+      riskOutcome: row.riskOutcome,
+      action: decision.action,
+    })),
+    RISK_ENGINE_VERSION,
+  );
   const fingerprint = sha256(
     JSON.stringify({
       seed: SEED,
@@ -644,6 +679,9 @@ export async function seedDatabase(): Promise<SeedSummary> {
       seed: SEED,
       rowCount: rows.length,
       lastTransactionAt: rows[rows.length - 1]?.occurredAt,
+      labelAsOf: DEFAULT_LABEL_AS_OF,
+      riskEngineVersion: RISK_ENGINE_VERSION,
+      calibration: calibration as unknown as Prisma.InputJsonValue,
     },
   });
 

@@ -1,5 +1,6 @@
 import type { Action } from "@/lib/domain/evaluator";
-import { classNames } from "@/lib/format";
+import type { OutcomeSource, RiskOutcome } from "@/lib/domain/labels";
+import { classNames, dateOnly, outcomeSourceLabel } from "@/lib/format";
 
 export const cardClass = "rounded-2xl border border-slate-200 bg-white shadow-sm";
 export const sectionTitleClass = "text-sm font-semibold tracking-tight text-slate-950";
@@ -84,6 +85,58 @@ export function ActionBadge({ action, size = "md" }: { action: Action | string; 
       <span className="h-1.5 w-1.5 rounded-full bg-current opacity-70" />
       {action}
     </span>
+  );
+}
+
+export function OutcomeBadge({ outcome, size = "md" }: { outcome: RiskOutcome; size?: "sm" | "md" }) {
+  const styles: Record<RiskOutcome, string> = {
+    bad: "border-rose-200 bg-rose-50 text-rose-700",
+    clean: "border-emerald-200 bg-emerald-50 text-emerald-700",
+    unknown: "border-slate-300 bg-white text-slate-500",
+  };
+  const labels: Record<RiskOutcome, string> = {
+    bad: "Bad outcome",
+    clean: "Clean outcome",
+    unknown: "Unknown",
+  };
+  return (
+    <span
+      className={classNames(
+        "inline-flex items-center gap-1.5 rounded-full border font-semibold",
+        size === "sm" ? "px-2 py-0.5 text-[10px]" : "px-2.5 py-1 text-xs",
+        styles[outcome],
+      )}
+    >
+      <span
+        className={classNames(
+          "h-1.5 w-1.5 rounded-full",
+          outcome === "unknown" ? "border border-current bg-transparent" : "bg-current opacity-70",
+        )}
+      />
+      {labels[outcome]}
+    </span>
+  );
+}
+
+/** Observed outcome plus its source, or the maturity date while the label is unknown. */
+export function ObservedOutcome({
+  outcome,
+  source,
+  maturedAt,
+  size = "md",
+}: {
+  outcome: RiskOutcome;
+  source: OutcomeSource;
+  maturedAt: string | Date;
+  size?: "sm" | "md";
+}) {
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <OutcomeBadge outcome={outcome} size={size} />
+      <span className="text-[10px] capitalize text-slate-400">
+        {outcome === "unknown" ? `matures on ${dateOnly(maturedAt)}` : outcomeSourceLabel(source)}
+      </span>
+    </div>
   );
 }
 

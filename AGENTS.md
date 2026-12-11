@@ -30,7 +30,7 @@ One demo org, one seeded dataset, versioned spend policies. The differentiator i
 - Simulation and optimization are synchronous HTTP calls. Results are response bodies.
 - `PolicyFeatureRow` is live: `transactionId` key, `asOf` + `featureVersion` cutoff. No snapshots, files, `datasetVersion`, READY/v2 promotion, or per-row versions.
 - No outbox, relay, retries, DLQ, or automatic backoff. Failures surface; the operator re-runs.
-- Labels (`expectedAction`, `riskType`, `riskScore`) never enter `PolicyContext` or the evaluator.
+- Outcome labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) never enter `PolicyContext` or the evaluator. `riskScore` is a report-only decision-time input and is not read in this build.
 - No auth, approval inbox, card networks, virtual cards, PO/ERP, multi-tenancy, Redis, Kafka/RabbitMQ, analytics DB, service split, cube, or 3M-scale work.
 - The policy editor is a fixed form; no generic condition/rule builder.
 - Optimizer accepts only a feasible candidate; accepting creates one draft, never activates.
@@ -83,7 +83,7 @@ docker compose up --build
 3. Time/merchant/velocity/duplicate/outlier rules add review.
 4. Approved-vendor bypass suppresses time, country, and new-merchant reviews only.
 5. Final action = max severity (`deny > review > allow`); every check is explained.
-6. Labels are used only by `computeMetrics`.
+6. Outcome labels are used only by `computeMetrics` and optimizer scoring; the derived label is `bad`/`clean`/`unknown`, and the risk-engine score is never read by a rule.
 
 ## Optimizer
 

@@ -1,5 +1,7 @@
+import { CalibrationPanel } from "@/components/calibration-panel";
 import { prisma } from "@/lib/db";
-import { dateOnly, money, number } from "@/lib/format";
+import { loadDatasetMetadata } from "@/lib/dataset";
+import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@/lib/hash";
 import { ResetButton } from "@/components/reset-button";
 import { MetricCard, PageHeader, cardClass, eyebrowClass, monoClass } from "@/components/ui";
@@ -16,6 +18,8 @@ export default async function DataPage() {
     prisma.policyVersion.count(),
     prisma.transaction.aggregate({ _sum: { amountCents: true } }),
   ]);
+  const dataset = meta ? await loadDatasetMetadata(meta) : null;
+  const partiallyLabeled = dataset !== null && dataset.coverage < 1;
 
   return (
     <div>
@@ -76,13 +80,55 @@ export default async function DataPage() {
               </li>
               <li className="flex gap-3">
                 <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-900" />
-                Runs pin the cutoff and feature version; labels stay out of the evaluator.
+                Runs pin the cutoff, feature version, and label date; labels stay out of the evaluator.
               </li>
             </ul>
           </section>
           <ResetButton />
         </div>
       </div>
+
+      <section className={`${cardClass} mt-6 p-6`}>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className={eyebrowClass}>Outcome labels</p>
+            <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">
+              Observed outcomes, not a stored oracle
+            </h2>
+          </div>
+          <p className="text-xs text-slate-500">90-day maturity window · as-of label date</p>
+        </div>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">
+          Labels are derived from append-only <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">OutcomeEvent</code>{" "}
+          rows as of a label date. A row is <span className="font-medium text-slate-700">unknown</span> while its window is
+          open; unknown rows are excluded from bad-approval and false-rejection rates and are never counted as clean.
+        </p>
+        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            ["Label as of", dataset ? dateOnly(dataset.labelAsOf) : "—"],
+            ["Labeled rows", dataset ? number(dataset.labeledRows) : "—"],
+            ["Unknown rows", dataset ? number(dataset.unknownRows) : "—"],
+            ["Coverage", dataset ? percent(dataset.coverage) : "—"],
+          ].map(([label, value]) => (
+            <div key={label} className="rounded-xl bg-slate-50 p-4">
+              <p className={eyebrowClass}>{label}</p>
+              <p className="mt-2 text-sm font-semibold tabular-nums text-slate-900">{value}</p>
+            </div>
+          ))}
+        </div>
+        {partiallyLabeled ? (
+          <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
+            Partially labeled: {number(dataset.unknownRows)} rows are still inside the 90-day window. They are reported as
+            unknown and excluded from label-dependent rates — not treated as clean.
+          </p>
+        ) : null}
+      </section>
+
+      <CalibrationPanel
+        calibration={dataset?.calibration ?? null}
+        riskEngineVersion={dataset?.riskEngineVersion ?? null}
+        className="mt-6"
+      />
     </div>
   );
 }

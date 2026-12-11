@@ -123,4 +123,24 @@ describe("policy evaluator", () => {
       expect(evaluateAction(item, config)).toBe(evaluatePolicy(item, config).action);
     }
   });
+
+  it("ignores outcome labels and risk-score fields passed alongside the policy inputs", () => {
+    const config = quietConfig();
+    config.rules.afterHours = true;
+    const base = context({ amountCents: 48_000, hourOfDay: 23, isWeekend: true, countryMismatch: true });
+    const labelAndScore = {
+      ...base,
+      expectedAction: "deny",
+      riskOutcome: "bad",
+      riskType: "blocked_category",
+      outcomeSource: "audit_finding",
+      labelMaturedAt: new Date("2025-06-01T12:00:00Z"),
+      riskScore: 99,
+      riskEngineVersion: "risk-engine-sim@1",
+      riskScoreAsOf: base.occurredAt,
+    } as unknown as PolicyContext;
+
+    expect(evaluatePolicy(labelAndScore, config)).toEqual(evaluatePolicy(base, config));
+    expect(evaluateAction(labelAndScore, config)).toBe(evaluateAction(base, config));
+  });
 });

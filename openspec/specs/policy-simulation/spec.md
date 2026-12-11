@@ -83,17 +83,22 @@ The response SHALL report total transactions and counts and rates for allow, rev
 
 ### Requirement: Risk metrics are returned
 
-The response SHALL report bad approvals, bad-approval amount, and bad-approval rate, where a bad approval is an allowed transaction whose oracle expected action is not allow and the rate divides by allowed transactions. It SHALL also report false rejections and false-rejection rate, where a false rejection is a review or deny whose expected action is allow and the rate divides by total transactions.
+The response SHALL report bad approvals, bad-approval amount, and bad-approval rate, where a bad approval is a matured bad-labeled transaction that was allowed and the rate divides by matured allows. It SHALL report false rejections and false-rejection rate, where a false rejection is a matured clean-labeled transaction that was reviewed or denied and the rate divides by matured rows. It SHALL report `labelAsOf`, labeled rows, unknown rows, and coverage.
 
 #### Scenario: Bad-approval rate uses allows as the denominator
 
-- **WHEN** a policy allows 10,000 transactions and 1,180 have a risky label
+- **WHEN** a policy allows 10,000 matured transactions and 1,180 carry bad labels
 - **THEN** the bad-approval rate is 11.8 percent
 
 #### Scenario: False rejection includes review and deny
 
-- **WHEN** a transaction with expected action allow is reviewed
+- **WHEN** a matured clean-labeled transaction is reviewed
 - **THEN** it counts as a false rejection
+
+#### Scenario: Unknown labels are excluded
+
+- **WHEN** a transaction's label has not matured
+- **THEN** it is excluded from bad-approval and false-rejection rates and reported as unknown
 
 ### Requirement: Cost and coverage metrics are returned
 
@@ -111,7 +116,7 @@ The response SHALL report review cost as $12 per review plus $2 per deny, review
 
 ### Requirement: Compact decisions cover every evaluated row
 
-The response SHALL include one compact decision per evaluated row with transaction, employee, department, and merchant identity; amount; action; review tier; reason; primary hit; matched-hit count; baseline action; changed flag; story flag; and oracle label fields. The compact form SHALL be sufficient for the table without a second query per row.
+The response SHALL include one compact decision per evaluated row with transaction, employee, department, and merchant identity; amount; action; review tier; reason; primary hit; matched-hit count; baseline action; changed flag; story flag; label fields (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`); and risk-engine score fields (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`). The compact form SHALL be sufficient for the table without a second query per row.
 
 #### Scenario: Table can render from the response
 

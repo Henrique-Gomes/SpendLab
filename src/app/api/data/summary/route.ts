@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
+import { loadDatasetMetadata } from "@/lib/dataset";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,14 +22,7 @@ export async function GET() {
   ]);
 
   return NextResponse.json({
-    dataset: meta
-      ? {
-          featureVersion: meta.featureVersion,
-          fingerprint: meta.fingerprint,
-          rows: meta.rowCount,
-          lastTransactionAt: meta.lastTransactionAt,
-        }
-      : null,
+    dataset: meta ? await loadDatasetMetadata(meta) : null,
     policy: policy
       ? {
           id: policy.id,

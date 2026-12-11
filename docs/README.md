@@ -7,9 +7,10 @@
 1. `openspec/specs/` — how the system behaves today. Authoritative.
 2. `openspec/changes/` — planned changes and their delta specs.
 3. `docs/demo.md` — the current click-by-click demo.
-4. `docs/decisions.md` — current decisions and rejected alternatives.
-5. `docs/backlog.md` — deferred work and revisit triggers.
-6. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
+4. `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
+5. `docs/decisions.md` — current decisions and rejected alternatives.
+6. `docs/backlog.md` — deferred work and revisit triggers.
+7. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
 
 `AGENTS.md` contains the operating rules for changing the code.
 
@@ -27,6 +28,7 @@ openspec view               # dashboard
 | File | Purpose |
 | --- | --- |
 | `demo.md` | Three-minute demo script using the current seed and optimizer result |
+| `labels.md` | Outcome-event labels, the 90-day window, the risk-engine score, and assumptions |
 | `decisions.md` | Current decisions, rejected alternatives, and upgrade paths |
 | `backlog.md` | Deferred options, follow-ups, and revisit triggers |
 | `research/` | Historical research; async-era assumptions are labeled |

@@ -1,4 +1,5 @@
 import type { Action, Decision, ReviewTier } from "@/lib/domain/evaluator";
+import type { OutcomeSource, RiskOutcome } from "@/lib/domain/labels";
 import type { Metrics } from "@/lib/domain/metrics";
 import type { PolicyConfig } from "@/lib/domain/policy";
 
@@ -22,6 +23,7 @@ export type PolicyView = {
   versions: PolicyVersionView[];
 };
 
+/** Mirrors `CompactDecision` in `src/lib/sim/simulate.ts`. */
 export type CompactDecisionView = {
   transactionId: string;
   occurredAt: string;
@@ -43,9 +45,13 @@ export type CompactDecisionView = {
   baselineAction: Action | null;
   changed: boolean;
   isStory: boolean;
-  expectedAction: string;
+  riskOutcome: RiskOutcome;
   riskType: string;
+  outcomeSource: OutcomeSource;
+  labelMaturedAt: string;
   riskScore: number;
+  riskEngineVersion: string | null;
+  riskScoreAsOf: string | null;
 };
 
 export type FlipView = {
@@ -69,6 +75,10 @@ export type SimulationView = {
     asOf: string;
     from: string | null;
     to: string | null;
+    labelAsOf: string;
+    labeledRows: number;
+    unknownRows: number;
+    coverage: number;
   };
   metrics: Metrics;
   baselineMetrics: Metrics | null;
@@ -82,19 +92,24 @@ export type SimulationView = {
   };
 };
 
+/** Mirrors `EvaluationRowView` in `src/lib/sim/simulate.ts`. */
 export type FeatureDetailView = {
   transactionId: string;
+  featureVersion: string;
   occurredAt: string;
-  amountCents: number;
-  currency: string;
+  employeeId: string;
   employeeName: string;
+  departmentId: string;
   departmentName: string;
   seniority: string;
   employeeCountry: string;
+  merchantId: string;
   merchantName: string;
   merchantCategory: string;
   merchantCountry: string;
   approvedVendor: boolean;
+  amountCents: number;
+  currency: string;
   hourOfDay: number;
   dayOfWeek: number;
   isWeekend: boolean;
@@ -109,9 +124,15 @@ export type FeatureDetailView = {
   amountZscore: number;
   isNewMerchant: boolean;
   countryMismatch: boolean;
-  expectedAction: string;
+  riskOutcome: RiskOutcome;
   riskType: string;
+  outcomeSource: OutcomeSource;
+  labelMaturedAt: string;
   riskScore: number;
+  riskEngineVersion: string | null;
+  riskScoreAsOf: string | null;
+  isStory: boolean;
+  createdAt: string;
 };
 
 export type EvaluationDetailView = {

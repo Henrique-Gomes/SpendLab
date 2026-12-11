@@ -22,7 +22,7 @@ The seed SHALL use seed `1337`, feature version `features-v1`, and a 2025 window
 
 ### Requirement: Every transaction has one live feature row
 
-Each transaction SHALL have exactly one live `PolicyFeatureRow` keyed by `transactionId`, carrying the feature version and the policy inputs needed by the evaluator: identity, occurred time, amount and currency, employee and department attributes, merchant attributes, time features, spend aggregates, velocity and duplicate counts, z-score, new-merchant and country-mismatch flags, oracle labels, and the story flag.
+Each transaction SHALL have exactly one live `PolicyFeatureRow` keyed by `transactionId`, carrying the feature version and the policy inputs needed by the evaluator: identity, occurred time, amount and currency, employee and department attributes, merchant attributes, time features, spend aggregates, velocity and duplicate counts, z-score, new-merchant and country-mismatch flags, risk-engine score fields, derived outcome label fields, and the story flag.
 
 #### Scenario: Feature row exists for each transaction
 
@@ -76,19 +76,24 @@ The feature row SHALL include the amount z-score, new-merchant flag, and country
 - **WHEN** an employee has no prior transaction at a merchant
 - **THEN** the new-merchant flag is true
 
-### Requirement: Oracle labels are isolated
+### Requirement: Outcome labels are isolated
 
-The feature row SHALL store `expectedAction`, `riskType`, and `riskScore`, but these labels SHALL NOT enter `PolicyContext` or the evaluator. They SHALL be used only by metrics and optimizer scoring.
+The feature row SHALL expose the as-of label fields `riskOutcome`, `riskType`, `outcomeSource`, and `labelMaturedAt`, derived from outcome events. These labels SHALL NOT enter `PolicyContext` or the evaluator. They SHALL be used only by metrics and optimizer scoring.
 
 #### Scenario: Evaluator cannot see labels
 
 - **WHEN** a transaction is evaluated
-- **THEN** the decision is unchanged if its labels are altered
+- **THEN** the decision is unchanged if its outcome label is altered
 
 #### Scenario: Metrics use labels
 
 - **WHEN** metrics are computed
-- **THEN** bad approvals and false rejections are derived from the labels
+- **THEN** bad approvals and false rejections are derived from matured outcome labels
+
+#### Scenario: Unknown labels are represented
+
+- **WHEN** a transaction's maturity window has not elapsed
+- **THEN** its label is `unknown` and it is excluded from label-dependent rates
 
 ### Requirement: Reset truncates and reseeds
 

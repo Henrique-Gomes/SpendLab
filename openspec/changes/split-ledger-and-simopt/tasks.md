@@ -55,4 +55,5 @@
 
 ## Workflow follow-up
 
+- If `adopt-outcome-feedback` is applied first, rebase this change's spend-dataset feature-row delta and seed/consumer tasks onto the outcome label model before applying.
 - Archive this change with `openspec-archive-change` after review and a green verification run; verify the archived specs are the new baseline.

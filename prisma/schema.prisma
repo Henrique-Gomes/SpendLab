@@ -154,9 +154,10 @@ model PolicyFeatureRow {
   amountZscore                      Float
   isNewMerchant                     Boolean
   countryMismatch                   Boolean
-  expectedAction                    String
   riskType                          String
   riskScore                         Int
+  riskEngineVersion                 String?
+  riskScoreAsOf                     DateTime?
   isStory                           Boolean     @default(false)
   createdAt                         DateTime    @default(now())
 
@@ -174,5 +175,21 @@ model FeatureMeta {
   seed              Int
   rowCount          Int
   lastTransactionAt DateTime?
+  labelAsOf         DateTime?
+  riskEngineVersion String?
+  calibration       Json?
   seededAt          DateTime  @default(now())
+}
+
+model OutcomeEvent {
+  id            String   @id
+  transactionId String
+  source        String
+  outcome       String
+  riskType      String
+  observedAt    DateTime
+  amountCents   Int?
+
+  @@index([transactionId])
+  @@index([observedAt])
 }

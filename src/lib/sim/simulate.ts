@@ -1,6 +1,19 @@
 import type { PolicyFeatureRow } from "@prisma/client";
 import { prisma } from "../db";
 import { evaluatePolicy, type Action, type Decision, type PolicyContext, type ReviewTier } from "../domain/evaluator";
+import {
+  DEFAULT_LABEL_AS_OF,
+  deriveLabels,
+  labelMaturedAt,
+  summarizeLabels,
+  type EventSource,
+  type LabelSummary,
+  type OutcomeEventLike,
+  type OutcomeKind,
+  type OutcomeSource,
+  type RiskOutcome,
+  type RowLabel,
+} from "../domain/labels";
 import { computeMetrics, type Metrics, type ScoredRow } from "../domain/metrics";
 import { parsePolicyConfig, type PolicyConfig } from "../domain/policy";
 import { hashConfig } from "../hash";
@@ -26,9 +39,55 @@ export type CompactDecision = {
   baselineAction: Action | null;
   changed: boolean;
   isStory: boolean;
-  expectedAction: string;
+  riskOutcome: RiskOutcome;
   riskType: string;
+  outcomeSource: OutcomeSource;
+  labelMaturedAt: string;
   riskScore: number;
+  riskEngineVersion: string | null;
+  riskScoreAsOf: string | null;
+};
+
+export type EvaluationRowView = {
+  transactionId: string;
+  featureVersion: string;
+  occurredAt: string;
+  employeeId: string;
+  employeeName: string;
+  departmentId: string;
+  departmentName: string;
+  seniority: string;
+  employeeCountry: string;
+  merchantId: string;
+  merchantName: string;
+  merchantCategory: string;
+  merchantCountry: string;
+  approvedVendor: boolean;
+  amountCents: number;
+  currency: string;
+  hourOfDay: number;
+  dayOfWeek: number;
+  isWeekend: boolean;
+  employeeDailySpendCents: number;
+  employeeMonthlySpendCents: number;
+  departmentMonthlySpendCents: number;
+  employeeCategoryMonthlySpendCents: number;
+  employeeTxnCount24h: number;
+  employeeTxnCount7d: number;
+  employeeMerchantTxnCount30d: number;
+  duplicateCount48h: number;
+  amountZscore: number;
+  isNewMerchant: boolean;
+  countryMismatch: boolean;
+  riskOutcome: RiskOutcome;
+  riskType: string;
+  outcomeSource: OutcomeSource;
+  labelMaturedAt: string;
+  riskScore: number;
+  riskEngineVersion: string | null;
+  riskScoreAsOf: string | null;
+  isStory: boolean;
+  createdAt: string;
 };
 
 export type Flip = {
@@ -52,6 +111,10 @@ export type SimulationResponse = {
     asOf: string;
     from: string | null;
     to: string | null;
+    labelAsOf: string;
+    labeledRows: number;
+    unknownRows: number;
+    coverage: number;
   };
   metrics: Metrics;
   baselineMetrics: Metrics | null;
@@ -70,6 +133,7 @@ export type FeatureMetaRow = {
   fingerprint: string;
   rowCount: number;
   lastTransactionAt: Date | null;
+  labelAsOf: Date | null;
 };
 
 export async function getFeatureMeta(): Promise<FeatureMetaRow> {
@@ -80,6 +144,7 @@ export async function getFeatureMeta(): Promise<FeatureMetaRow> {
     fingerprint: meta.fingerprint,
     rowCount: meta.rowCount,
     lastTransactionAt: meta.lastTransactionAt,
+    labelAsOf: meta.labelAsOf,
   };
 }
 
@@ -108,8 +173,61 @@ export async function loadFeatureRows(options?: {
   return { meta, rows };
 }
 
-export function toScoredRow(row: PolicyFeatureRow): ScoredRow {
-  return row as unknown as ScoredRow;
+export type LabeledRows = {
+  meta: FeatureMetaRow;
+  rows: PolicyFeatureRow[];
+  labels: Map<string, RowLabel>;
+  labelSummary: LabelSummary;
+  labelAsOf: Date;
+};
+
+/** Narrows stored outcome-event rows to the label-derivation shape. */
+export function toOutcomeEventLikes(
+  events: readonly {
+    transactionId: string;
+    source: string;
+    outcome: string;
+    riskType: string;
+    observedAt: Date;
+  }[],
+): OutcomeEventLike[] {
+  return events.map((event) => ({
+    transactionId: event.transactionId,
+    source: event.source as EventSource,
+    outcome: event.outcome as OutcomeKind,
+    riskType: event.riskType,
+    observedAt: event.observedAt,
+  }));
+}
+
+/** Loads feature rows plus the outcome label view as of the dataset (or requested) label date. */
+export async function loadLabeledRows(options?: {
+  asOf?: Date;
+  from?: Date;
+  to?: Date;
+  labelAsOf?: Date;
+}): Promise<LabeledRows> {
+  const { meta, rows } = await loadFeatureRows({
+    asOf: options?.asOf,
+    from: options?.from,
+    to: options?.to,
+  });
+  const labelAsOf = options?.labelAsOf ?? meta.labelAsOf ?? DEFAULT_LABEL_AS_OF;
+
+  const stored = await prisma.outcomeEvent.findMany({
+    where: { observedAt: { lte: labelAsOf } },
+    select: { transactionId: true, source: true, outcome: true, riskType: true, observedAt: true },
+  });
+  const events = toOutcomeEventLikes(stored);
+
+  const derived = deriveLabels(rows, events, labelAsOf);
+  const labels = new Map(derived.map((label) => [label.transactionId, label]));
+
+  return { meta, rows, labels, labelSummary: summarizeLabels(derived), labelAsOf };
+}
+
+export function toScoredRow(row: PolicyFeatureRow, label?: RowLabel | null): ScoredRow {
+  return { ...row, riskOutcome: label?.riskOutcome ?? "unknown" } as unknown as ScoredRow;
 }
 
 export function evaluateRows(rows: ScoredRow[], config: PolicyConfig) {
@@ -119,11 +237,23 @@ export function evaluateRows(rows: ScoredRow[], config: PolicyConfig) {
   }));
 }
 
-function compactDecision(
+function pendingLabel(row: PolicyFeatureRow): RowLabel {
+  return {
+    transactionId: row.transactionId,
+    riskOutcome: "unknown",
+    riskType: "none",
+    outcomeSource: "pending",
+    labelMaturedAt: labelMaturedAt(row.occurredAt),
+  };
+}
+
+export function compactDecision(
   row: PolicyFeatureRow,
   decision: Decision,
   baseline: Decision | null,
+  label?: RowLabel | null,
 ): CompactDecision {
+  const resolved = label ?? pendingLabel(row);
   return {
     transactionId: row.transactionId,
     occurredAt: row.occurredAt.toISOString(),
@@ -152,9 +282,58 @@ function compactDecision(
     baselineAction: baseline?.action ?? null,
     changed: baseline ? baseline.action !== decision.action : false,
     isStory: row.isStory,
-    expectedAction: row.expectedAction,
-    riskType: row.riskType,
+    riskOutcome: resolved.riskOutcome,
+    riskType: resolved.riskType,
+    outcomeSource: resolved.outcomeSource,
+    labelMaturedAt: resolved.labelMaturedAt.toISOString(),
     riskScore: row.riskScore,
+    riskEngineVersion: row.riskEngineVersion,
+    riskScoreAsOf: row.riskScoreAsOf ? row.riskScoreAsOf.toISOString() : null,
+  };
+}
+
+/** Single-transaction view: policy inputs plus the derived label and the score's provenance. */
+export function evaluationRowView(row: PolicyFeatureRow, label: RowLabel): EvaluationRowView {
+  return {
+    transactionId: row.transactionId,
+    featureVersion: row.featureVersion,
+    occurredAt: row.occurredAt.toISOString(),
+    employeeId: row.employeeId,
+    employeeName: row.employeeName,
+    departmentId: row.departmentId,
+    departmentName: row.departmentName,
+    seniority: row.seniority,
+    employeeCountry: row.employeeCountry,
+    merchantId: row.merchantId,
+    merchantName: row.merchantName,
+    merchantCategory: row.merchantCategory,
+    merchantCountry: row.merchantCountry,
+    approvedVendor: row.approvedVendor,
+    amountCents: row.amountCents,
+    currency: row.currency,
+    hourOfDay: row.hourOfDay,
+    dayOfWeek: row.dayOfWeek,
+    isWeekend: row.isWeekend,
+    employeeDailySpendCents: row.employeeDailySpendCents,
+    employeeMonthlySpendCents: row.employeeMonthlySpendCents,
+    departmentMonthlySpendCents: row.departmentMonthlySpendCents,
+    employeeCategoryMonthlySpendCents: row.employeeCategoryMonthlySpendCents,
+    employeeTxnCount24h: row.employeeTxnCount24h,
+    employeeTxnCount7d: row.employeeTxnCount7d,
+    employeeMerchantTxnCount30d: row.employeeMerchantTxnCount30d,
+    duplicateCount48h: row.duplicateCount48h,
+    amountZscore: row.amountZscore,
+    isNewMerchant: row.isNewMerchant,
+    countryMismatch: row.countryMismatch,
+    riskOutcome: label.riskOutcome,
+    riskType: label.riskType,
+    outcomeSource: label.outcomeSource,
+    labelMaturedAt: label.labelMaturedAt.toISOString(),
+    riskScore: row.riskScore,
+    riskEngineVersion: row.riskEngineVersion,
+    riskScoreAsOf: row.riskScoreAsOf ? row.riskScoreAsOf.toISOString() : null,
+    isStory: row.isStory,
+    createdAt: row.createdAt.toISOString(),
   };
 }
 
@@ -181,23 +360,27 @@ export async function simulatePolicy(input: {
 
   const config = parsePolicyConfig(version.config);
   const baselineConfig = baselineVersion ? parsePolicyConfig(baselineVersion.config) : null;
-  const { meta, rows } = await loadFeatureRows({ from: input.from, to: input.to, asOf: input.asOf });
+  const labeled = await loadLabeledRows({ from: input.from, to: input.to, asOf: input.asOf });
+  const { meta, rows, labels } = labeled;
 
   const scored = rows.map((row) => {
     const baselineDecision = baselineConfig ? evaluatePolicy(row, baselineConfig) : null;
     const decision = evaluatePolicy(row, config);
     return {
       row,
+      scoredRow: toScoredRow(row, labels.get(row.transactionId)),
       decision,
       baselineDecision,
     };
   });
 
-  const metrics = computeMetrics(scored.map(({ row, decision }) => ({ row: toScoredRow(row), decision })));
+  const metrics = computeMetrics(
+    scored.map(({ scoredRow, decision }) => ({ row: scoredRow, decision })),
+  );
   const baselineMetrics = baselineConfig
     ? computeMetrics(
-        scored.map(({ row, baselineDecision }) => ({
-          row: toScoredRow(row),
+        scored.map(({ scoredRow, baselineDecision }) => ({
+          row: scoredRow,
           decision: baselineDecision!,
         })),
       )
@@ -240,11 +423,15 @@ export async function simulatePolicy(input: {
       asOf: (input.asOf ?? meta.lastTransactionAt ?? new Date()).toISOString(),
       from: input.from ? input.from.toISOString() : null,
       to: input.to ? input.to.toISOString() : null,
+      labelAsOf: labeled.labelAsOf.toISOString(),
+      labeledRows: labeled.labelSummary.labeled,
+      unknownRows: labeled.labelSummary.unknown,
+      coverage: labeled.labelSummary.coverage,
     },
     metrics,
     baselineMetrics,
     decisions: scored.map(({ row, decision, baselineDecision }) =>
-      compactDecision(row, decision, baselineDecision),
+      compactDecision(row, decision, baselineDecision, labels.get(row.transactionId)),
     ),
     flips: {
       total: totalFlips,
@@ -260,7 +447,7 @@ export async function evaluateTransaction(input: {
   policyVersionId: string;
   transactionId: string;
 }): Promise<{
-  row: PolicyFeatureRow;
+  row: EvaluationRowView;
   decision: Decision;
   policyVersion: { id: string; version: number; status: string };
 }> {
@@ -270,11 +457,21 @@ export async function evaluateTransaction(input: {
   });
   if (!version) throw new Error("POLICY_VERSION_NOT_FOUND");
 
-  const row = await prisma.policyFeatureRow.findUnique({ where: { transactionId: input.transactionId } });
+  const [row, meta] = await Promise.all([
+    prisma.policyFeatureRow.findUnique({ where: { transactionId: input.transactionId } }),
+    prisma.featureMeta.findUnique({ where: { id: "current" } }),
+  ]);
   if (!row) throw new Error("TRANSACTION_NOT_FOUND");
 
+  const labelAsOf = meta?.labelAsOf ?? DEFAULT_LABEL_AS_OF;
+  const events = await prisma.outcomeEvent.findMany({
+    where: { transactionId: row.transactionId, observedAt: { lte: labelAsOf } },
+    select: { transactionId: true, source: true, outcome: true, riskType: true, observedAt: true },
+  });
+  const [label] = deriveLabels([row], toOutcomeEventLikes(events), labelAsOf);
+
   return {
-    row,
+    row: evaluationRowView(row, label),
     decision: evaluatePolicy(row, parsePolicyConfig(version.config)),
     policyVersion: { id: version.id, version: version.version, status: version.status },
   };

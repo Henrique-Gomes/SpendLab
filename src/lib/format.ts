@@ -34,6 +34,10 @@ export function dateOnly(value: Date | string): string {
   }).format(new Date(value));
 }
 
+export function outcomeSourceLabel(source: string): string {
+  return source.replaceAll("_", " ");
+}
+
 export function classNames(...values: (string | false | null | undefined)[]): string {
   return values.filter(Boolean).join(" ");
 }

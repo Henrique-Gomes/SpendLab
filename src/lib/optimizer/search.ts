@@ -7,11 +7,18 @@ import { clampKnob, getKnobValue, KNOBS, knobById, setKnobValue, type Knob } fro
 
 export const OPTIMIZER_VERSION = "coordinate-hill-climb@2";
 
+/** Minimum rows the search needs; also the minimum matured, labeled population. */
+export const MIN_DATASET_ROWS = 100;
+
 export type OptimizerDataset = {
   featureVersion: string;
   fingerprint: string;
   rows: number;
   asOf: string;
+  labelAsOf: string;
+  labeledRows: number;
+  unknownRows: number;
+  coverage: number;
 };
 
 export type OptimizerInput = {
@@ -125,16 +132,17 @@ function measureFast(config: PolicyConfig, rows: ScoredRow[]): FastMetrics {
 
   for (const row of rows) {
     const action = evaluateAction(row as unknown as PolicyContext, config);
-    const risky = row.expectedAction !== "allow";
+    const bad = row.riskOutcome === "bad";
+    const clean = row.riskOutcome === "clean";
     if (action === "allow") {
       allow += 1;
-      if (risky) badApprovals += 1;
+      if (bad) badApprovals += 1;
     } else if (action === "review") {
       review += 1;
-      if (!risky) falseRejections += 1;
+      if (clean) falseRejections += 1;
     } else {
       deny += 1;
-      if (!risky) falseRejections += 1;
+      if (clean) falseRejections += 1;
     }
   }
 
@@ -170,6 +178,14 @@ function splitRows(rows: ScoredRow[]) {
   };
 }
 
+/**
+ * The search only sees matured labels: `unknown` rows never reach the splits, the in-loop
+ * guard, the reported metrics, the flips, or the history.
+ */
+function maturedRows(rows: ScoredRow[]): ScoredRow[] {
+  return rows.filter((row) => row.riskOutcome !== "unknown");
+}
+
 function relativeReduction(candidate: number, baseline: number): number {
   return baseline === 0 ? 0 : 1 - candidate / baseline;
 }
@@ -180,9 +196,13 @@ function relativeIncrease(candidate: number, baseline: number): number {
 
 export function runOptimizer(input: OptimizerInput): OptimizerResult {
   const startedAt = Date.now();
-  const { train, validation } = splitRows(input.rows);
-  if (input.rows.length < 100 || train.length === 0 || validation.length === 0) {
+  const labeled = maturedRows(input.rows);
+  if (input.rows.length < MIN_DATASET_ROWS) {
     throw new Error("INSUFFICIENT_DATA");
+  }
+  const { train, validation } = splitRows(labeled);
+  if (labeled.length < MIN_DATASET_ROWS || train.length === 0 || validation.length === 0) {
+    throw new Error("INSUFFICIENT_LABELED_DATA");
   }
 
   const selectedKnobs = input.selectedKnobIds
@@ -369,17 +389,17 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
 
   const baselineTrain = measure(input.baseline, train);
   const baselineValidation = measure(input.baseline, validation);
-  const baselineAll = measure(input.baseline, input.rows);
+  const baselineAll = measure(input.baseline, labeled);
   const candidateTrain = measure(chosen.config, train);
   const candidateValidation = measure(chosen.config, validation);
-  const candidateAll = measure(chosen.config, input.rows);
+  const candidateAll = measure(chosen.config, labeled);
 
   const flips: OptimizerFlip[] = [];
   let toAllow = 0;
   let toReview = 0;
   let toDeny = 0;
   let totalFlips = 0;
-  for (const row of input.rows) {
+  for (const row of labeled) {
     const baselineAction = evaluateAction(row as unknown as PolicyContext, input.baseline);
     const candidateAction = evaluateAction(row as unknown as PolicyContext, chosen.config);
     if (baselineAction === candidateAction) continue;

@@ -28,19 +28,14 @@ The feature row SHALL expose the as-of label fields `riskOutcome`, `riskType`, `
 
 ### Requirement: Every transaction has one live feature row
 
-Each transaction delivered to analytics SHALL have exactly one live `PolicyFeatureRow` keyed by `transactionId`, carrying the feature version and the policy inputs needed by the evaluator: identity, occurred time, amount and currency, employee and department attributes, merchant attributes, time features, spend aggregates, velocity and duplicate counts, z-score, new-merchant and country-mismatch flags, risk-engine score fields, derived outcome label fields, and the story flag.
+Each transaction SHALL have exactly one live `PolicyFeatureRow` keyed by `transactionId`, carrying the feature version and the policy inputs needed by the evaluator: identity, occurred time, amount and currency, employee and department attributes, merchant attributes, time features, spend aggregates, velocity and duplicate counts, z-score, new-merchant and country-mismatch flags, risk-engine score fields, derived outcome label fields, and the story flag.
 
 #### Scenario: Feature row exists for each transaction
 
-- **WHEN** the seed's events are fully drained
-- **THEN** the analytics feature row count equals the ledger transaction count
+- **WHEN** the seed completes
+- **THEN** the feature row count equals the transaction count
 
 #### Scenario: Row is self-contained
 
 - **WHEN** the simulator or optimizer reads a feature row
 - **THEN** it can evaluate the transaction without joining employee, merchant, or department tables
-
-#### Scenario: Loss leaves a gap
-
-- **WHEN** an event is never delivered
-- **THEN** no feature row exists for that transaction and the analytics count is lower than the ledger count

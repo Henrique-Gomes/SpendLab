@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { errorResponse, validationError } from "@/lib/api";
+import { errorResponse, parseDate, validationError } from "@/lib/api";
 import { prisma } from "@/lib/db";
 import { parsePolicyConfig } from "@/lib/domain/policy";
 import { DEFAULT_KNOB_IDS } from "@/lib/optimizer/knobs";
 import { runOptimizer } from "@/lib/optimizer/search";
-import { loadFeatureRows, toScoredRow } from "@/lib/sim/simulate";
+import { loadLabeledRows, toScoredRow } from "@/lib/sim/simulate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,6 +13,7 @@ export const maxDuration = 60;
 
 const schema = z.object({
   baselineVersionId: z.string().min(1),
+  labelAsOf: z.string().optional().nullable(),
   knobIds: z.array(z.string()).min(1).max(20).optional(),
   targetReviewReduction: z.number().min(0).max(0.9).default(0.3),
   minReviewReduction: z.number().min(0).max(0.9).default(0.2),
@@ -36,11 +37,13 @@ export async function POST(request: Request) {
   if (!version) return errorResponse(404, "POLICY_VERSION_NOT_FOUND", "Baseline policy version not found");
 
   try {
+    const labelAsOf = parseDate(parsed.data.labelAsOf, "labelAsOf");
     const baseline = parsePolicyConfig(version.config);
-    const { meta, rows } = await loadFeatureRows();
+    const labeled = await loadLabeledRows({ labelAsOf });
+    const { meta, rows, labels, labelSummary } = labeled;
     const result = runOptimizer({
       baseline,
-      rows: rows.map(toScoredRow),
+      rows: rows.map((row) => toScoredRow(row, labels.get(row.transactionId))),
       selectedKnobIds: parsed.data.knobIds ?? DEFAULT_KNOB_IDS,
       targetReviewReduction: parsed.data.targetReviewReduction,
       minReviewReduction: parsed.data.minReviewReduction,
@@ -55,6 +58,10 @@ export async function POST(request: Request) {
         fingerprint: meta.fingerprint,
         rows: rows.length,
         asOf: (meta.lastTransactionAt ?? new Date()).toISOString(),
+        labelAsOf: labeled.labelAsOf.toISOString(),
+        labeledRows: labelSummary.labeled,
+        unknownRows: labelSummary.unknown,
+        coverage: labelSummary.coverage,
       },
     });
     return NextResponse.json(result);
@@ -62,6 +69,16 @@ export async function POST(request: Request) {
     const message = error instanceof Error ? error.message : "Unknown error";
     if (message === "DATASET_NOT_SEEDED" || message === "INSUFFICIENT_DATA") {
       return errorResponse(422, message, "The seeded dataset is not ready");
+    }
+    if (message === "INSUFFICIENT_LABELED_DATA") {
+      return errorResponse(
+        422,
+        message,
+        "Too few matured labeled rows at this label date; use a later label date or a larger dataset",
+      );
+    }
+    if (message.startsWith("INVALID_DATE")) {
+      return errorResponse(400, "INVALID_DATE", message);
     }
     if (message === "NO_KNOBS_SELECTED") {
       return errorResponse(400, message, "Select at least one valid knob");

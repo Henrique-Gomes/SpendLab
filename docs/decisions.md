@@ -25,11 +25,16 @@ Current decisions and the alternatives they rejected. Historical rows are labele
 | 19 | Client-side decision paging in the simulator | The 30k response is ~19 MB; server paging is a scale step, not a demo requirement | Server-side decision table or result artifact in v1 | Current |
 | 20 | No activation endpoint; the seeded version is active | The demo's version lifecycle is draft creation, comparison, and simulation | Activation/archival workflow; approval inbox for policy changes | Current limitation |
 | 21 | Docs are not a behavior contract | Two stale documentation sets caused ambiguity; OpenSpec is authoritative | Keeping `docs/` or `spec/` as a parallel spec | Current |
+| 22 | Observed outcome labels: append-only `OutcomeEvent` rows, a 90-day maturity window, and reported coverage (labeled rows / total) | Real systems see delayed, incomplete outcomes, not a counterfactual ground truth; a stored oracle column has no provenance and hides maturity. Missing labels are assumed independent of the policy — selection bias from reviewed rows is ignored by design and coverage is reported instead | Keeping the `expectedAction` column; a materialized per-transaction label table; per-source maturity windows; labeling a sample only; propensity weighting or off-policy correction | Current |
+| 23 | The risk-engine score is a report-only decision-time input | The score and the label are different objects: the score is an imperfect input, the observed outcome is the judge; a rule would change the fixed policy schema, editor, knob contract, and demo numbers | Using the score as a label or as imputation for unknown rows; adding a score rule or optimizer knob in this change; dropping the score | Current |
 
 ## Rejected alternatives not tied to a single row
 
 | Alternative | Reason |
 | --- | --- |
+| Stored oracle label (`PolicyFeatureRow.expectedAction`) as ground truth | The column has no provenance or maturity; labels are derived from outcome events as of a label date, and the column was dropped in migration `20261211150000_drop_expected_action`. |
+| Risk score as a label, a proxy label, or imputation for unknown rows | The score is a decision-time estimate, not the judge; using it to fill labels reintroduces an oracle with a model's bias and a feedback loop. |
+| Risk-score policy rule or optimizer knob in this change | Out of scope: it would change the fixed policy schema, the editor, the knob contract, and the documented demo numbers. Tracked in `docs/backlog.md`. |
 | pg-boss, BullMQ, graphile-worker | The stateless model has no background jobs; adding a queue would reintroduce the deleted async scaffold. |
 | Unified `Run` + `RunDecision` | Only useful for async jobs, progress, and history; the synchronous response is the result. |
 | JSON decision blobs in a run row | No run row exists; decisions are compact response rows. |

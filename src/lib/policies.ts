@@ -5,7 +5,7 @@ import { parsePolicyConfig, type PolicyConfig } from "./domain/policy";
 import { evaluatePolicy } from "./domain/evaluator";
 import { computeMetrics } from "./domain/metrics";
 import { hashConfig } from "./hash";
-import { loadFeatureRows, toScoredRow } from "./sim/simulate";
+import { loadLabeledRows, toScoredRow } from "./sim/simulate";
 
 export async function listPolicies() {
   return prisma.policy.findMany({
@@ -48,10 +48,10 @@ export async function createPolicyVersion(params: {
     _max: { version: true },
   });
   const nextVersion = (latest._max.version ?? 0) + 1;
-  const { rows } = await loadFeatureRows();
+  const { rows, labels } = await loadLabeledRows();
   const metrics = computeMetrics(
     rows.map((row) => ({
-      row: toScoredRow(row),
+      row: toScoredRow(row, labels.get(row.transactionId)),
       decision: evaluatePolicy(row, config),
     })),
   );

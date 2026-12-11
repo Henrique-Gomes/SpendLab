@@ -245,7 +245,7 @@ export function SimulatorClient() {
                   ? deltaDetail(result.metrics.badApprovalRate, baselineMetrics.badApprovalRate, (value) =>
                       `${value >= 0 ? "+" : ""}${(value * 100).toFixed(1)} pp`,
                     )
-                  : `${number(result.metrics.badApprovals)} allowed risky`
+                  : `${number(result.metrics.badApprovals)} allowed bad-outcome txns`
               }
               tone="rose"
             />

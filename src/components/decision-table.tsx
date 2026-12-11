@@ -3,9 +3,10 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CompactDecisionView, EvaluationDetailView } from "@/lib/ui-types";
 import type { Action } from "@/lib/domain/evaluator";
-import { classNames, dateTime, money, number, percent } from "@/lib/format";
+import { classNames, dateOnly, dateTime, money, number, outcomeSourceLabel } from "@/lib/format";
 import {
   ActionBadge,
+  ObservedOutcome,
   buttonGhostClass,
   cardClass,
   eyebrowClass,
@@ -151,7 +152,7 @@ export function DecisionTable({
         </div>
 
         <div className="scroll-area max-h-[620px] overflow-auto">
-          <table className="w-full min-w-[980px] text-left text-sm">
+          <table className="w-full min-w-[1080px] text-left text-sm">
             <thead className="sticky top-0 z-10 border-b border-slate-100 bg-slate-50 text-[11px] uppercase tracking-[0.12em] text-slate-400">
               <tr>
                 <th className="px-4 py-3 font-semibold">Date</th>
@@ -159,6 +160,7 @@ export function DecisionTable({
                 <th className="px-4 py-3 font-semibold">Merchant</th>
                 <th className="px-4 py-3 font-semibold">Amount</th>
                 <th className="px-4 py-3 font-semibold">Decision</th>
+                <th className="px-4 py-3 font-semibold">Observed outcome</th>
                 <th className="px-4 py-3 font-semibold">Primary reason</th>
                 <th className="px-4 py-3 font-semibold">Baseline</th>
               </tr>
@@ -204,6 +206,17 @@ export function DecisionTable({
                         </span>
                       ) : null}
                     </div>
+                  </td>
+                  <td className="px-4 py-3">
+                    <ObservedOutcome
+                      outcome={decision.riskOutcome}
+                      source={decision.outcomeSource}
+                      maturedAt={decision.labelMaturedAt}
+                      size="sm"
+                    />
+                    <span className="mt-1 block text-[10px] text-slate-400">
+                      score {decision.riskScore} · estimate
+                    </span>
                   </td>
                   <td className="max-w-[300px] px-4 py-3 text-xs text-slate-500">
                     <span className="line-clamp-2">{decision.reason}</span>
@@ -301,11 +314,17 @@ export function DecisionTable({
                 <p className="mt-2 text-sm font-semibold text-slate-900">{selected.reason}</p>
                 <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
                   <span className="rounded-full bg-white px-2 py-1">
-                    Oracle label: <span className="font-semibold capitalize">{selected.expectedAction}</span>
+                    Observed outcome:{" "}
+                    <span className="font-semibold capitalize">{selected.riskOutcome}</span>
+                    {selected.riskOutcome === "unknown"
+                      ? ` · matures on ${dateOnly(selected.labelMaturedAt)}`
+                      : ` · ${outcomeSourceLabel(selected.outcomeSource)}`}
                   </span>
                   <span className="rounded-full bg-white px-2 py-1">
-                    Risk: <span className="font-semibold capitalize">{selected.riskType.replaceAll("_", " ")}</span>{" "}
-                    ({selected.riskScore})
+                    Risk type: <span className="font-semibold capitalize">{selected.riskType.replaceAll("_", " ")}</span>
+                  </span>
+                  <span className="rounded-full bg-white px-2 py-1">
+                    Risk score: <span className="font-semibold">{selected.riskScore}/100</span> · estimate
                   </span>
                   {selected.reviewTier ? (
                     <span className="rounded-full bg-white px-2 py-1">
@@ -424,8 +443,15 @@ export function DecisionTable({
                         {detail.row.merchantName} · {detail.row.merchantCategory} · {detail.row.merchantCountry}
                       </span>
                       <span>
-                        Reviewed {percent(detail.row.riskScore / 100, 0)} risk score · expected{" "}
-                        {detail.row.expectedAction}
+                        Observed outcome: {detail.row.riskOutcome}
+                        {detail.row.riskOutcome === "unknown"
+                          ? ` (matures on ${dateOnly(detail.row.labelMaturedAt)})`
+                          : ` · ${outcomeSourceLabel(detail.row.outcomeSource)}`}
+                      </span>
+                      <span>
+                        Risk-engine score {detail.row.riskScore}/100 · estimate, not ground truth
+                        {detail.row.riskEngineVersion ? ` · ${detail.row.riskEngineVersion}` : ""}
+                        {detail.row.riskScoreAsOf ? ` · as of ${dateOnly(detail.row.riskScoreAsOf)}` : ""}
                       </span>
                     </div>
                   </section>

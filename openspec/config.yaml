@@ -5,7 +5,9 @@ context: |
   SpendLab is one Next.js app plus Postgres. Simulation and optimization are
   synchronous HTTP calls; no worker, queue, Run table, retries, or dataset snapshots.
   The policy editor is a fixed form; no generic condition/rule builder.
-  Labels (expectedAction, riskType, riskScore) never enter PolicyContext or the evaluator.
+  Outcome labels (riskOutcome, riskType, outcomeSource, labelMaturedAt) never enter
+  PolicyContext or the evaluator. riskScore is a report-only decision-time input and is
+  not read in this build.
   Preserve the deterministic seed and documented demo numbers.
   Verify specs with `openspec validate --all`; code with `npm run verify`.
 
