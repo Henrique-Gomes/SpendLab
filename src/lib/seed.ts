@@ -652,7 +652,7 @@ export async function seedDatabase(): Promise<SeedSummary> {
     data: {
       id: policyId,
       name: "Corporate spend policy",
-      description: "Baseline policy for the SpendLab demo.",
+      description: "Baseline policy for corporate spend.",
     },
   });
   await prisma.policyVersion.create({

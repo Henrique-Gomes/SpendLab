@@ -30,7 +30,7 @@ export function ResetButton() {
       <p className={eyebrowClass}>Destructive action</p>
       <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Reset the sandbox</h2>
       <p className="mt-2 text-sm leading-6 text-slate-500">
-        Truncates the seeded transactions, feature rows, policies, and versions, then rebuilds the deterministic demo. Any drafts
+        Truncates the seeded transactions, feature rows, policies, and versions, then rebuilds the deterministic dataset. Any drafts
         you created will be removed.
       </p>
       {message ? (

@@ -33,7 +33,7 @@ export default async function PoliciesPage() {
       {policies.length === 0 ? (
         <EmptyState
           title="No policies yet"
-          description="Seed the demo dataset to create the baseline corporate spend policy."
+          description="Seed the dataset to create the baseline corporate spend policy."
           action={
             <Link className={buttonSecondaryClass} href="/data">
               Seed data

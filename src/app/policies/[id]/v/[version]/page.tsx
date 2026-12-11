@@ -27,7 +27,7 @@ export default async function PolicyVersionPage({
       <PageHeader
         eyebrow={`Policy · v${policyVersion.version}`}
         title={policyVersion.status === "active" ? "Edit active policy as a draft" : "Edit draft policy"}
-        description="This fixed set of knobs is the demo's policy editor. Saving creates a new immutable version; the active policy is not overwritten."
+        description="This fixed set of knobs is the policy editor. Saving creates a new immutable version; the active policy is not overwritten."
         actions={
           <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
             Back to policy

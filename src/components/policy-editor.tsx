@@ -366,7 +366,7 @@ export function PolicyEditor({
               ))}
             </div>
             <p className="mt-2 text-[11px] leading-5 text-slate-500">
-              Category blocks are fixed for the demo and are not optimizer knobs.
+              Category blocks are fixed by the policy schema and are not optimizer knobs.
             </p>
           </div>
         </section>

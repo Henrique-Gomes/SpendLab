@@ -282,8 +282,8 @@ export default async function DashboardPage() {
       <section className="mt-6">
         <div className="mb-3 flex items-end justify-between gap-4">
           <div>
-            <p className={eyebrowClass}>Story rows</p>
-            <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Designed for a demo</h2>
+            <p className={eyebrowClass}>Policy cases</p>
+            <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Transactions</h2>
           </div>
           <Link className={buttonGhostClass} href="/simulator">
             Open simulator →
