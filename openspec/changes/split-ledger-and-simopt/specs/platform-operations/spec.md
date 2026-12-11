@@ -3,18 +3,18 @@
 ## RENAMED Requirements
 
 - FROM: `### Requirement: Deployment is one app and one database`
-- TO: `### Requirement: Deployment is a web UI, two services, three Postgres databases, and ClickHouse`
+- TO: `### Requirement: Deployment is a web UI, two services, and separate stores`
 
 ## MODIFIED Requirements
 
-### Requirement: Deployment is a web UI, two services, three Postgres databases, and ClickHouse
+### Requirement: Deployment is a web UI, two services, and separate stores
 
-The system SHALL run as a Next.js web UI, a ledger service, and a simulator/optimizer service, backed by three Postgres databases (ledger, queue, and control) and a ClickHouse analytics store. It SHALL NOT require a worker pool for simulation or optimization, a run record, progress tracking, or cancellation.
+The system SHALL run as a Next.js web UI, a ledger service, and a simulator/optimizer service, backed by four independent stores: a ledger database, a queue database, a control database, and an analytics database. It SHALL NOT require a worker pool for simulation or optimization, a run record, progress tracking, or cancellation.
 
 #### Scenario: Only the app and database are required
 
 - **WHEN** the demo starts
-- **THEN** the web UI, ledger, simulator/optimizer, three Postgres instances, and ClickHouse are the only long-running services
+- **THEN** the web UI, ledger, simulator/optimizer, and the four stores are the only long-running services
 
 #### Scenario: No worker is present
 
@@ -28,17 +28,17 @@ The system SHALL run as a Next.js web UI, a ledger service, and a simulator/opti
 
 ### Requirement: Compose starts the demo deterministically
 
-Docker Compose SHALL provide `db-ledger` on host port 5433, `db-queue` on host port 5434, `db-control` on host port 5435, ClickHouse on host port 8123, a one-shot init service that applies both Prisma migration chains, bootstraps the ClickHouse feature table, and seeds through the ledger, and ledger, simulator/optimizer, and web services. Init SHALL exit successfully before ledger and simulator/optimizer serve traffic, and both SHALL be healthy before web serves traffic.
+Docker Compose SHALL provide `db-ledger` on host port 5433, `db-queue` on host port 5434, `db-control` on host port 5435, `db-analytics` on host port 5436, a one-shot init service that applies the three Prisma migration chains and seeds through the ledger, and ledger, simulator/optimizer, and web services. Init SHALL exit successfully before ledger and simulator/optimizer serve traffic, and both SHALL be healthy before web serves traffic.
 
 #### Scenario: Clean start succeeds
 
 - **WHEN** the stack starts from an empty volume
-- **THEN** all stores become healthy, init migrates, bootstraps, and seeds, the services become healthy, and web serves the app
+- **THEN** all stores become healthy, init migrates and seeds, the services become healthy, and web serves the app
 
 #### Scenario: Web does not migrate
 
 - **WHEN** the web service starts
-- **THEN** it does not run migrations, bootstraps, or seeding itself
+- **THEN** it does not run migrations or seeding itself
 
 #### Scenario: Init seeds through the ledger
 
@@ -47,7 +47,7 @@ Docker Compose SHALL provide `db-ledger` on host port 5433, `db-queue` on host p
 
 ### Requirement: Health reports database and dataset
 
-Each service SHALL expose `GET /health`. The ledger SHALL return 200 with `{ ok: true }`, its database status, queue status, and seeded totals. The simulator/optimizer SHALL return 200 with `{ ok: true }`, its control database status, ClickHouse status, dataset metadata, ingest watermark, and lag. Either service SHALL return 503 with `{ ok: false, error }` when one of its stores is unreachable.
+Each service SHALL expose `GET /health`. The ledger SHALL return 200 with `{ ok: true }`, its database status, queue status, and seeded totals. The simulator/optimizer SHALL return 200 with `{ ok: true }`, its control and analytics database statuses, dataset metadata, ingest watermark, and lag. Either service SHALL return 503 with `{ ok: false, error }` when one of its stores is unreachable.
 
 #### Scenario: Healthy stack
 
@@ -66,7 +66,7 @@ Each service SHALL expose `GET /health`. The ledger SHALL return 200 with `{ ok:
 
 ### Requirement: Commands cover development and verification
 
-The project SHALL expose commands for development, production build, production start, verification, end-to-end checking, database migration, ClickHouse bootstrap, and seeding for all stores. Verification SHALL run lint, unit tests, and a production build for every workspace. The end-to-end command SHALL include an explicit ingestion drain before its assertions.
+The project SHALL expose commands for development, production build, production start, verification, end-to-end checking, database migration, and seeding for all stores. Verification SHALL run lint, unit tests, and a production build for every workspace. The end-to-end command SHALL include an explicit ingestion drain before its assertions.
 
 #### Scenario: Verification command
 
@@ -104,7 +104,7 @@ Simulation and optimization SHALL run in the request. The system SHALL NOT use b
 
 ### Requirement: Golden path is executable end to end
 
-The end-to-end command SHALL reset the sandbox across services (purge the queue, truncate ClickHouse and control-store drafts, truncate and reseed the ledger), drain ingestion to zero lag, run a simulation, run the optimizer, accept the candidate as a draft, compare the versions, simulate the draft, and reset again. A failure at any step SHALL fail the command.
+The end-to-end command SHALL reset the sandbox across services (purge the queue, truncate the analytics tables and control-store drafts, truncate and reseed the ledger), drain ingestion to zero lag, run a simulation, run the optimizer, accept the candidate as a draft, compare the versions, simulate the draft, and reset again. A failure at any step SHALL fail the command.
 
 #### Scenario: E2E completes
 
@@ -123,7 +123,7 @@ The end-to-end command SHALL reset the sandbox across services (purge the queue,
 
 ### Requirement: Runtime decisions are deterministic
 
-For the same feature version, analytics state (ClickHouse rows after `FINAL` dedupe or the watermark), policy version, and cutoff, simulation and optimization SHALL produce identical decisions and metrics regardless of when the request runs. Results SHALL identify the analytics state used.
+For the same feature version, analytics state (rows or watermark), policy version, and cutoff, simulation and optimization SHALL produce identical decisions and metrics regardless of when the request runs. Results SHALL identify the analytics state used.
 
 #### Scenario: Same inputs produce the same decisions
 

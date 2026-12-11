@@ -42,7 +42,7 @@ Each transaction delivered to analytics SHALL have exactly one live `PolicyFeatu
 
 ### Requirement: Reset truncates and reseeds
 
-Reset SHALL purge queued events, truncate the ClickHouse feature table, and clear control-store drafts, then truncate and reseed the ledger through the ingest path and republish its events, restoring ledger counts, analytics rows after a drain, fingerprint, and baseline policy. A successful reset SHALL return 200 with a summary; a failure SHALL return 500.
+Reset SHALL purge queued events, truncate the analytics feature rows, and clear control-store drafts, then truncate and reseed the ledger through the ingest path and republish its events, restoring ledger counts, analytics rows after a drain, fingerprint, and baseline policy. A successful reset SHALL return 200 with a summary; a failure SHALL return 500.
 
 #### Scenario: Reset restores the baseline
 
@@ -80,7 +80,7 @@ Reset SHALL purge queued events, truncate the ClickHouse feature table, and clea
 
 ### Requirement: Dataset generation is deterministic
 
-The seed SHALL use a fixed pseudo-random generator and fixed dates, never `Math.random` or `Date.now`. The same seed and feature version SHALL produce identical ledger rows, counts, and fingerprint. After a complete drain, the analytics feature rows, queried with `FINAL` dedupe, SHALL match the reference feature rows exactly.
+The seed SHALL use a fixed pseudo-random generator and fixed dates, never `Math.random` or `Date.now`. The same seed and feature version SHALL produce identical ledger rows, counts, and fingerprint. After a complete drain, the analytics feature rows SHALL match the reference feature rows exactly.
 
 #### Scenario: Regeneration is identical
 
@@ -90,7 +90,7 @@ The seed SHALL use a fixed pseudo-random generator and fixed dates, never `Math.
 #### Scenario: Analytics parity after drain
 
 - **WHEN** the seeded event stream is fully drained
-- **THEN** the analytics rows queried with `FINAL` dedupe match the reference feature rows
+- **THEN** the analytics rows match the reference feature rows
 
 #### Scenario: No wall-clock input
 

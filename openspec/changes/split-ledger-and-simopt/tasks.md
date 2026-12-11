@@ -2,9 +2,9 @@
 
 ## 1. Contract and agent guidance
 
-- [ ] 1.1 Update `openspec/config.yaml` context and rules: three deployables, four stores, fire-and-forget ingestion allowed, no run records/progress/cancel/retries/outbox; verify with `openspec validate --all`.
+- [ ] 1.1 Update `openspec/config.yaml` context and rules: three deployables, four Postgres stores, fire-and-forget ingestion allowed, no run records/progress/cancel/retries/outbox; note that ClickHouse is a separate follow-up; verify with `openspec validate --all`.
 - [ ] 1.2 Rewrite `AGENTS.md` hard rules and repository map for web + ledger + simopt and the four stores; verify no stale "one Next.js app + one Postgres" statements remain with a repo-wide grep.
-- [ ] 1.3 Add `docs/decisions.md` rows for the topology, fire-and-forget ingestion, dedicated queue Postgres, ClickHouse analytics store, and control-store separation; update `docs/backlog.md` so the service split is current and the contradiction is gone; verify links and statuses read correctly.
+- [ ] 1.3 Add `docs/decisions.md` rows for the topology, fire-and-forget ingestion, dedicated queue Postgres, Postgres analytics store, control-store separation, and the ClickHouse follow-up; update `docs/backlog.md` so the service split is current and the contradiction is gone; verify links and statuses read correctly.
 - [ ] 1.4 Update `README.md` and `docs/README.md` with the new architecture, ports, stores, and commands; verify every documented command matches `package.json`.
 
 ## 2. Workspace scaffold
@@ -24,13 +24,13 @@
 
 ## 4. Simulator/optimizer service
 
-- [ ] 4.1 Add `prisma/control/schema.prisma` (Policy, PolicyVersion) and its migration; verify `prisma migrate deploy` and `prisma validate` succeed against `db-control`.
-- [ ] 4.2 Add the ClickHouse bootstrap DDL for `policy_feature_rows` (`ReplacingMergeTree`, `ORDER BY (feature_version, transaction_id)`, `DateTime64(3, 'UTC')`, cents as `Int64`) and the client; verify the table exists and the health probe succeeds.
-- [ ] 4.3 Implement the queue consumer with ordered micro-batches and batched ClickHouse inserts; verify tests cover duplicate delivery, out-of-order delivery within a batch, unknown schema version, and invalid payload.
-- [ ] 4.4 Implement the feature pipeline in the consumer (spend aggregates, velocity, duplicate, z-score, new-merchant, country mismatch) and the parity integration test; verify seeded events drained and queried with `FINAL` produce rows identical to the reference output.
-- [ ] 4.5 Add ingest watermark and lag to `GET /health` and `GET /api/data/summary` using ClickHouse counts; verify lag is positive with pending events and zero after a drain.
-- [ ] 4.6 Add `POST /admin/drain` and the reset pause/purge flow (queue purge, ClickHouse truncate, control drafts cleared); verify drain returns the processed count and reset restores a clean analytics state.
-- [ ] 4.7 Port the policy, simulation, evaluation, and optimization handlers to Fastify with the stable error envelope (policies via the control store, analytics via ClickHouse); verify contract tests for 400/404/422/500 and the documented payload shapes.
+- [ ] 4.1 Add `prisma/analytics/schema.prisma` (PolicyFeatureRow) and its migration; verify `prisma migrate deploy` and `prisma validate` succeed against `db-analytics`.
+- [ ] 4.2 Add `prisma/control/schema.prisma` (Policy, PolicyVersion) and its migration; verify `prisma migrate deploy` and `prisma validate` succeed against `db-control`.
+- [ ] 4.3 Implement the queue consumer with ordered micro-batches and Postgres upserts by `transactionId`; verify tests cover duplicate delivery, out-of-order delivery within a batch, unknown schema version, and invalid payload.
+- [ ] 4.4 Implement the feature pipeline in the consumer (spend aggregates, velocity, duplicate, z-score, new-merchant, country mismatch) and the parity integration test; verify seeded events drained into the analytics database produce rows identical to the reference output.
+- [ ] 4.5 Add ingest watermark and lag to `GET /health` and `GET /api/data/summary` using analytics counts; verify lag is positive with pending events and zero after a drain.
+- [ ] 4.6 Add `POST /admin/drain` and the reset pause/purge flow (queue purge, analytics truncate, control drafts cleared); verify drain returns the processed count and reset restores a clean analytics state.
+- [ ] 4.7 Port the policy, simulation, evaluation, and optimization handlers to Fastify with the stable error envelope (policies via the control store, analytics via the analytics database); verify contract tests for 400/404/422/500 and the documented payload shapes.
 - [ ] 4.8 Port the remaining server-side glue (`policies.ts`, `sim/simulate.ts`) into the service and delete dead code; verify unit and integration suites pass.
 
 ## 5. Web UI
@@ -43,17 +43,18 @@
 ## 6. Compose and deployment
 
 - [ ] 6.1 Add multi-target Dockerfile stages (`web`, `ledger`, `simopt`, `init`); verify each image target builds.
-- [ ] 6.2 Add `db-ledger` (host 5433), `db-queue` (host 5434), `db-control` (host 5435), `clickhouse` (host 8123), `init`, `ledger`, `simopt`, and `web` to Compose with healthchecks and ordering; verify a clean `docker compose up --build` from an empty volume reaches a serving web app.
-- [ ] 6.3 Update `.env.example` and deployment docs for the three database URLs and the ClickHouse URL; verify `docker compose config` and the documented commands.
+- [ ] 6.2 Add `db-ledger` (host 5433), `db-queue` (host 5434), `db-control` (host 5435), `db-analytics` (host 5436), `init`, `ledger`, `simopt`, and `web` to Compose with healthchecks and ordering; verify a clean `docker compose up --build` from an empty volume reaches a serving web app.
+- [ ] 6.3 Update `.env.example` and deployment docs for the four database URLs; verify `docker compose config` and the documented commands.
 
 ## 7. Verification
 
 - [ ] 7.1 Rewrite `scripts/e2e.ts` for the orchestrated reset, deterministic drain, and the full golden path; verify it exits successfully against the composed stack.
-- [ ] 7.2 Verify seed parity and demo numbers after a clean seed and drain: 30,010 rows (ClickHouse `FINAL`), fingerprint `63ada325…d7fb`, 57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost, optimizer 7 evaluations to 20.4% review and 5.8% bad approvals.
+- [ ] 7.2 Verify seed parity and demo numbers after a clean seed and drain: 30,010 rows in the analytics database, fingerprint `63ada325…d7fb`, 57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost, optimizer 7 evaluations to 20.4% review and 5.8% bad approvals.
 - [ ] 7.3 Verify determinism and loss tolerance: repeated simulate/optimize against an unchanged watermark are identical; skipped events produce visible lag and still serve stale analytics.
 - [ ] 7.4 Run `openspec validate --all`, lint, unit tests, and production builds for every workspace; verify all pass.
 
 ## Workflow follow-up
 
-- If `adopt-outcome-feedback` is applied first, rebase this change's spend-dataset feature-row delta and seed/consumer tasks onto the outcome label model before applying.
+- The outcome-feedback and activation changes are already archived; preserve their label and activation behavior while moving the stores and services.
+- ClickHouse is the separate follow-up change `adopt-clickhouse-analytics`; apply it only after this change is applied and archived.
 - Archive this change with `openspec-archive-change` after review and a green verification run; verify the archived specs are the new baseline.

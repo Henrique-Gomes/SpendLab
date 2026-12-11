@@ -4,7 +4,7 @@
 
 ### Requirement: Rows are pinned by feature version and cutoff
 
-The simulator SHALL read only rows from the analytics store matching the dataset's current `featureVersion` and occurring within the requested range. `asOf` SHALL default to the dataset's last ingested transaction time, `to` SHALL be capped at `asOf`, and `from` SHALL be optional. Rows SHALL be ordered by occurrence time ascending. The deduplicated rows present at request time SHALL define the analytics state.
+The simulator SHALL read only rows from the analytics store matching the dataset's current `featureVersion` and occurring within the requested range. `asOf` SHALL default to the dataset's last ingested transaction time, `to` SHALL be capped at `asOf`, and `from` SHALL be optional. Rows SHALL be ordered by occurrence time ascending. The rows present at request time SHALL define the analytics state.
 
 #### Scenario: Cutoff excludes later rows
 

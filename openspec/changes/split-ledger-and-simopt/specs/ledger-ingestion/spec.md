@@ -46,7 +46,7 @@ After commit, the ledger SHALL publish one `TransactionCreated` event per transa
 
 ### Requirement: Event envelope is versioned
 
-Each event SHALL be a `TransactionCreated` v1 envelope containing `schemaVersion`, `eventId`, `publishedAt`, and the transaction: identity, occurrence time, amount and currency, employee and department identity, merchant identity, category, country, story flag, and oracle labels. Labels SHALL travel in the payload and SHALL NOT enter policy context.
+Each event SHALL be a `TransactionCreated` v1 envelope containing `schemaVersion`, `eventId`, `publishedAt`, and the transaction: identity, occurrence time, amount and currency, employee and department identity, merchant identity, category, country, story flag, and the outcome label and risk-engine score fields. Label fields SHALL travel in the payload and SHALL NOT enter policy context.
 
 #### Scenario: Envelope carries the transaction
 
@@ -56,7 +56,7 @@ Each event SHALL be a `TransactionCreated` v1 envelope containing `schemaVersion
 #### Scenario: Labels stay out of evaluation
 
 - **WHEN** the consumer stores an event
-- **THEN** oracle labels are persisted for metrics only and never passed to the evaluator
+- **THEN** outcome label fields are persisted for metrics only and never passed to the evaluator
 
 ### Requirement: Consumption is idempotent and loss-tolerant
 
@@ -107,7 +107,7 @@ The seed SHALL generate the documented 30,010 transactions deterministically (se
 
 ### Requirement: Reset is an orchestrated two-service operation
 
-Reset SHALL purge queued events, truncate the ClickHouse analytics table, and clear control-store drafts before truncating and reseeding the ledger, then republish events, and SHALL report a summary. A failure at any step SHALL return 500.
+Reset SHALL purge queued events, truncate the analytics tables, and clear control-store drafts before truncating and reseeding the ledger, then republish events, and SHALL report a summary. A failure at any step SHALL return 500.
 
 #### Scenario: Reset restores the baseline
 
