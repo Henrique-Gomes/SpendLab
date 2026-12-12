@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["apps/web/src/**/*.test.ts"],
     passWithNoTests: false,
   },
 });

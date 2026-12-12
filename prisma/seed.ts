@@ -1,5 +1,5 @@
-import { prisma } from "../src/lib/db";
-import { seedDatabase } from "../src/lib/seed";
+import { prisma } from "../apps/web/src/lib/db";
+import { seedDatabase } from "../apps/web/src/lib/seed";
 
 seedDatabase()
   .then((summary) => {

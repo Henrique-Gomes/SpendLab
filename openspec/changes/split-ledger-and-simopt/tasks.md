@@ -10,7 +10,8 @@
 
 ## 2. Workspace scaffold
 
-- [ ] 2.1 Add npm workspaces and move the Next app to `apps/web` with `git mv`; verify `npm install --include=dev` succeeds and `npm run --workspace apps/web build` passes.
+- [x] 2.1 Add npm workspaces and move the Next app to `apps/web` with `git mv`; verify `npm install --include=dev` succeeds and `npm run --workspace apps/web build` passes.
+  - Phase 2 note: workspaces are `apps/*` and `packages/*`; `src`, `public`, `next.config.ts`, and the app `tsconfig.json` moved with `git mv` (`next-env.d.ts` is gitignored, so it moved with plain `mv`). Root `dev`, `build`, and `start` delegate to `apps/web`; root `lint` (root ESLint config pointed at `apps/web`) and root `test` (Vitest include `apps/web/src/**/*.test.ts`) stay repo-wide, and `prisma/seed.ts` imports the moved app modules. The root `Dockerfile` and `docker-compose.yml` still describe the pre-move single-app layout; phases 6.1 and 6.2 replace them.
 - [ ] 2.2 Create `packages/domain` and `packages/optimizer` by moving the pure code and its tests unchanged; verify the moved Vitest suites pass.
 - [ ] 2.3 Create `apps/ledger` and `apps/simopt` Fastify skeletons with `/health`; verify both start locally, read their store URLs, and return 200/503 as appropriate.
 - [ ] 2.4 Add shared TypeScript, ESLint, and Vitest configuration for workspaces; verify `lint`, `test`, and `build` run from the root across all workspaces.
