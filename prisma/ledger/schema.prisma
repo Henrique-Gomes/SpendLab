@@ -1,0 +1,100 @@
+// Ledger store schema — db-ledger.
+//
+// Owner: apps/ledger. This chain holds transaction intake and the master data it
+// references (departments, employees, merchants), plus the deterministic seed
+// metadata. Policy, policy-version, decision, approval, feature-row, and
+// analytics tables belong to other stores (prisma/control, prisma/analytics) and
+// MUST NOT be added here.
+//
+// `Transaction` carries the fields the `TransactionCreated` v1 event needs:
+// identity, occurrence time, amount and currency, description, story flag, and
+// the outcome-label/risk-engine score fields that travel in the payload for
+// metrics only. Derived feature columns (time features, spend aggregates,
+// velocity and duplicate counts, z-score, new-merchant and country-mismatch
+// flags) are analytics-only and are computed by simopt, so they are absent here.
+
+generator client {
+  provider = "prisma-client-js"
+  // Dedicated ledger client. It never shares the root client that prisma/schema.prisma
+  // generates into node_modules/@prisma/client, so the two schemas cannot drift.
+  output   = "../../apps/ledger/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("LEDGER_DATABASE_URL")
+}
+
+model Department {
+  id        String     @id
+  name      String
+  employees Employee[]
+  createdAt DateTime   @default(now())
+}
+
+model Employee {
+  id           String        @id
+  name         String
+  departmentId String
+  department   Department    @relation(fields: [departmentId], references: [id])
+  seniority    String
+  country      String
+  transactions Transaction[]
+
+  @@index([departmentId])
+}
+
+model Merchant {
+  id             String        @id
+  name           String
+  category       String
+  country        String
+  approvedVendor Boolean       @default(false)
+  transactions   Transaction[]
+
+  @@index([category])
+}
+
+model Transaction {
+  id          String   @id
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id])
+  merchantId  String
+  merchant    Merchant @relation(fields: [merchantId], references: [id])
+  amountCents Int
+  currency    String   @default("USD")
+  occurredAt  DateTime
+  description String
+  isStory     Boolean  @default(false)
+
+  // Outcome labels: carried in the event payload for metrics only. They never
+  // enter PolicyContext or the evaluator.
+  riskOutcome    String    @default("unknown")
+  riskType       String    @default("none")
+  outcomeSource  String    @default("pending")
+  labelMaturedAt DateTime?
+
+  // Decision-time risk-engine score: report-only, never read by a policy rule.
+  riskScore         Int?
+  riskEngineVersion String?
+  riskScoreAsOf     DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([occurredAt])
+  @@index([employeeId, occurredAt])
+  @@index([merchantId])
+}
+
+// Deterministic seed metadata for the ledger. The fingerprint is computed from
+// the seed, feature version, row count, total amount, and the first/last
+// transaction ids, exactly as the current seed does, and stays ledger-side.
+model LedgerMeta {
+  id                String    @id
+  seed              Int
+  featureVersion    String
+  fingerprint       String
+  rowCount          Int
+  lastTransactionAt DateTime?
+  seededAt          DateTime  @default(now())
+}

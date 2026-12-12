@@ -23,6 +23,8 @@
     "db:migrate": "prisma migrate deploy",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
+    "db:generate:ledger": "npm run db:generate --workspace apps/ledger",
+    "db:migrate:ledger": "npm run db:migrate --workspace apps/ledger",
     "test": "vitest run",
     "test:watch": "vitest",
     "verify": "npm run lint && npm run test && npm run build",
