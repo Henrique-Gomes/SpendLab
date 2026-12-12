@@ -167,7 +167,7 @@ describe("ManualPipelineStats", () => {
 });
 
 describe("ManualTransactionBuilder", () => {
-  it("renders the intake form, the generated id, and the unlabeled note", () => {
+  it("renders the intake form, the generated id, and the read-time label note", () => {
     const html = renderToStaticMarkup(<ManualTransactionBuilder />);
 
     expect(html).toContain("Send one real transaction");
@@ -181,8 +181,13 @@ describe("ManualTransactionBuilder", () => {
     expect(html).toContain("Story transaction");
     expect(html).toContain("txn_manual_");
     expect(html).toContain("Send transaction");
-    // The ledger defaults are stated, not fabricated.
-    expect(html).toContain(LABEL_DEFAULTS_NOTE);
+    // The label derivation is stated, not fabricated: no stored defaults exist.
+    expect(html).toContain("No observation by design.");
+    expect(html).toContain("The ledger row carries no label.");
+    expect(LABEL_DEFAULTS_NOTE).toContain("derived at read time");
+    expect(html).toContain("transaction_outcomes");
+    expect(html).toContain("assumed_clean");
+    expect(html).not.toContain("riskOutcome");
     expect(html).toContain("No transaction sent yet");
     // Loading state: the selects say the master data is on its way.
     expect(html).toContain("Loading employees…");

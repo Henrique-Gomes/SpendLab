@@ -2,6 +2,7 @@ import type { Action, Decision, ReviewTier } from "@spendlab/domain/evaluator";
 import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
 import type { Metrics } from "@spendlab/domain/metrics";
 import type { PolicyConfig } from "@spendlab/domain/policy";
+import type { IngestWatermark } from "./services/types";
 
 export type PolicyVersionView = {
   id: string;
@@ -71,6 +72,11 @@ export type FlipView = {
 export type SimulationView = {
   policyVersion: { id: string; version: number; status: string };
   baselineVersion: { id: string; version: number; status: string } | null;
+  /**
+   * The replay context plus the pipeline report the simulate route adds: label
+   * coverage is derived from the outcome replica at `labelAsOf`, and both
+   * streams report their own watermark and lag (see `apps/simopt/src/sim/routes.ts`).
+   */
   dataset: {
     featureVersion: string;
     fingerprint: string;
@@ -82,6 +88,12 @@ export type SimulationView = {
     labeledRows: number;
     unknownRows: number;
     coverage: number;
+    ingest: IngestWatermark;
+    /** Undrained transaction events; `null` when the ledger is unknown. */
+    lag: number | null;
+    outcomeIngest: IngestWatermark;
+    /** Unreplicated outcome observations; `null` when the ledger is unknown. */
+    outcomeLag: number | null;
   };
   metrics: Metrics;
   baselineMetrics: Metrics | null;

@@ -85,15 +85,19 @@ export default async function DataPage() {
           <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Live, not a snapshot</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
             <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">policyFeatureRow</code> holds one flat row per
-            transaction. The simulator and optimizer read rows at{" "}
+            transaction — policy inputs and the report-only risk-engine fields, no label columns. The simulator and
+            optimizer read rows at{" "}
             <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">occurredAt &lt;= asOf</code> and the current{" "}
-            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">featureVersion</code>; there is no datasetVersion
-            column.
+            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">featureVersion</code>, then join the
+            append-only outcomes in{" "}
+            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">transaction_outcomes</code> to derive the
+            labels. There is no datasetVersion column.
           </p>
           <div className="mt-5 grid gap-3 sm:grid-cols-2">
             {[
               ["Feature version", meta?.featureVersion ?? "—"],
               ["Feature rows", number(summary.featureRows)],
+              ["Outcome replica rows", number(summary.outcomeRows)],
               ["Seed", meta ? String(meta.seed) : "—"],
               ["Last transaction", meta?.lastTransactionAt ? dateOnly(meta.lastTransactionAt) : "—"],
               ["Fingerprint", meta ? shortHash(meta.fingerprint, 16) : "—"],
@@ -115,11 +119,13 @@ export default async function DataPage() {
             <ul className="mt-3 space-y-3 text-sm leading-6 text-slate-600">
               <li className="flex gap-3">
                 <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-900" />
-                Seed once: 30,010 transactions and their feature rows.
+                Seed once: 30,010 transactions and their feature rows, plus the outcome observations in the ledger
+                source and their replica rows.
               </li>
               <li className="flex gap-3">
                 <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-900" />
-                New rows append with the same schema; no per-row dataset version.
+                New rows append with the same schema; no per-row dataset version. Outcomes append; no feature-row
+                rewrite.
               </li>
               <li className="flex gap-3">
                 <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-900" />
@@ -136,22 +142,32 @@ export default async function DataPage() {
           <div>
             <p className={eyebrowClass}>Outcome labels</p>
             <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">
-              Observed outcomes, not a stored oracle
+              Derived at read time, not a stored oracle
             </h2>
           </div>
           <p className="text-xs text-slate-500">90-day maturity window · as-of label date</p>
         </div>
         <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">
-          Labels are the observed outcomes carried on each live feature row, read as of a label date. A row is{" "}
-          <span className="font-medium text-slate-700">unknown</span> while its window is open; unknown rows are excluded
-          from bad-approval and false-rejection rates and are never counted as clean.
+          A label is a read-time view over the row&apos;s own observations in the{" "}
+          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">transaction_outcomes</code> replica plus its
+          occurrence time: <span className="font-medium text-slate-700">bad</span> when a bad observation was made at
+          or before the label date, <span className="font-medium text-slate-700">clean</span> once the 90-day window
+          elapses with no bad observation (an observation-free row is{" "}
+          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">assumed_clean</code>), and{" "}
+          <span className="font-medium text-slate-700">unknown</span> while the window is open. Unknown rows are
+          excluded from bad-approval and false-rejection rates and are never counted as clean.
         </p>
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {[
             ["Label as of", labels ? dateOnly(labels.labelAsOf) : "—"],
             ["Labeled rows", labels ? number(labels.labeledRows) : "—"],
             ["Unknown rows", labels ? number(labels.unknownRows) : "—"],
             ["Coverage", labels ? percent(labels.coverage) : "—"],
+            ["Outcome replica rows", number(summary.outcomeRows)],
+            [
+              "Outcome lag",
+              pipeline.outcomes.lag === null ? "unmeasured" : number(pipeline.outcomes.lag),
+            ],
           ].map(([label, value]) => (
             <div key={label} className="rounded-xl bg-slate-50 p-4">
               <p className={eyebrowClass}>{label}</p>
@@ -163,6 +179,13 @@ export default async function DataPage() {
           <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
             Partially labeled: {number(labels.unknownRows)} rows are still inside the 90-day window. They are reported as
             unknown and excluded from label-dependent rates — not treated as clean.
+          </p>
+        ) : null}
+        {pipeline.outcomes.status === "pending" ? (
+          <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
+            Outcome replica behind:{" "}
+            {pipeline.outcomes.lag === null ? "the lag is unmeasured" : `${number(pipeline.outcomes.lag)} source observations have no replica row`}
+            . The labels above are the replica&apos;s view and can be stale until the outcome queue drains.
           </p>
         ) : null}
       </section>

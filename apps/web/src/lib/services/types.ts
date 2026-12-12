@@ -113,7 +113,15 @@ export interface FeatureDatasetMetadata {
   updatedAt: string;
 }
 
-/** `IngestState`: the consumer's watermark and counters. */
+/**
+ * `IngestState`: one consumer stream's watermark and counters.
+ *
+ * There are two independent streams since `transaction-outcomes` phase 2 — the
+ * transaction stream (`ingest`) and the outcome stream (`outcomeIngest`) — so a
+ * body that reports pipeline state reports two of these. Neither can mask the
+ * other: the outcome replica consumes `OutcomeObserved`, not
+ * `TransactionCreated`.
+ */
 export interface IngestWatermark {
   /** ISO 8601 publication time of the newest processed event. */
   lastProcessedEventAt: string | null;
@@ -147,6 +155,8 @@ export interface AnalyticsTotals {
 export interface LedgerBlock {
   status: "up" | "unknown";
   transactions: number | null;
+  /** Append-only source observations in `db-ledger.transaction_outcomes`; `null` when unknown. */
+  outcomes: number | null;
   employees: number | null;
   merchants: number | null;
   departments: number | null;
@@ -180,12 +190,14 @@ export interface ActivePolicySummary {
 }
 
 /**
- * Label coverage at the dataset label date (task 5.2a).
+ * Label coverage at the dataset label date (task 5.2a, derived label view).
  *
  * The simopt summary reports what the pre-split web `loadDatasetMetadata`
- * helper computed: matured rows with a decided stored label out
- * of the dataset's row count. Unknown rows are inside their 90-day window (or
- * matured without a label) and are never presented as clean or bad.
+ * helper computed — matured rows with a decided label out of the dataset's row
+ * count — but the label is now derived at read time: the feature row carries no
+ * label columns, so the number is the label view of every row at `labelAsOf`
+ * over the `transaction_outcomes` replica. Unknown rows are still inside their
+ * 90-day window and are never presented as clean or bad.
  */
 export interface LabelCoverage {
   /** ISO 8601 label date the 90-day maturity gate used. */
@@ -196,11 +208,13 @@ export interface LabelCoverage {
 }
 
 /**
- * One dashboard "policy case" (task 5.2a).
+ * One dashboard "policy case" (task 5.2a, derived label view).
  *
- * Labels are the service's gated view: a row still inside its maturity window is
- * `unknown`/`pending` and carries the date it matures. `riskScore` is the
- * report-only estimate and is `0` when the payload carried none.
+ * Labels are derived at read time from the row's own observations in the
+ * `transaction_outcomes` replica plus its occurrence time and the label date: a
+ * row still inside its maturity window is `unknown`/`pending` and carries the
+ * date it matures. `riskScore` is the report-only estimate and is `0` when the
+ * payload carried none; no label field is stored on the feature row.
  */
 export interface StoryRow {
   transactionId: string;
@@ -213,7 +227,7 @@ export interface StoryRow {
   riskOutcome: RiskOutcome;
   riskType: string;
   outcomeSource: OutcomeSource;
-  /** ISO 8601 maturity date of the reported label. */
+  /** ISO 8601 maturity date of the derived label. */
   labelMaturedAt: string;
   riskScore: number;
 }
@@ -224,17 +238,24 @@ export interface DataSummaryBody {
   dataset: FeatureDatasetMetadata | null;
   /** Label coverage at the dataset label date; `null` before the first batch. */
   labels: LabelCoverage | null;
-  /** Up to seven newest story transactions with their stored label view. */
+  /** Up to seven newest story transactions with their derived label view. */
   stories: StoryRow[];
   /** First policy by `createdAt` with its active version; `null` when none. */
   policy: ActivePolicySummary | null;
   transactions: AnalyticsTotals;
   /** Rows in the analytics feature table; equals `transactions.count`. */
   featureRows: number;
+  /** Rows in the `transaction_outcomes` replica after `FINAL`. */
+  outcomeRows: number;
+  /** Transaction `IngestState`: watermark, processed event count, last event id. */
   ingest: IngestWatermark;
+  /** Outcome `IngestState`, independent of `ingest`. */
+  outcomeIngest: IngestWatermark;
   ledger: LedgerBlock;
-  /** Undrained events; `null` when the ledger is unknown (never `0`). */
+  /** Undrained transaction events; `null` when the ledger is unknown (never `0`). */
   lag: number | null;
+  /** Unreplicated outcome observations; `null` when the ledger is unknown (never `0`). */
+  outcomeLag: number | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -407,10 +428,17 @@ export interface SimoptHealthBody {
   stores: StoreStatus[];
   /** Present on a 200 (the service and its stores answered). */
   dataset?: FeatureDatasetMetadata | null;
+  /** Transaction ingest watermark and counters. */
   ingest?: IngestWatermark;
+  /** Outcome ingest watermark and counters, independent of `ingest`. */
+  outcomeIngest?: IngestWatermark;
   featureRows?: number;
+  /** Rows in the `transaction_outcomes` replica after `FINAL`. */
+  outcomeRows?: number;
   ledger?: LedgerBlock;
   lag?: number | null;
+  /** Unreplicated outcome observations; `null` when the ledger is unknown. */
+  outcomeLag?: number | null;
   /** Present on a 503: which store failed and why. */
   error?: string;
 }

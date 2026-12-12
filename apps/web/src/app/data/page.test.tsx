@@ -42,15 +42,23 @@ const SUMMARY: DataSummaryBody = {
     stories: 10,
   },
   featureRows: 30_010,
+  outcomeRows: 20_472,
   ingest: {
     lastProcessedEventAt: "2026-01-01T00:00:00.000Z",
     processedEventCount: 30_010,
     lastEventId: "evt_1",
     updatedAt: "2026-01-01T00:00:00.000Z",
   },
+  outcomeIngest: {
+    lastProcessedEventAt: "2026-01-01T00:05:00.000Z",
+    processedEventCount: 20_472,
+    lastEventId: "oe_1",
+    updatedAt: "2026-01-01T00:05:00.000Z",
+  },
   ledger: {
     status: "up",
     transactions: 30_010,
+    outcomes: 20_472,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -63,6 +71,7 @@ const SUMMARY: DataSummaryBody = {
     seededAt: "2026-01-01T00:00:00.000Z",
   },
   lag: 0,
+  outcomeLag: 0,
 };
 
 describe("data screen manual transaction builder", () => {
@@ -80,5 +89,58 @@ describe("data screen manual transaction builder", () => {
     expect(html).toContain("Manual transaction");
     // No policy decision is computed or shown by the builder.
     expect(html).not.toContain("Hypothetical result");
+  });
+
+  it("shows both event streams and the outcome replica behind the labels", async () => {
+    vi.mocked(getDataSummary).mockResolvedValue(SUMMARY);
+    vi.mocked(listPolicies).mockResolvedValue([]);
+    vi.mocked(getSimoptHealth).mockResolvedValue({
+      ok: true,
+      service: "simopt",
+      version: "0.1.0",
+      control: "up",
+      analytics: "up",
+      queue: "up",
+      stores: [],
+    });
+
+    const html = renderToStaticMarkup(await DataPage());
+
+    // The pipeline panel's two lanes: transactions and outcomes, each with its
+    // own status, counts, watermark, and lag.
+    expect(html).toContain("Ledger transactions");
+    expect(html).toContain("Feature rows");
+    expect(html).toContain("Outcome replica");
+    expect(html).toContain("Source outcomes");
+    expect(html).toContain("Outcome replica caught up");
+    expect(html).toContain("Caught up");
+    expect(html).toContain("Transaction watermark");
+    expect(html).toContain("Outcome watermark");
+    expect(html).toContain("Transaction lag");
+    // Outcome counts appear on the screen, not only inside the panel.
+    expect(html).toContain("Outcome replica rows");
+    expect(html).toContain("Outcome lag");
+    // The label copy states the read-time derivation, not a stored row column.
+    expect(html).toContain("Derived at read time, not a stored oracle");
+    expect(html).toContain("transaction_outcomes");
+    expect(html).toContain("assumed_clean");
+    expect(html).not.toContain("carried on each live feature row");
+  });
+
+  it("warns that the label view is stale while the outcome replica is behind", async () => {
+    vi.mocked(getDataSummary).mockResolvedValue({
+      ...SUMMARY,
+      outcomeRows: 20_462,
+      outcomeLag: 10,
+      outcomeIngest: { ...SUMMARY.outcomeIngest, processedEventCount: 20_462 },
+    });
+    vi.mocked(listPolicies).mockResolvedValue([]);
+    vi.mocked(getSimoptHealth).mockRejectedValue(new Error("simopt is unreachable"));
+
+    const html = renderToStaticMarkup(await DataPage());
+
+    expect(html).toContain("Outcome replica is behind");
+    expect(html).toContain("10 source observations");
+    expect(html).toContain("can be stale until the outcome queue drains");
   });
 });

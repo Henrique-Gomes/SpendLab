@@ -155,8 +155,15 @@ export async function comparePolicyVersions(
 
 /**
  * `GET /api/data/summary` — the dataset read model of the dashboard and the data
- * screen: dataset metadata, label coverage, the story sample, the active policy
- * block, analytics totals, the ingest watermark, ledger totals, and lag.
+ * screen: dataset metadata, derived label coverage, the story sample, the active
+ * policy block, analytics totals (feature and outcome replica rows), both
+ * ingest watermarks, ledger totals, and both lags.
+ *
+ * The outcome fields are required, not tolerated: since
+ * `transaction-outcomes` phase 3 the summary always reports the replica count,
+ * the outcome watermark, and the outcome lag, and a body that omits them is a
+ * contract violation. Accepting their absence is what left the screens showing
+ * a label view without an outcome state.
  */
 export async function getDataSummary(): Promise<DataSummaryBody> {
   const body = expectRecord(
@@ -166,12 +173,16 @@ export async function getDataSummary(): Promise<DataSummaryBody> {
   );
   if (
     typeof body.featureRows !== "number" ||
+    typeof body.outcomeRows !== "number" ||
     !isRecord(body.transactions) ||
     !isRecord(body.ingest) ||
+    !isRecord(body.outcomeIngest) ||
     !isRecord(body.ledger) ||
+    !(body.ledger.outcomes === null || typeof body.ledger.outcomes === "number") ||
     !Array.isArray(body.stories) ||
     !(body.labels === null || isRecord(body.labels)) ||
-    body.lag === undefined
+    body.lag === undefined ||
+    body.outcomeLag === undefined
   ) {
     throw invalidBody(SERVICE, "GET /api/data/summary did not return the dataset read model");
   }

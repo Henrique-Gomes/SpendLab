@@ -54,14 +54,22 @@ const dataSummary = {
   policy: null,
   transactions: { count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 },
   featureRows: 0,
+  outcomeRows: 0,
   ingest: {
     lastProcessedEventAt: null,
     processedEventCount: 0,
     lastEventId: null,
     updatedAt: null,
   },
-  ledger: { status: "up", transactions: 0, employees: 0, merchants: 0, departments: 0 },
+  outcomeIngest: {
+    lastProcessedEventAt: null,
+    processedEventCount: 0,
+    lastEventId: null,
+    updatedAt: null,
+  },
+  ledger: { status: "up", transactions: 0, outcomes: 0, employees: 0, merchants: 0, departments: 0 },
   lag: 0,
+  outcomeLag: 0,
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -256,7 +264,7 @@ describe("getDataSummary", () => {
     expect(firstCall().url).toBe("http://simopt.test/api/data/summary");
   });
 
-  it("returns label coverage and the story sample", async () => {
+  it("returns label coverage, the story sample, and both outcome fields", async () => {
     const body = {
       ...dataSummary,
       labels: {
@@ -265,6 +273,15 @@ describe("getDataSummary", () => {
         unknownRows: 0,
         coverage: 1,
       },
+      outcomeRows: 20_472,
+      outcomeIngest: {
+        lastProcessedEventAt: "2026-01-01T00:05:00.000Z",
+        processedEventCount: 20_472,
+        lastEventId: "oe_last",
+        updatedAt: "2026-01-01T00:05:01.000Z",
+      },
+      outcomeLag: 0,
+      ledger: { ...dataSummary.ledger, outcomes: 20_472 },
       stories: [
         {
           transactionId: "txn_story_1",
@@ -287,19 +304,25 @@ describe("getDataSummary", () => {
     expect(summary.labels?.coverage).toBe(1);
     expect(summary.stories).toHaveLength(1);
     expect(summary.stories[0]?.riskOutcome).toBe("bad");
+    expect(summary.outcomeRows).toBe(20_472);
+    expect(summary.outcomeIngest.processedEventCount).toBe(20_472);
+    expect(summary.outcomeLag).toBe(0);
+    expect(summary.ledger.outcomes).toBe(20_472);
   });
 
-  it("keeps an unknown ledger and null lag", async () => {
+  it("keeps an unknown ledger and null lags", async () => {
     const body = {
       ...dataSummary,
-      ledger: { status: "unknown", transactions: null, error: "LEDGER_URL is not set" },
+      ledger: { status: "unknown", transactions: null, outcomes: null, error: "LEDGER_URL is not set" },
       lag: null,
+      outcomeLag: null,
     };
     stubJson(body);
 
     const summary = await getDataSummary();
     expect(summary.ledger.status).toBe("unknown");
     expect(summary.lag).toBeNull();
+    expect(summary.outcomeLag).toBeNull();
   });
 
   it("throws STORE_UNAVAILABLE on 503", async () => {
@@ -324,6 +347,18 @@ describe("getDataSummary", () => {
     await expect(getDataSummary()).rejects.toMatchObject({ code: "INVALID_BODY" });
 
     stubJson({ ...dataSummary, labels: "none" });
+    await expect(getDataSummary()).rejects.toMatchObject({ code: "INVALID_BODY" });
+  });
+
+  it("rejects a body that omits the outcome replica state instead of guessing", async () => {
+    for (const field of ["outcomeRows", "outcomeIngest", "outcomeLag"]) {
+      const body: Record<string, unknown> = { ...dataSummary };
+      delete body[field];
+      stubJson(body);
+      await expect(getDataSummary(), field).rejects.toMatchObject({ code: "INVALID_BODY" });
+    }
+
+    stubJson({ ...dataSummary, ledger: { status: "up", transactions: 0 } });
     await expect(getDataSummary()).rejects.toMatchObject({ code: "INVALID_BODY" });
   });
 });

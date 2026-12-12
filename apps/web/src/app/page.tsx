@@ -3,9 +3,10 @@ import { CalibrationPanel } from "@/components/calibration-panel";
 import type { Calibration } from "@spendlab/domain/calibration";
 import { getDataSummary, getPolicy } from "@/lib/services";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
-import { dateOnly, money, number, percent } from "@/lib/format";
+import { dateOnly, dateTime, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
 import { pipelinePanel } from "@/lib/pipeline";
+import { PipelineLagValue } from "@/components/pipeline-panel";
 import {
   EmptyState,
   MetricCard,
@@ -58,11 +59,13 @@ export default async function DashboardPage() {
   const labels = summary.labels;
   const ledger = summary.ledger;
   const stories = summary.stories;
-  // The dataset block's pipeline state (task 5.3): zero lag after a drain, the
-  // undrained count while ingestion is behind, unmeasured when the ledger is
-  // unreachable. The data screen renders the full panel.
+  // The dataset block's pipeline state (task 5.3): two independent lanes since
+  // the outcome replica landed — ledger transactions against feature rows, and
+  // source observations against the ClickHouse replica the labels are derived
+  // from. The data screen renders the full panel.
   const pipeline = pipelinePanel(summary);
   const partiallyLabeled = labels !== null && labels.coverage < 1;
+  const outcomeBehind = pipeline.outcomes.status === "pending";
 
   /** A ledger total, or an em dash when the ledger is unknown. */
   const ledgerValue = (value: number | null): string => (value === null ? "—" : number(value));
@@ -113,7 +116,9 @@ export default async function DashboardPage() {
       </div>
       {metrics ? (
         <p className="mt-3 text-xs leading-5 text-slate-500">
-          Bad approvals and false rejections use matured outcome labels · {number(metrics.labeled)} labeled ·{" "}
+          Bad approvals and false rejections use the derived outcome labels (read-time join over the
+          outcome replica at{" "}
+          {labels ? dateOnly(labels.labelAsOf) : "the label date"}) · {number(metrics.labeled)} labeled ·{" "}
           {number(metrics.unknown)} unknown of {number(metrics.total)} rows ({percent(metrics.coverage)} coverage)
         </p>
       ) : null}
@@ -212,21 +217,37 @@ export default async function DashboardPage() {
                 <span className={monoClass}>{number(summary.featureRows)}</span>
               </div>
               <div className="flex items-center justify-between gap-3">
-                <span>Ingest lag</span>
-                {/* The dashboard's pipeline state: zero after a drain, the
-                    undrained count while ingestion is behind, and "unmeasured"
-                    when the ledger could not be read (never a false zero). */}
-                <span
-                  className={`tabular-nums font-semibold ${
-                    pipeline.status === "caught-up" || pipeline.status === "empty"
-                      ? "text-slate-700"
-                      : pipeline.status === "unmeasured"
-                        ? "text-slate-400"
-                        : "text-amber-700"
-                  }`}
-                >
-                  {pipeline.lag === null ? "unmeasured" : number(pipeline.lag)}
+                <span>Outcome replica rows</span>
+                <span className={monoClass}>{number(summary.outcomeRows)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span>Transaction watermark</span>
+                <span className={monoClass}>
+                  {pipeline.transactions.watermark.updatedAt
+                    ? dateTime(pipeline.transactions.watermark.updatedAt)
+                    : "—"}
                 </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span>Transaction lag</span>
+                {/* The transaction lane: zero after a drain, the undrained count
+                    while ingestion is behind, and "unmeasured" when the ledger
+                    could not be read (never a false zero). */}
+                <PipelineLagValue lane={pipeline.transactions} />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span>Outcome watermark</span>
+                <span className={monoClass}>
+                  {pipeline.outcomes.watermark.updatedAt
+                    ? dateTime(pipeline.outcomes.watermark.updatedAt)
+                    : "—"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span>Outcome lag</span>
+                {/* The outcome lane: source observations with no replica row, so
+                    the label view on this page is the replica's, not the source's. */}
+                <PipelineLagValue lane={pipeline.outcomes} />
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Fingerprint</span>
@@ -251,6 +272,12 @@ export default async function DashboardPage() {
                 </span>
               </div>
             </div>
+            {outcomeBehind ? (
+              <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
+                The outcome replica is behind the ledger source: the label view on this page is derived from
+                the replica and can be stale until the outcome queue drains.
+              </p>
+            ) : null}
             {partiallyLabeled && labels !== null ? (
               <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
                 Partially labeled: {number(labels.unknownRows)} rows are still inside the 90-day window.
@@ -293,6 +320,10 @@ export default async function DashboardPage() {
           <div>
             <p className={eyebrowClass}>Policy cases</p>
             <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Transactions</h2>
+            <p className="mt-1 text-xs leading-5 text-slate-500">
+              Outcomes are derived at read time from the outcome replica at{" "}
+              {labels ? dateOnly(labels.labelAsOf) : "the label date"}; the feature rows carry no labels.
+            </p>
           </div>
           <Link className={buttonGhostClass} href="/simulator">
             Open simulator →
@@ -307,7 +338,7 @@ export default async function DashboardPage() {
                   <th className="px-5 py-3 font-semibold">Employee</th>
                   <th className="px-5 py-3 font-semibold">Merchant</th>
                   <th className="px-5 py-3 font-semibold">Amount</th>
-                  <th className="px-5 py-3 font-semibold">Observed outcome</th>
+                  <th className="px-5 py-3 font-semibold">Derived outcome</th>
                   <th className="px-5 py-3 font-semibold">Risk estimate</th>
                 </tr>
               </thead>
@@ -330,6 +361,7 @@ export default async function DashboardPage() {
                         outcome={row.riskOutcome}
                         source={row.outcomeSource}
                         maturedAt={row.labelMaturedAt}
+                        riskType={row.riskType}
                         size="sm"
                       />
                     </td>

@@ -37,7 +37,8 @@ export function CalibrationPanel({
       <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">
         Bands group matured rows by the risk engine&apos;s decision-time score. Bad-approval rates vary
         by band but do not separate bad from clean perfectly, and they never feed the primary metrics —
-        review, bad-approval, and false-rejection rates use observed outcome labels.
+        review, bad-approval, and false-rejection rates use the outcome labels derived from the
+        transaction outcome replica.
       </p>
 
       {calibration ? (

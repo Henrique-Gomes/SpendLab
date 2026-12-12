@@ -51,9 +51,9 @@ import {
  *    has been applied or is still queued.
  *
  * What it never does: evaluate a policy (intake does not), persist anything in
- * the web app (the ledger owns the row), or change the intake rules. Every label
- * field is omitted from the payload, so the ledger stores `unknown` / `none` /
- * `pending` and the row is never counted as clean or bad.
+ * the web app (the ledger owns the row), or change the intake rules. No label
+ * field is sent because the ledger has none: labels are derived at read time
+ * from the outcome replica, and this form records no observation.
  */
 
 /** What the form has to show after a submit. */
@@ -546,7 +546,7 @@ export function ManualTransactionBuilder() {
       </form>
 
       <p className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] leading-5 text-slate-600">
-        <span className="font-semibold text-slate-700">Unlabeled by design.</span>{" "}
+        <span className="font-semibold text-slate-700">No observation by design.</span>{" "}
         {LABEL_DEFAULTS_NOTE}
       </p>
 

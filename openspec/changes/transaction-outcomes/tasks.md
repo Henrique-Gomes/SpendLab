@@ -21,9 +21,9 @@
   - Reset truncates the ledger (outcomes included), purges both queues, reseeds both streams, and verifies the source outcome count and both event streams, so the replica is restored by the drain and compared to the source by the parity suite.
 - [x] 3.2 Remove labels from the feature-row reference/parity; add a shared read-time label derivation from outcomes (`labelAsOf`, 90-day maturity, source/risk type/maturity) and use it in metrics/coverage.
   - `src/sim/labels.ts` derives every label from the replica plus `occurredAt` (domain `deriveLabels`: as-of, then most severe, then latest of the deciding severity); the reader joins the feature rows and the replica in one read, and the data summary's coverage and story sample use the same derivation.
-- [ ] 3.3 Update simulation/evaluation/optimization/dashboard/data summary/compact decisions to consume the derived labels and outcome watermark/lag; keep the evaluator label-blind and the demo numbers.
+- [x] 3.3 Update simulation/evaluation/optimization/dashboard/data summary/compact decisions to consume the derived labels and outcome watermark/lag; keep the evaluator label-blind and the demo numbers.
   - Phase 3A done: simulation, single-transaction evaluation, optimization, the policy-version metrics, the data summary coverage/story sample, and the compact decision rows read the derived labels; the evaluator stays label-blind and the documented numbers are restored (57.9% review / 11.8% bad approvals / 6.1% deny / $212,072; 7 evaluations → 20.4% review / 5.8% bad approvals).
-  - Left for 3B: the scene-level dashboard/story/compact-decision polish that belongs with the phase-4 demo surfaces.
+  - Phase 3B done: the web reads the outcome fields the services already return. The dashboard and data screen render both pipeline lanes (transaction and outcome counts, watermarks, processed counters, and independent lags/states), the story rows show the derived outcome with its source, maturity, and risk type, the compact decisions and the drawer show the same derived label plus the evaluation detail's derived outcome fields, and the data summary client requires the outcome fields instead of tolerating their absence. The evaluator stays label-blind; no feedback form, drawer action, policy change, or feature-row label is added.
 
 ## 4. Demo UI
 

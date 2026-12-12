@@ -1,6 +1,7 @@
 import type { Action } from "@spendlab/domain/evaluator";
 import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
-import { classNames, dateOnly, outcomeSourceLabel } from "@/lib/format";
+import { classNames } from "@/lib/format";
+import { derivedOutcomeDetail, hasRiskType, riskTypeLabel } from "@/lib/outcome-view";
 
 export const cardClass = "rounded-2xl border border-slate-200 bg-white shadow-sm";
 export const sectionTitleClass = "text-sm font-semibold tracking-tight text-slate-950";
@@ -118,24 +119,38 @@ export function OutcomeBadge({ outcome, size = "md" }: { outcome: RiskOutcome; s
   );
 }
 
-/** Observed outcome plus its source, or the maturity date while the label is unknown. */
+/**
+ * A derived outcome: the label badge, its provenance/maturity, and optionally
+ * the risk type.
+ *
+ * Every read surface uses this one component — dashboard story rows, compact
+ * decisions, the decision drawer — so "matured" versus "matures" and the
+ * `assumed_clean` source are worded once (`@/lib/outcome-view`). The fields come
+ * from the read-time outcome join; nothing here is a stored row column.
+ */
 export function ObservedOutcome({
   outcome,
   source,
   maturedAt,
+  riskType,
   size = "md",
 }: {
   outcome: RiskOutcome;
   source: OutcomeSource;
   maturedAt: string | Date;
+  /** Derived risk type; omitted where the surface does not show it. */
+  riskType?: string;
   size?: "sm" | "md";
 }) {
   return (
     <div className="flex flex-col items-start gap-1">
       <OutcomeBadge outcome={outcome} size={size} />
       <span className="text-[10px] capitalize text-slate-400">
-        {outcome === "unknown" ? `matures on ${dateOnly(maturedAt)}` : outcomeSourceLabel(source)}
+        {derivedOutcomeDetail({ riskOutcome: outcome, outcomeSource: source, riskType: riskType ?? "", labelMaturedAt: maturedAt })}
       </span>
+      {riskType !== undefined && hasRiskType(riskType) ? (
+        <span className="text-[10px] capitalize text-slate-400">risk type {riskTypeLabel(riskType)}</span>
+      ) : null}
     </div>
   );
 }

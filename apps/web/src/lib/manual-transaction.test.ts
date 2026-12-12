@@ -18,9 +18,10 @@ import type { DataSummaryBody, MasterDataBody } from "./services/types";
  * The manual builder posts **one** complete transaction to the ledger's intake:
  * the employee and merchant come from the ledger's own master-data read, the
  * amount is sent in cents, the zoneless timestamp is pinned to UTC, and every
- * label field is omitted so the ledger applies `unknown`/`none`/`pending`.
- * Invalid input must block the call and name every problem; a failed call must
- * never be reported as a created transaction.
+ * label field is omitted — the ledger row has no label column since
+ * `transaction-outcomes` phase 1, so the label is derived at read time from the
+ * outcome replica. Invalid input must block the call and name every problem; a
+ * failed call must never be reported as a created transaction.
  */
 
 const MASTER: MasterDataBody = {
@@ -76,15 +77,23 @@ function summary(overrides: Partial<DataSummaryBody> = {}): DataSummaryBody {
       stories: 10,
     },
     featureRows: 30_010,
+    outcomeRows: 20_472,
     ingest: {
       lastProcessedEventAt: "2026-01-01T00:00:00.000Z",
       processedEventCount: 300_100,
       lastEventId: "evt_1",
       updatedAt: "2026-01-01T00:00:00.000Z",
     },
+    outcomeIngest: {
+      lastProcessedEventAt: "2026-01-01T00:00:00.000Z",
+      processedEventCount: 20_472,
+      lastEventId: "oe_1",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
     ledger: {
       status: "up",
       transactions: 30_011,
+      outcomes: 20_472,
       employees: 107,
       merchants: 207,
       departments: 8,
@@ -97,6 +106,7 @@ function summary(overrides: Partial<DataSummaryBody> = {}): DataSummaryBody {
       seededAt: "2026-01-01T00:00:00.000Z",
     },
     lag: 1,
+    outcomeLag: 0,
     ...overrides,
   };
 }
@@ -188,7 +198,7 @@ describe("buildManualTransaction", () => {
     });
   });
 
-  it("sends no label or risk-engine field, so the ledger applies its defaults", () => {
+  it("sends no label or risk-engine field: the ledger row has no label column", () => {
     const built = buildManualTransaction(form(), MASTER, "txn_manual_labels");
     expect(built.ok).toBe(true);
     if (!built.ok) return;

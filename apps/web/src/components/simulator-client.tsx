@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { fetchPolicies, postJson } from "@/lib/client";
 import type { PolicyVersionView, SimulationView } from "@/lib/ui-types";
-import { dateOnly, money, number, percent } from "@/lib/format";
+import { dateOnly, dateTime, money, number, percent } from "@/lib/format";
+import { coverageDetail } from "@/lib/outcome-view";
 import type { Metrics } from "@spendlab/domain/metrics";
 import {
   ActionBadge,
@@ -200,7 +201,19 @@ export function SimulatorClient() {
               </h2>
               <p className="mt-1 text-xs text-slate-500">
                 {result.dataset.featureVersion} · {result.dataset.fingerprint.slice(0, 10)} · as of{" "}
-                {dateOnly(result.dataset.asOf)}
+                {dateOnly(result.dataset.asOf)} · labels as of {dateOnly(result.dataset.labelAsOf)}
+              </p>
+              {/* The response reports both streams and the derived coverage: the
+                  labels in the decisions below are the outcome replica's view at
+                  the label date, not stored feature-row columns. */}
+              <p className="mt-1 text-[11px] leading-5 text-slate-500">
+                {coverageDetail(result.dataset)} · derived from the outcome replica · transaction lag{" "}
+                {result.dataset.lag === null ? "unmeasured" : number(result.dataset.lag)} · outcome lag{" "}
+                {result.dataset.outcomeLag === null ? "unmeasured" : number(result.dataset.outcomeLag)} · outcome
+                watermark{" "}
+                {result.dataset.outcomeIngest.updatedAt
+                  ? dateTime(result.dataset.outcomeIngest.updatedAt)
+                  : "—"}
               </p>
             </div>
             <div className="flex flex-wrap gap-2">

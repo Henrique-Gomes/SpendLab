@@ -17,10 +17,10 @@
  *   per id is what the ledger's duplicate rule expects.
  * - **The payload.** `buildManualTransaction` returns the exact
  *   `{ transactions: [ ... ] }` body the ledger accepts, or every problem that
- *   blocks it — it never sends a partial row. It deliberately leaves the label and
- *   risk-engine fields out: the ledger then applies its own defaults
- *   (`unknown` / `none` / `pending`), so the manual row is never counted as clean
- *   or bad.
+ *   blocks it — it never sends a partial row. It deliberately leaves every
+ *   label and risk-engine field out: the ledger transaction has no label
+ *   columns since `transaction-outcomes` phase 1, and the label is derived at
+ *   read time from the outcome replica.
  * - **The failure view.** `describeIngestFailure` turns the ledger's stable
  *   `{ error: { code, message, details } }` envelope into text the form shows
  *   next to the submit button, validation issues included.
@@ -135,10 +135,19 @@ export type ManualTransactionBuild =
   | { ok: true; request: ManualTransactionRequest }
   | { ok: false; message: string };
 
-/** The label defaults the ledger applies when the payload omits them. */
+/**
+ * What a manual row's label is, now that labels are a read-time view.
+ *
+ * The ledger row carries no label column, so nothing is "defaulted" at intake:
+ * the label view joins the row's occurrence time to the append-only
+ * `transaction_outcomes` replica. An observation-free row that has matured reads
+ * `clean` by the documented `assumed_clean` rule; one still inside its 90-day
+ * window reads `unknown`. This form records no observation.
+ */
 export const LABEL_DEFAULTS_NOTE =
-  "Labels stay at the ledger defaults — riskOutcome “unknown”, riskType “none”, outcomeSource “pending”. " +
-  "The row is never counted as clean or bad; it lowers label coverage by one.";
+  "The ledger row carries no label. Labels are derived at read time from transaction_outcomes and the " +
+  "row's occurrence time: an observation-free row reads clean (assumed_clean) once its 90-day window has " +
+  "elapsed, and unknown while the window is still open. This form records no observation.";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

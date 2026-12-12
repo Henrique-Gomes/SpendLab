@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { CompactDecisionView, EvaluationDetailView } from "@/lib/ui-types";
+import type { CompactDecisionView, EvaluationDetailView, FeatureDetailView } from "@/lib/ui-types";
 import type { Action } from "@spendlab/domain/evaluator";
-import { classNames, dateOnly, dateTime, money, number, outcomeSourceLabel } from "@/lib/format";
+import { classNames, dateOnly, dateTime, money, number } from "@/lib/format";
+import { derivedOutcomeDetail, riskTypeLabel } from "@/lib/outcome-view";
 import { DecisionChecks } from "@/components/decision-checks";
 import {
   ActionBadge,
@@ -16,6 +17,40 @@ import {
 
 const PAGE_SIZE = 50;
 const actions: ("all" | Action)[] = ["all", "allow", "review", "deny"];
+
+/**
+ * The evaluation detail's identity block (`GET /api/evaluate`).
+ *
+ * Exported for the render test: the drawer fills it from the replayed row, and
+ * the fields it shows — the derived outcome (`riskOutcome`, `outcomeSource`,
+ * `labelMaturedAt`, `riskType`) and the report-only risk-engine provenance —
+ * are the read-time label view, never policy inputs. The evaluator's decision
+ * above it is computed without them.
+ */
+export function EvaluationSnapshot({ row }: { row: FeatureDetailView }) {
+  return (
+    <section className="rounded-xl border border-slate-200 p-4">
+      <p className={eyebrowClass}>Snapshot</p>
+      <div className="mt-2 grid gap-1 text-xs text-slate-500">
+        <span>
+          {row.employeeName} · {row.departmentName} · {row.seniority}
+        </span>
+        <span>
+          {row.merchantName} · {row.merchantCategory} · {row.merchantCountry}
+        </span>
+        <span>
+          Derived outcome: {row.riskOutcome} · {derivedOutcomeDetail(row)} · risk type{" "}
+          {riskTypeLabel(row.riskType)}
+        </span>
+        <span>
+          Risk-engine score {row.riskScore}/100 · estimate, not ground truth
+          {row.riskEngineVersion ? ` · ${row.riskEngineVersion}` : ""}
+          {row.riskScoreAsOf ? ` · as of ${dateOnly(row.riskScoreAsOf)}` : ""}
+        </span>
+      </div>
+    </section>
+  );
+}
 
 export function DecisionTable({
   decisions,
@@ -161,7 +196,7 @@ export function DecisionTable({
                 <th className="px-4 py-3 font-semibold">Merchant</th>
                 <th className="px-4 py-3 font-semibold">Amount</th>
                 <th className="px-4 py-3 font-semibold">Decision</th>
-                <th className="px-4 py-3 font-semibold">Observed outcome</th>
+                <th className="px-4 py-3 font-semibold">Derived outcome</th>
                 <th className="px-4 py-3 font-semibold">Primary reason</th>
                 <th className="px-4 py-3 font-semibold">Baseline</th>
               </tr>
@@ -213,6 +248,7 @@ export function DecisionTable({
                       outcome={decision.riskOutcome}
                       source={decision.outcomeSource}
                       maturedAt={decision.labelMaturedAt}
+                      riskType={decision.riskType}
                       size="sm"
                     />
                     <span className="mt-1 block text-[10px] text-slate-400">
@@ -315,14 +351,13 @@ export function DecisionTable({
                 <p className="mt-2 text-sm font-semibold text-slate-900">{selected.reason}</p>
                 <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
                   <span className="rounded-full bg-white px-2 py-1">
-                    Observed outcome:{" "}
+                    Derived outcome:{" "}
                     <span className="font-semibold capitalize">{selected.riskOutcome}</span>
-                    {selected.riskOutcome === "unknown"
-                      ? ` · matures on ${dateOnly(selected.labelMaturedAt)}`
-                      : ` · ${outcomeSourceLabel(selected.outcomeSource)}`}
+                    {" · "}
+                    {derivedOutcomeDetail(selected)}
                   </span>
                   <span className="rounded-full bg-white px-2 py-1">
-                    Risk type: <span className="font-semibold capitalize">{selected.riskType.replaceAll("_", " ")}</span>
+                    Risk type: <span className="font-semibold capitalize">{riskTypeLabel(selected.riskType)}</span>
                   </span>
                   <span className="rounded-full bg-white px-2 py-1">
                     Risk score: <span className="font-semibold">{selected.riskScore}/100</span> · estimate
@@ -333,6 +368,11 @@ export function DecisionTable({
                     </span>
                   ) : null}
                 </div>
+                <p className="mt-3 text-[11px] leading-5 text-slate-500">
+                  The label is a read-time view over the outcome replica, shown here for context only. The
+                  evaluator never receives it: the decision above is a function of the feature row and the
+                  policy version.
+                </p>
               </section>
 
               {detailLoading ? (
@@ -374,28 +414,7 @@ export function DecisionTable({
                     </div>
                   </section>
 
-                  <section className="rounded-xl border border-slate-200 p-4">
-                    <p className={eyebrowClass}>Snapshot</p>
-                    <div className="mt-2 grid gap-1 text-xs text-slate-500">
-                      <span>
-                        {detail.row.employeeName} · {detail.row.departmentName} · {detail.row.seniority}
-                      </span>
-                      <span>
-                        {detail.row.merchantName} · {detail.row.merchantCategory} · {detail.row.merchantCountry}
-                      </span>
-                      <span>
-                        Observed outcome: {detail.row.riskOutcome}
-                        {detail.row.riskOutcome === "unknown"
-                          ? ` (matures on ${dateOnly(detail.row.labelMaturedAt)})`
-                          : ` · ${outcomeSourceLabel(detail.row.outcomeSource)}`}
-                      </span>
-                      <span>
-                        Risk-engine score {detail.row.riskScore}/100 · estimate, not ground truth
-                        {detail.row.riskEngineVersion ? ` · ${detail.row.riskEngineVersion}` : ""}
-                        {detail.row.riskScoreAsOf ? ` · as of ${dateOnly(detail.row.riskScoreAsOf)}` : ""}
-                      </span>
-                    </div>
-                  </section>
+                  <EvaluationSnapshot row={detail.row} />
                 </>
               ) : null}
             </div>
