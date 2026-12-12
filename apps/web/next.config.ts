@@ -1,5 +1,26 @@
 import type { NextConfig } from "next";
 
+/**
+ * Where the browser's same-origin calls are proxied.
+ *
+ * `SIMOPT_URL` / `LEDGER_URL` name the service base URLs (`LEDGER_URL` is the
+ * same variable simopt reads for its own ledger client). Both default to
+ * loopback so a developer running the services locally needs no extra
+ * configuration; Compose overrides them with the service hostnames.
+ *
+ * The value is read when this config is evaluated — `next dev`, `next build`,
+ * and `next start` all load it — not per request. With `output: "standalone"`
+ * the resulting rewrites are baked into the build, so the web image must be
+ * built with the target URLs (phase 6 owns the Dockerfile args).
+ */
+const SIMOPT_URL = readServiceUrl("SIMOPT_URL", "http://127.0.0.1:4020");
+const LEDGER_URL = readServiceUrl("LEDGER_URL", "http://127.0.0.1:4010");
+
+function readServiceUrl(name: string, fallback: string): string {
+  const value = process.env[name]?.trim();
+  return (value && value.length > 0 ? value : fallback).replace(/\/+$/, "");
+}
+
 const nextConfig: NextConfig = {
   output: "standalone",
   // Workspace packages ship TypeScript sources; compile them with the app.
@@ -11,6 +32,35 @@ const nextConfig: NextConfig = {
         as: "*.css",
       },
     },
+  },
+  /**
+   * Same-origin proxy: the browser keeps calling `/api/*` and `/ledger/*`, and
+   * Next forwards each request to the owning service. The client never makes a
+   * cross-origin request, so no CORS layer is needed.
+   *
+   * `beforeFiles` is required, not cosmetic. Next checks rewrites in this order:
+   * headers → redirects → proxy → **beforeFiles** → filesystem routes (`app/**`,
+   * including the `app/api/**` route handlers) → afterFiles → dynamic routes →
+   * fallback. The pre-split `app/api/**` handlers still exist until task 5.4, so
+   * an `afterFiles` rewrite (or a plain rewrite array, which behaves the same
+   * way) would lose to the filesystem and `/api/*` would keep being served by
+   * the in-process handlers instead of simopt. With `beforeFiles`, `/api/*`
+   * always reaches simopt; a page path such as `/policies` has no matching
+   * rewrite and is still served by Next.
+   *
+   * The ledger rewrite strips the prefix: `/ledger/health` is the ledger
+   * service's own `GET /health`, and `/ledger/admin/reset` its
+   * `POST /admin/reset`. The query string and the method are forwarded as-is.
+   */
+  rewrites() {
+    return {
+      beforeFiles: [
+        { source: "/api/:path*", destination: `${SIMOPT_URL}/api/:path*` },
+        { source: "/ledger/:path*", destination: `${LEDGER_URL}/:path*` },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
   },
 };
 
