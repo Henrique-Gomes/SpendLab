@@ -9,7 +9,9 @@
  * - `to` defaults to `asOf` and is capped at it, so a `to` after the dataset end
  *   cannot include rows `asOf` excluded;
  * - `from` is optional and inclusive;
- * - rows are ordered by occurrence time ascending.
+ * - rows are ordered by occurrence time ascending, transaction id breaking ties
+ *   (`orderFeatureRows`), so the evaluation order is a property of the data and
+ *   not of the storage.
  *
  * The client is generated into the gitignored `apps/simopt/generated/analytics`
  * and imported lazily through `#prisma/analytics`, exactly like the ingest write
@@ -42,6 +44,32 @@ export interface PrismaAnalyticsReaderOptions {
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The evaluation order: occurrence time ascending, transaction id breaking ties.
+ *
+ * The reference pipeline sorts the dataset with the same comparator
+ * (`computeFeatureRows` in `@spendlab/domain/features`, `occurredAt` then
+ * `transactionId.localeCompare`), and the ledger's fingerprint edges use the same
+ * tiebreak, so a replay walks the rows in the dataset's own order.
+ *
+ * The tiebreak is not decoration: `occurredAt` is not unique — 1,542 of the
+ * seeded timestamps carry more than one transaction — and a database `ORDER BY`
+ * on a non-unique column leaves the order of equal keys to the plan. A reseed
+ * (`POST /api/data/reset`) rewrites the table in a different physical order, so
+ * the same 30,010 rows came back with tied transactions swapped and the decision
+ * array changed position between two otherwise identical replays. Sorting here
+ * makes the order a property of the data, not of the storage engine.
+ */
+export function orderFeatureRows<T extends { occurredAt: Date; transactionId: string }>(
+  rows: readonly T[],
+): T[] {
+  return [...rows].sort(
+    (left, right) =>
+      left.occurredAt.getTime() - right.occurredAt.getTime() ||
+      left.transactionId.localeCompare(right.transactionId),
+  );
 }
 
 /**
@@ -124,10 +152,13 @@ export function createPrismaAnalyticsReader(
           lte: upper,
         },
       },
+      // Keeps the index scan cheap; `orderFeatureRows` below owns the order that
+      // reaches the response, because equal `occurredAt` values are not ordered
+      // by the database.
       orderBy: { occurredAt: "asc" },
     });
 
-    return { meta, rows: rows as FeatureRow[] };
+    return { meta, rows: orderFeatureRows(rows as FeatureRow[]) };
   }
 
   async function findFeatureRow(transactionId: string): Promise<FeatureRow | null> {

@@ -70,7 +70,7 @@ Next.js 16.5 App Router · React 19 · TypeScript strict · Fastify · Prisma 6 
 
 ## Status
 
-The split is implemented in phases from `openspec/changes/split-ledger-and-simopt/tasks.md`; phases 1–6 and task 7.1 are done, and tasks 7.2–7.4 (seed parity and demo numbers, determinism and loss, final validation) remain before the change is archived. The code lives in the workspaces: `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the three Prisma chains under `prisma/`. There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
+The split is implemented in phases from `openspec/changes/split-ledger-and-simopt/tasks.md`; phases 1–7 are done — seed parity, the documented demo numbers, determinism, accepted-loss behavior, and the full validation run all pass against the composed stack, so the change is ready to archive after review. The code lives in the workspaces: `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the three Prisma chains under `prisma/`. There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
 
 ## Commands
 
