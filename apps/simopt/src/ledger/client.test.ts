@@ -44,6 +44,8 @@ interface FakeServer {
   url: string;
   close(): Promise<void>;
   requests: string[];
+  /** Every request as `METHOD path`, so POST routes are testable. */
+  calls: string[];
 }
 
 const servers: Server[] = [];
@@ -51,15 +53,20 @@ const servers: Server[] = [];
 /**
  * Start a local HTTP server whose handler the case decides.
  *
- * The client is exercised through real `fetch`, so URL building, status
+ * The client is exercised through real `fetch`, so URL building, method, status
  * handling, and aborting a hung peer are tested for real.
  */
-async function serve(handler: (path: string) => { status: number; body: string } | "hang"): Promise<FakeServer> {
+async function serve(
+  handler: (path: string, method: string) => { status: number; body: string } | "hang",
+): Promise<FakeServer> {
   const requests: string[] = [];
+  const calls: string[] = [];
   const server = createServer((request, response) => {
     const path = request.url ?? "/";
+    const method = request.method ?? "GET";
     requests.push(path);
-    const answer = handler(path);
+    calls.push(`${method} ${path}`);
+    const answer = handler(path, method);
     if (answer === "hang") {
       return; // never respond: the client's timeout decides
     }
@@ -72,6 +79,7 @@ async function serve(handler: (path: string) => { status: number; body: string }
   return {
     url: `http://127.0.0.1:${port}`,
     requests,
+    calls,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -201,5 +209,119 @@ describe("createLedgerClient", () => {
     });
 
     expect(await client.read()).toEqual({ status: "unknown", error: "getaddrinfo ENOTFOUND ledger" });
+  });
+});
+
+/** The ledger's `POST /admin/reset` body, exactly as the ledger service builds it. */
+function ledgerResetBody(): Record<string, unknown> {
+  return {
+    ok: true,
+    dataset: {
+      seed: 1337,
+      featureVersion: "features-v1",
+      fingerprint: DATASET.fingerprint,
+      transactions: 30_010,
+      employees: 107,
+      merchants: 207,
+      departments: 8,
+      totalAmountCents: 464_058_200,
+      seededAt: "2026-01-02T03:04:05.000Z",
+      lastTransactionAt: "2025-11-30T23:56:00.000Z",
+    },
+    events: { purged: 0, published: 30_010, failed: 0 },
+    durationMs: 12_000,
+  };
+}
+
+describe("createLedgerClient: reset", () => {
+  it("posts to the ledger's reset and returns its summary", async () => {
+    const server = await serve(() => ({ status: 200, body: JSON.stringify(ledgerResetBody()) }));
+    const client = createLedgerClient({ ledgerUrl: server.url });
+
+    const summary = await client.reset();
+
+    expect(server.calls).toEqual(["POST /admin/reset"]);
+    expect(summary).toEqual({
+      dataset: {
+        seed: 1337,
+        featureVersion: "features-v1",
+        fingerprint: DATASET.fingerprint,
+        transactions: 30_010,
+        employees: 107,
+        merchants: 207,
+        departments: 8,
+        totalAmountCents: 464_058_200,
+        seededAt: "2026-01-02T03:04:05.000Z",
+        lastTransactionAt: "2025-11-30T23:56:00.000Z",
+      },
+      events: { purged: 0, published: 30_010, failed: 0 },
+      durationMs: 12_000,
+    });
+  });
+
+  it("tolerates a trailing slash and a path prefix in LEDGER_URL", async () => {
+    const server = await serve(() => ({ status: 200, body: JSON.stringify(ledgerResetBody()) }));
+    const client = createLedgerClient({ ledgerUrl: `${server.url}/` });
+
+    expect((await client.reset()).dataset.transactions).toBe(30_010);
+    expect(server.calls).toEqual(["POST /admin/reset"]);
+  });
+
+  it("throws with the ledger's own message when the reset fails", async () => {
+    const server = await serve(() => ({
+      status: 500,
+      body: JSON.stringify({
+        ok: false,
+        error: "the ledger still held 3 transaction(s) after the truncate",
+      }),
+    }));
+    const client = createLedgerClient({ ledgerUrl: server.url });
+
+    await expect(client.reset()).rejects.toThrow(
+      "ledger reset answered 500 Internal Server Error: " +
+        "the ledger still held 3 transaction(s) after the truncate",
+    );
+  });
+
+  it("throws when the connection is refused", async () => {
+    const client = createLedgerClient({ ledgerUrl: "http://127.0.0.1:1", resetTimeoutMs: 1_000 });
+
+    await expect(client.reset()).rejects.toThrow("ledger reset request failed:");
+  });
+
+  it("gives up on a hung ledger within its reset timeout", async () => {
+    const server = await serve(() => "hang");
+    const client = createLedgerClient({ ledgerUrl: server.url, resetTimeoutMs: 100 });
+
+    await expect(client.reset()).rejects.toThrow("ledger reset request failed:");
+  });
+
+  it("throws when LEDGER_URL is unset", async () => {
+    const client = createLedgerClient({ ledgerUrl: undefined });
+
+    await expect(client.reset()).rejects.toThrow("LEDGER_URL is not set");
+  });
+
+  it("throws when the ledger answers without a JSON body", async () => {
+    const server = await serve(() => ({ status: 200, body: "<html>not json</html>" }));
+    const client = createLedgerClient({ ledgerUrl: server.url });
+
+    await expect(client.reset()).rejects.toThrow("without a JSON body");
+  });
+
+  it("throws when a 200 answer carries no reset summary", async () => {
+    const server = await serve(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
+    const client = createLedgerClient({ ledgerUrl: server.url });
+
+    await expect(client.reset()).rejects.toThrow("ledger reset reported no dataset and event summary");
+  });
+
+  it("throws when a 200 summary is missing the events block", async () => {
+    const body = ledgerResetBody();
+    delete body.events;
+    const server = await serve(() => ({ status: 200, body: JSON.stringify(body) }));
+    const client = createLedgerClient({ ledgerUrl: server.url });
+
+    await expect(client.reset()).rejects.toThrow("ledger reset reported no dataset and event summary");
   });
 });

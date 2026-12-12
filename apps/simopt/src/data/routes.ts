@@ -66,7 +66,7 @@ export interface DataRouteDeps {
   /** Analytics totals and watermark reader. */
   stats: { read(): Promise<AnalyticsStats> };
   /** Ledger totals client; never throws and never fails the endpoint. */
-  ledger: LedgerClient;
+  ledger: Pick<LedgerClient, "read">;
 }
 
 /** Assemble the response body from the two reads. */

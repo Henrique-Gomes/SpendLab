@@ -136,8 +136,15 @@ export interface IngestionConsumer {
   readonly state: IngestionConsumerState;
   start(): Promise<ConsumerStartResult>;
   stop(): Promise<void>;
-  /** Fetch and apply exactly one ordered micro-batch. */
-  pollOnce(): Promise<BatchOutcome>;
+  /**
+   * Fetch and apply exactly one ordered micro-batch.
+   *
+   * `batchSize` overrides the consumer's configured size for this poll only.
+   * `POST /admin/drain` uses it to load a 30k-event backlog in a handful of
+   * recomputes instead of hundreds (see `src/admin/drain.ts`); steady-state
+   * consumption keeps `DEFAULT_MICRO_BATCH_SIZE`.
+   */
+  pollOnce(batchSize?: number): Promise<BatchOutcome>;
 }
 
 function describeError(error: unknown): string {
@@ -268,9 +275,11 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
     };
   }
 
-  async function pollOnce(): Promise<BatchOutcome> {
+  async function pollOnce(batchSizeOverride?: number): Promise<BatchOutcome> {
     const connection = await connect();
-    const jobs = await connection.fetch(TRANSACTION_CREATED_QUEUE, { batchSize });
+    const jobs = await connection.fetch(TRANSACTION_CREATED_QUEUE, {
+      batchSize: batchSizeOverride ?? batchSize,
+    });
     if (jobs.length === 0) {
       return { received: 0, processed: 0, dropped: 0 };
     }

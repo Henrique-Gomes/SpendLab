@@ -10,14 +10,18 @@
  * - `GET /health` probes all three stores and reports the dataset metadata, the
  *   ingest watermark, and lag against the ledger (`src/health/routes.ts`);
  * - `GET /api/data/summary` is the data screen's read model
- *   (`src/data/routes.ts`).
+ *   (`src/data/routes.ts`);
+ * - `POST /admin/drain` processes everything queued synchronously
+ *   (`src/admin/drain.ts`), and `POST /admin/reset` plus `POST /api/data/reset`
+ *   run the two-service reset (`src/admin/reset.ts`).
  *
  * The ledger is a peer service, not a store: simopt reads its transaction totals
- * over HTTP at `LEDGER_URL` to compute lag, and a missing or unreachable ledger
- * reports the ledger as unknown with `lag: null` instead of failing health.
+ * over HTTP at `LEDGER_URL` to compute lag, calls its `POST /admin/reset` during
+ * a reset, and a missing or unreachable ledger reports the ledger as unknown with
+ * `lag: null` instead of failing health.
  *
- * `POST /admin/drain`, `POST /admin/reset`, the policy API, simulation,
- * evaluation, and optimization land later in task group 4.
+ * The policy API, simulation, evaluation, and optimization land later in task
+ * group 4.
  *
  * Every store URL is optional at boot: a missing URL makes health report that
  * store down and disables the consumer, instead of failing the process.
@@ -25,6 +29,12 @@
 
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
+import { createAnalyticsResetter } from "./admin/analytics.js";
+import { createControlDraftResetter } from "./admin/control.js";
+import { createDrainService } from "./admin/drain.js";
+import { createQueuePurger } from "./admin/queue.js";
+import { createResetService } from "./admin/reset.js";
+import { registerAdminRoutes } from "./admin/routes.js";
 import { createAnalyticsStatsStore } from "./analytics/stats.js";
 import { loadConfig, type SimoptConfig } from "./config.js";
 import { registerDataRoutes } from "./data/routes.js";
@@ -37,6 +47,8 @@ import { createPostgresStore, type Store } from "./stores.js";
 export const SERVICE_NAME = "simopt";
 export const SERVICE_VERSION = "0.1.0";
 
+export type { DrainSummary } from "./admin/drain.js";
+export type { ResetSummary } from "./admin/reset.js";
 export type { DataSummaryBody } from "./data/routes.js";
 export type { HealthBody } from "./health/routes.js";
 export type { StoreStatus } from "./stores.js";
@@ -93,6 +105,27 @@ export function buildService(
     logger: app.log,
   });
 
+  // Admin maintenance clients. They are separate from the consumer and from the
+  // health/summary readers: a reset truncates stores and purges the queue, and it
+  // must not share a connection (or a failure) with the steady-state paths.
+  const queuePurger = createQueuePurger({
+    queueDatabaseUrl: config.queueDatabaseUrl,
+    logger: app.log,
+  });
+  const analyticsResetter = createAnalyticsResetter({
+    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+  });
+  const controlDraftResetter = createControlDraftResetter({
+    controlDatabaseUrl: config.controlDatabaseUrl,
+  });
+
+  const drain = createDrainService({
+    ingestion,
+    stats: statsStore,
+    ledger: ledgerClient,
+    logger: app.log,
+  });
+
   app.addHook("onClose", async () => {
     // Stop consuming before closing the clients the batches write through.
     await ingestion.stop();
@@ -100,6 +133,9 @@ export function buildService(
       ...stores.map((store) => store.close()),
       featureStore.close(),
       statsStore.close(),
+      queuePurger.close(),
+      analyticsResetter.close(),
+      controlDraftResetter.close(),
     ]);
   });
 
@@ -112,6 +148,19 @@ export function buildService(
   });
 
   registerDataRoutes(app, { stats: statsStore, ledger: ledgerClient });
+
+  registerAdminRoutes(app, {
+    drain,
+    reset: createResetService({
+      ingestion,
+      queue: queuePurger,
+      analytics: analyticsResetter,
+      control: controlDraftResetter,
+      ledger: ledgerClient,
+      drain,
+      logger: app.log,
+    }),
+  });
 
   return { app, ingestion };
 }

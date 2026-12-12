@@ -28,6 +28,12 @@ export const STORE_UNAVAILABLE = "STORE_UNAVAILABLE";
 /** A read the route depends on failed unexpectedly: 500. */
 export const SUMMARY_FAILED = "SUMMARY_FAILED";
 
+/** `POST /admin/drain` could not process the queue: 500. */
+export const DRAIN_FAILED = "DRAIN_FAILED";
+
+/** A reset step failed and the sandbox may be partially reset: 500. */
+export const RESET_FAILED = "RESET_FAILED";
+
 /** Build the envelope. `details` is omitted when there is nothing to add. */
 export function errorBody(code: string, message: string, details?: unknown): ErrorEnvelope {
   const error: ErrorEnvelope["error"] = { code, message };

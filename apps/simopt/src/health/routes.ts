@@ -90,7 +90,7 @@ export interface HealthRouteDeps {
   /** Analytics totals and watermark reader, used only when every probe passed. */
   stats: { read(): Promise<AnalyticsStats> };
   /** Ledger totals client; never throws and never fails the endpoint. */
-  ledger: LedgerClient;
+  ledger: Pick<LedgerClient, "read">;
 }
 
 function storeHealth(statuses: readonly StoreStatus[], name: string): StoreHealth {

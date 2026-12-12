@@ -5,9 +5,10 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.5 ingest watermark and lag.** `GET /health` and
-> `GET /api/data/summary` are the routes so far. `prisma/analytics/schema.prisma`
-> and `prisma/control/schema.prisma` (each with its initial migration) define the
+> **Status: phase 4.6 drain and reset.** `GET /health`, `GET /api/data/summary`,
+> `POST /admin/drain`, `POST /admin/reset`, and `POST /api/data/reset` are the
+> routes so far. `prisma/analytics/schema.prisma` and
+> `prisma/control/schema.prisma` (each with its initial migration) define the
 > `db-analytics` and `db-control` stores and their dedicated Prisma clients, and
 > `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
 > `npm run db:generate:control` / `npm run db:migrate:control` operate them. The
@@ -15,9 +16,10 @@ optimization, health, drain, and reset.
 > upserts `PolicyFeatureRow`, recomputes every computed feature column from the
 > persisted rows, and advances the `IngestState` watermark in one transaction.
 > Health and the summary report the `FeatureMeta` dataset metadata, the ingest
-> watermark, the feature-row count, the ledger totals, and lag.
-> `POST /admin/drain` and `POST /admin/reset` are 4.6, and the
-> policy/simulation/optimization API is 4.7.
+> watermark, the feature-row count, the ledger totals, and lag. Drain processes
+> the queue synchronously; reset orchestrates both services, clears drafts, and
+> drains back to the seeded baseline. The policy/simulation/optimization API is
+> 4.7.
 
 ## Environment
 
@@ -207,7 +209,7 @@ Lifecycle (all in `createIngestionConsumer`):
 | --- | --- |
 | `start()` | Connects and starts the poll loop. Returns `{ started: true }`, or `{ started: false, reason: "disabled" }` when `QUEUE_DATABASE_URL` or `ANALYTICS_DATABASE_URL` is unset, or `{ started: false, reason: "failed" }` when the queue cannot be reached. Never throws; a failed start is not cached. |
 | `stop()` | Stops the loop (cutting an idle wait short), waits for the in-flight batch, and closes the queue client. Idempotent. |
-| `pollOnce()` | Fetches and applies exactly one ordered micro-batch and returns `{ received, processed, dropped }`. Used by tests, and the seam `POST /admin/drain` will use. |
+| `pollOnce()` | Fetches and applies exactly one ordered micro-batch and returns `{ received, processed, dropped }`. Takes an optional batch-size override (the drain asks for 2,000); used by tests and by `POST /admin/drain`. |
 | `state` | `"running"` while the loop is active, `"stopped"` otherwise. |
 
 The server calls `start()` after `listen` and `stop()` from its Fastify
@@ -512,3 +514,215 @@ Failures use the stable envelope `{ error: { code, message, details? } }`:
 | --- | --- | --- |
 | 503 | `STORE_UNAVAILABLE` | `ANALYTICS_DATABASE_URL` is unset or unreachable, or the reads fail. The summary is derived from analytics, so there is nothing honest to report without it. |
 | 500 | `SUMMARY_FAILED` | An unexpected failure while assembling the body. |
+
+## `POST /admin/drain`
+
+Processes everything currently queued, synchronously, and returns when the queue
+comes back empty. It is the golden path's readiness seam — the alternative was
+`scripts/e2e.ts` polling lag, which is racy and contradicts the no-polling
+stance — and it is **not** a job: no body, no run id, no progress endpoint, no
+status URL, no cancel. The response is the outcome.
+
+What it does:
+
+1. pauses the ingestion loop if it is running (`stop()`), so the drain is the only
+   fetcher and the counts it reports describe the state it just produced;
+2. fetches and applies ordered micro-batches of **2,000** events (see below) until
+   a fetch returns nothing, at most 64 fetches (128,000 events) so a runaway
+   producer cannot hold the request open;
+3. resumes the loop if it paused it — on success and on failure;
+4. reads `db-analytics` and the ledger, and reports rows and lag.
+
+`200`:
+
+```json
+{
+  "ok": true,
+  "processed": 30010,
+  "received": 30010,
+  "dropped": 0,
+  "batches": 16,
+  "featureRows": 30010,
+  "fingerprint": "63ada325…d7fb",
+  "lag": 0,
+  "durationMs": 80222
+}
+```
+
+- `processed` counts applied events; `received` is `processed + dropped`, and a
+  dropped event (unknown version or invalid payload) is a completed job that
+  leaves a permanent gap;
+- `batches` counts the fetches that returned jobs (`0` on an empty queue);
+- `featureRows` and `fingerprint` are the store *after* the drain, and `lag` is
+  the pipeline's own definition (`max(0, ledger transactions − feature rows)`,
+  `null` when the ledger is unknown). A complete drain is `lag: 0`.
+- `500 { error: { code: "DRAIN_FAILED", message } }` when a batch or the analytics
+  read fails. The failed batch is terminal (`retryLimit: 0`); re-running the drain
+  is the recovery path, and whatever is left shows up as lag.
+
+### Why 2,000 events per batch
+
+The feature pipeline recomputes every computed column of the feature version from
+the persisted rows after each micro-batch, so a drain of `N` events in batches of
+`B` costs `O(N² / B)` row computations. The consumer's steady-state 100 would pay
+**301** recomputes for the 30,010-event seed; 2,000 pays **16**, which is also the
+ledger seed's own publish batch, so a reset's drain consumes exactly the batches
+the republish produced. Measured on this machine: 30,010 events in 16 × 2,000
+batches take **~77–80 s** (the parity suite's 16 × 2,000 drain is the same
+number), against minutes at 100. Larger batches buy little — the upsert work is
+unchanged, only the per-batch recompute shrinks (5,000 would be 7 recomputes) —
+while each batch becomes one bigger Postgres transaction with a 120 s budget
+(`BATCH_TRANSACTION_TIMEOUT_MS`) and one bigger unit of loss, so 2,000 stays.
+
+A drain assumes this service is the only consumer of `transaction-created`, which
+is what the deployment has (one simopt). A second consumer makes the reported
+counts a moving target, and two concurrent recomputes can interleave into a store
+that matches neither.
+
+## `POST /admin/reset` and `POST /api/data/reset`
+
+The sandbox's way back to the baseline, orchestrated across both services.
+`/admin/reset` is the internal path the golden path and `scripts/e2e.ts` call;
+`/api/data/reset` is the product path the data screen calls through the Next
+rewrites. One implementation, one body, one error envelope.
+
+Fixed order — every step depends on the previous one:
+
+1. **Pause ingestion.** The consumer's loop stops, so nothing applies an event
+   while analytics is truncated and the queue is rewritten.
+2. **Purge the queue** (`db-queue`): `deleteAllJobs` on `transaction-created`, with
+   the pre-purge row count (`pgboss.job`, completed-but-unarchived rows included)
+   reported as `cleared.purgedEvents`. The ledger purges again before it
+   republishes, so the events that survive are exactly the new stream.
+3. **Truncate analytics** (`db-analytics`): `PolicyFeatureRow`, `FeatureMeta`, and
+   `IngestState`, so neither the dataset metadata nor the watermark survives a
+   reseed they do not describe. `cleared.featureRows` and
+   `cleared.processedEvents` report what was there.
+4. **Clear control-store drafts** (`db-control`): every `PolicyVersion` with
+   `status = 'draft'`, reported as `cleared.drafts`. See *Active policy behavior*.
+5. **Reset the ledger** (`POST /admin/reset` at `LEDGER_URL`): the ledger truncates,
+   reseeds the deterministic 30,010 transactions through its own ingest path, and
+   republishes one event per row. Simopt never writes `db-ledger`; the ledger's
+   summary (fingerprint, counts, events published) is returned verbatim as
+   `ledger`.
+6. **Drain** the republished stream synchronously with the consumer still paused
+   (the `POST /admin/drain` loop above), so the response describes a clean
+   analytics state. The reset returns only when analytics holds one feature row
+   per reseeded transaction: `drain.processed` counts the events, `drain.batches`
+   the fetches, `drain.lag` is `0`.
+7. **Resume ingestion**, on success and on failure.
+
+`200`:
+
+```json
+{
+  "ok": true,
+  "cleared": { "purgedEvents": 30010, "featureRows": 30012, "processedEvents": 30012, "drafts": 2 },
+  "ledger": {
+    "dataset": {
+      "seed": 1337,
+      "featureVersion": "features-v1",
+      "fingerprint": "63ada325…d7fb",
+      "transactions": 30010,
+      "employees": 107,
+      "merchants": 207,
+      "departments": 8,
+      "totalAmountCents": 464058200,
+      "seededAt": "2026-01-02T03:04:05.000Z",
+      "lastTransactionAt": "2025-11-30T23:56:00.000Z"
+    },
+    "events": { "purged": 0, "published": 30010, "failed": 0 },
+    "durationMs": 11185
+  },
+  "drain": { "ok": true, "processed": 30010, "received": 30010, "dropped": 0,
+             "batches": 16, "featureRows": 30010, "fingerprint": "63ada325…d7fb",
+             "lag": 0, "durationMs": 80222 },
+  "lag": 0,
+  "durationMs": 91614
+}
+```
+
+**Timing.** A reset blocks for the seed plus the drain: **~90 s** on this machine
+for the 30k dataset with the services running side by side
+(`ledger.durationMs` ≈ 11–13 s, `drain.durationMs` ≈ 77–80 s, `durationMs` ≈
+89–93 s across the verified runs; ~120 s per case when the ledger process runs
+beside the test runner). The data screen's reset control is therefore a deliberate
+blocking action, and the e2e reaches zero lag deterministically without polling.
+
+**Verification** — after the drain the reset refuses to report success unless the
+store really is the baseline. A mismatch is a `500`, not a warning:
+
+- `drain.featureRows` must equal `ledger.dataset.transactions`;
+- `drain.fingerprint` must equal `ledger.dataset.fingerprint` (the deterministic
+  dataset identity, `63ada325…d7fb`);
+- `drain.lag` must be `0` (or `null` only when the ledger peer cannot be re-read,
+  in which case the two checks above already proved the state).
+
+`drain.processed` is reported and logged but not asserted: it says who applied the
+events, and the reset is judged on the state it produces.
+
+**Failures** use the stable envelope with `500 RESET_FAILED`, and the message
+names the step (`queue purge failed: …`, `analytics truncate failed: …`,
+`control draft purge failed: …`, `ledger reset failed: …`, `drain failed: …`).
+There is no cross-store transaction and no rollback, so a failure leaves the
+stores partially reset. **Re-running the reset is the recovery path** — it starts
+by emptying what it rewrites. A reset never touches `db-ledger` directly, the old
+root database, or any store outside control/analytics/queue/ledger.
+
+### Active policy behavior
+
+Reset clears the sandbox's *experiments*, not its baseline. It deletes only
+`PolicyVersion` rows with `status = 'draft'`:
+
+- **the active baseline policy and version survive.** Simopt does not seed the
+  baseline policy, so the reset must not delete the policy it cannot recreate; the
+  sandbox comes back at the seeded baseline instead of needing a control-plane
+  reseed;
+- **archived versions survive too** — they are the activation history the
+  compare/diff screens read, and the lifecycle treats them as terminal records;
+- a `Policy` row is never deleted. A policy whose only versions were drafts would
+  remain as a policy with no live version; that cannot happen with the seeded
+  baseline (a policy is created together with its active version, and this build
+  has no policy-create route).
+
+The `activeVersionId` pointer cannot be disturbed: the active row is excluded by
+the `status` filter, and the pointer's FK is `ON DELETE SET NULL` anyway, so even a
+corrupt baseline pointing at a draft would end up with a `null` pointer rather than
+a dangling id.
+
+A reset assumes this service is the only consumer of `transaction-created`: the
+pause stops *its* loop, not another process's. A second consumer would keep
+applying the republished stream, and the verification above would report the
+mismatch instead of claiming a clean sandbox.
+
+### Drain/reset integration suite
+
+`src/admin/reset.integration.test.ts` is the acceptance test for 4.6. It spawns
+the **real ledger service** (`apps/ledger`) against a disposable `db-ledger` and
+`db-queue`, builds the real simopt service against disposable
+`db-control`/`db-analytics`/`db-queue` with `LEDGER_URL` pointing at it, and never
+starts the ingestion loop — so the drain, not a background poller, does every
+apply. Cases: a drain of the seeded 30,010-event backlog (`processed: 30010`,
+`batches: 16`, `lag: 0`, reference fingerprint); the product reset clearing the
+queue, analytics, and drafts, restoring the baseline, and leaving
+`cleared.featureRows`/`FeatureMeta`/`IngestState` at 30,010 with the reference
+fingerprint; the internal reset twice more (idempotence, including a run with
+nothing left to clear); a ledger that refuses the reset (`500 RESET_FAILED` with
+the ledger's message); and a re-run recovering from it. It is skipped unless all
+four URLs are set, and takes roughly ten minutes (five cases, each a 30k seed
+plus a 30k drain):
+
+```bash
+LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
+CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
+ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
+LEDGER_TEST_DATABASE_URL=postgresql://... \
+  CONTROL_TEST_DATABASE_URL=postgresql://... \
+  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
+  QUEUE_TEST_DATABASE_URL=postgresql://... \
+  npx vitest run apps/simopt/src/admin/reset.integration.test.ts
+```
+
+It truncates all four stores, so none of the URLs may point at the sandbox
+databases.
+

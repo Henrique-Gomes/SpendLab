@@ -1,0 +1,252 @@
+/**
+ * `POST /admin/reset` / `POST /api/data/reset` (task 4.6): back to the baseline.
+ *
+ * Reset is the sandbox's only way back to a known state, and it spans both
+ * services. Simopt owns four of the five steps because it owns three of the four
+ * stores; the ledger owns the one that writes `db-ledger`. The order is fixed
+ * and every step depends on the previous one:
+ *
+ * 1. **Pause ingestion.** The consumer's poll loop stops, so nothing can apply an
+ *    event while analytics is truncated and the queue is rewritten (see
+ *    `src/admin/ingestion.ts`).
+ * 2. **Purge the queue** (`db-queue`). Events published by the previous seed, or
+ *    left behind by a failed drain, must not reach the truncated analytics store.
+ *    The ledger purges again before it republishes, so the events that survive are
+ *    exactly the new stream.
+ * 3. **Truncate analytics** (`db-analytics`): `PolicyFeatureRow`, `FeatureMeta`,
+ *    and `IngestState`, so the dataset metadata and the watermark cannot survive a
+ *    reseed they do not describe.
+ * 4. **Clear control-store drafts** (`db-control`): `PolicyVersion` rows with
+ *    `status = 'draft'`. The active baseline policy and version, and the archived
+ *    history, are kept — see `src/admin/control.ts` for why.
+ * 5. **Reset the ledger** (`POST /admin/reset` at `LEDGER_URL`): truncate,
+ *    deterministic reseed through the ingest path, republish one event per
+ *    transaction. Simopt never writes `db-ledger`; the ledger stays its only
+ *    owner, and its summary (fingerprint, counts, events published) is what the
+ *    reset verifies against.
+ * 6. **Drain** the republished stream synchronously (`src/admin/drain.ts`, with
+ *    the consumer still paused), so the response describes a *clean analytics
+ *    state* rather than a queue that is still filling. This is the documented
+ *    behavior: the reset returns only when analytics holds one feature row per
+ *    reseeded transaction, and `lag` is 0. It costs the seed plus a full drain —
+ *    roughly 90–120 s locally for 30,010 transactions — which is why the data
+ *    screen's reset control is a deliberate, blocking action.
+ * 7. **Resume ingestion**, on success and on failure, so a reset can never leave
+ *    the consumer switched off.
+ *
+ * Verification after the drain (any mismatch is a 500, not a warning): the
+ * analytics row count equals the ledger's transaction count, the analytics
+ * dataset fingerprint equals the ledger's fingerprint, and the resulting lag is 0
+ * (or `null` only when the ledger peer could not be re-read, in which case the
+ * row count and fingerprint already proved the state). The drain's processed
+ * count is reported and logged but not asserted: it describes who applied the
+ * republished events, and the reset is judged on the state it produces.
+ *
+ * Reset is idempotent: it empties what it rewrites, so a second call — or a call
+ * after a failed one — reproduces the same baseline. There is no cross-store
+ * transaction and no rollback: a failure leaves the stores partially reset, the
+ * caller gets a 500 naming the step that failed, and re-running the reset is the
+ * recovery path (`platform-operations`: "re-run is the recovery path"). It never
+ * touches `db-ledger` directly, the old root database, or any store outside
+ * control/analytics/queue/ledger.
+ *
+ * The whole flow assumes the deployment's single simopt is the only consumer of
+ * `transaction-created`: the pause makes this process stop consuming, not some
+ * other one. A second consumer would keep applying the republished stream, and
+ * the post-drain verification below would surface the mismatch instead of
+ * reporting a clean sandbox.
+ */
+
+import type { LedgerClient, LedgerResetSummary } from "../ledger/client.js";
+import type { AnalyticsCleared, AnalyticsResetter } from "./analytics.js";
+import type { ControlDraftResetter } from "./control.js";
+import type { DrainService, DrainSummary } from "./drain.js";
+import {
+  pauseIngestion,
+  resumeIngestion,
+  type IngestionControl,
+  type IngestionControlLogger,
+} from "./ingestion.js";
+import type { QueuePurger } from "./queue.js";
+
+/** What the reset cleared before the ledger reseeded. */
+export interface ResetCleared {
+  /**
+   * Jobs the queue purge removed from `db-queue`.
+   *
+   * `pgboss.job` rows for the ingestion queue at purge time: work that had not
+   * been consumed plus completed rows pg-boss had not archived yet. Same count
+   * the ledger's own purge reports.
+   */
+  purgedEvents: number;
+  /** `PolicyFeatureRow` rows removed from `db-analytics`. */
+  featureRows: number;
+  /** `processedEventCount` the truncated watermark had counted. */
+  processedEvents: number;
+  /** Draft `PolicyVersion` rows removed from `db-control`. */
+  drafts: number;
+}
+
+/** `200` body of `POST /admin/reset` and `POST /api/data/reset`. */
+export interface ResetSummary {
+  ok: true;
+  /** The queue and store state this reset removed. */
+  cleared: ResetCleared;
+  /** The ledger's own reset summary: seed identity, counts, and events republished. */
+  ledger: LedgerResetSummary;
+  /** The synchronous drain of the republished event stream. */
+  drain: DrainSummary;
+  /** Pipeline lag after the drain: `0` when the reset restored the baseline. */
+  lag: number | null;
+  /** Wall-clock time the whole reset took. */
+  durationMs: number;
+}
+
+/** A reset step failed; the route reports it as a 500. */
+export class ResetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResetError";
+  }
+}
+
+/** The seam the routes depend on. */
+export interface ResetService {
+  reset(): Promise<ResetSummary>;
+}
+
+export interface ResetServiceDeps {
+  /** The consumer whose loop is paused for the duration. */
+  ingestion: IngestionControl;
+  /** Purge `db-queue` (step 2). */
+  queue: Pick<QueuePurger, "purge">;
+  /** Truncate `db-analytics` (step 3). */
+  analytics: Pick<AnalyticsResetter, "truncate">;
+  /** Clear `db-control` drafts (step 4). */
+  control: Pick<ControlDraftResetter, "clearDrafts">;
+  /** The ledger's reset over HTTP; throws when the ledger refuses or is down (step 5). */
+  ledger: Pick<LedgerClient, "reset">;
+  /** The synchronous drain of the republished stream (step 6). */
+  drain: Pick<DrainService, "drain">;
+  logger?: IngestionControlLogger;
+  /** Test seam: monotonic clock in milliseconds. */
+  now?: () => number;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Create the reset service.
+ *
+ * Every dependency is injected: the route stays thin, and the unit tests assert
+ * the step order, the verification, and the failure policy without a database,
+ * a queue, or a ledger.
+ */
+export function createResetService(deps: ResetServiceDeps): ResetService {
+  const now = deps.now ?? (() => Date.now());
+
+  /** Run one step, wrapping its failure in a message that names the step. */
+  async function step<T>(label: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof ResetError) {
+        throw error;
+      }
+      throw new ResetError(`${label}: ${describeError(error)}`);
+    }
+  }
+
+  return {
+    async reset(): Promise<ResetSummary> {
+      const startedAt = now();
+      const paused = await pauseIngestion(deps.ingestion);
+
+      try {
+        deps.logger?.info(
+          { paused },
+          "resetting the sandbox: purge the queue, truncate analytics, clear drafts, reseed the ledger, drain",
+        );
+
+        const purgedEvents = await step("queue purge failed", () => deps.queue.purge());
+        const analytics: AnalyticsCleared = await step("analytics truncate failed", () =>
+          deps.analytics.truncate(),
+        );
+        const drafts = await step("control draft purge failed", () => deps.control.clearDrafts());
+        const ledger = await step("ledger reset failed", () => deps.ledger.reset());
+        const drain = await step("drain failed", () => deps.drain.drain());
+
+        // A reset is only successful when the analytics store really holds the
+        // reseeded dataset. The ledger's own summary is the reference: it comes
+        // from the service that committed and republished the rows.
+        //
+        // The checks are about the resulting *state*, not about who did the work:
+        // the drain can share the queue with another consumer (a second simopt
+        // process during development), so `processed` is reported and logged but
+        // not asserted — a fully restored store is a successful reset regardless.
+        if (drain.processed !== ledger.events.published) {
+          deps.logger?.warn(
+            { processed: drain.processed, published: ledger.events.published },
+            "the drain did not apply every republished event itself; verifying the resulting store",
+          );
+        }
+
+        if (drain.featureRows !== ledger.dataset.transactions) {
+          throw new ResetError(
+            `the analytics store holds ${drain.featureRows} feature rows for the ledger's ` +
+              `${ledger.dataset.transactions} transactions; the analytics store is not caught up`,
+          );
+        }
+
+        if (drain.fingerprint !== null && drain.fingerprint !== ledger.dataset.fingerprint) {
+          throw new ResetError(
+            `the analytics fingerprint ${drain.fingerprint} does not match the ledger's ` +
+              `${ledger.dataset.fingerprint}; the analytics store is not the reseeded dataset`,
+          );
+        }
+
+        if (drain.lag !== null && drain.lag !== 0) {
+          throw new ResetError(
+            `the pipeline still reports ${drain.lag} undrained event(s) after the drain`,
+          );
+        }
+
+        const summary: ResetSummary = {
+          ok: true,
+          cleared: {
+            purgedEvents,
+            featureRows: analytics.featureRows,
+            processedEvents: analytics.processedEvents,
+            drafts,
+          },
+          ledger,
+          drain,
+          lag: drain.lag,
+          durationMs: now() - startedAt,
+        };
+
+        deps.logger?.info(
+          {
+            purgedEvents: summary.cleared.purgedEvents,
+            featureRows: summary.cleared.featureRows,
+            drafts: summary.cleared.drafts,
+            fingerprint: summary.ledger.dataset.fingerprint,
+            transactions: summary.ledger.dataset.transactions,
+            processed: summary.drain.processed,
+            lag: summary.lag,
+            durationMs: summary.durationMs,
+          },
+          "sandbox reset complete",
+        );
+
+        return summary;
+      } finally {
+        // Success or failure, ingestion goes back on: a reset must never leave
+        // the service silently not consuming.
+        await resumeIngestion(deps.ingestion, paused, deps.logger);
+      }
+    },
+  };
+}
