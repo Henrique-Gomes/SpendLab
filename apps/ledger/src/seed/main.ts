@@ -64,7 +64,7 @@ async function main(): Promise<number> {
 
     if (result.rejected > 0) {
       console.error(
-        `${result.rejected} transaction(s) were already committed; re-run the reset flow to seed from scratch`,
+        `${result.rejected} transaction(s) were already committed; POST /admin/reset reseeds from scratch`,
       );
     }
     if (result.eventsFailed > 0) {

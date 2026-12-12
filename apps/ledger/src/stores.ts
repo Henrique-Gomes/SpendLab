@@ -2,8 +2,9 @@
  * Store probes used by `GET /health`.
  *
  * A probe is deliberately shallow: it runs `SELECT 1` against the store so the
- * health endpoint reports connectivity only. Schema checks, seed totals, the
- * ingest watermark, and lag land in later phases (ledger 3.4, simopt 4.5).
+ * health endpoint reports connectivity only. The ledger's seeded totals and the
+ * queue probe live in `health/routes.ts`; simopt's watermark and lag land in
+ * phase 4.5.
  */
 
 import { Pool } from "pg";

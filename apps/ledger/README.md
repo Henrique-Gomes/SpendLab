@@ -3,13 +3,13 @@
 Fastify service that owns `db-ledger`: transaction intake, the deterministic seed
 loader, the `TransactionCreated` v1 publisher, health, and reset.
 
-> **Status: phase 3.5 deterministic seed.** `GET /health` and `POST /transactions`
-> exist, backed by the ledger Prisma schema (`prisma/ledger/schema.prisma`) and its
-> initial migration, every committed row is published as one
-> `TransactionCreated` v1 event to the pg-boss queue in `db-queue`, and
-> `npm run db:seed:ledger` loads the documented 30,010-row dataset through the
-> ingest path. The queue probe and ledger totals on `/health` and
-> `POST /admin/reset` are still pending (task 3.4).
+> **Status: phase 3.4 health and reset.** `POST /transactions`, `GET /health`, and
+> `POST /admin/reset` exist, backed by the ledger Prisma schema
+> (`prisma/ledger/schema.prisma`) and its initial migration. Every committed row is
+> published as one `TransactionCreated` v1 event to the pg-boss queue in
+> `db-queue`, `npm run db:seed:ledger` loads the documented 30,010-row dataset
+> through the ingest path, health reports both stores plus the seeded totals, and
+> reset truncates the ledger, purges the queue, and reseeds.
 
 ## Ledger schema
 
@@ -33,8 +33,17 @@ The schema generates its own Prisma client into `apps/ledger/generated/prisma`
 imports it through the `#prisma` subpath declared in `package.json`, so the same
 specifier resolves from `src/` (tsx) and `dist/` (node). `build` and `typecheck`
 run `db:generate` first, and the root `pretest` hook does the same, so a fresh
-checkout compiles and tests without a manual step. `tsconfig.build.json` keeps
-the test files out of `dist/`.
+checkout compiles and tests without a manual step.
+
+`build` type-checks the workspace and then bundles `src/server.ts` with esbuild
+into a single `dist/server.js`. The service imports `@spendlab/domain`, which
+ships TypeScript sources rather than a build — the deterministic seed needs it
+for the label and risk-engine fields, and `POST /admin/reset` seeds in process —
+so `tsc` alone cannot produce a runnable artifact: it preserves the package
+specifiers, and plain Node cannot load a TypeScript package whose internal
+imports are extensionless. esbuild resolves and inlines those sources at build
+time, while `fastify`, `pg`, `pg-boss`, `zod`, and `#prisma` stay external and
+resolve from `node_modules` at runtime, exactly as before.
 
 ## Environment
 
@@ -47,8 +56,9 @@ the test files out of `dist/`.
 
 Store URLs are service-specific so one process never guesses which store a
 shared `DATABASE_URL` meant. A missing `QUEUE_DATABASE_URL` does not stop the
-service: intake still commits and answers 201, the publish is reported as lost,
-and `GET /health` says nothing about the queue until task 3.4 adds that probe.
+service: intake still commits and answers 201 and the publish is reported as
+lost, but `GET /health` reports the queue as down (503) and `POST /admin/reset`
+fails — a service that cannot publish a single event is not healthy.
 
 ## Scripts
 
@@ -56,26 +66,24 @@ From the repository root:
 
 ```bash
 npm run dev:ledger         # tsx watch src/server.ts
-npm run build:ledger       # generate the Prisma client, tsc -> apps/ledger/dist
+npm run build:ledger       # generate the Prisma client, typecheck, esbuild -> apps/ledger/dist
 npm run start:ledger       # node dist/server.js
 npm run db:generate:ledger # generate the ledger Prisma client
 npm run db:migrate:ledger  # prisma migrate deploy against LEDGER_DATABASE_URL
 npm run db:seed:ledger     # load the deterministic dataset through the ingest path
 ```
 
-Or from `apps/ledger`: `npm run dev`, `npm run build`, `npm run typecheck`,
-`npm run start`, `npm run db:generate`, `npm run db:migrate`,
-`npm run db:migrate:dev` (creates a new migration), and `npm run db:seed`. The
-root `db:generate`, `db:migrate`, and `db:seed` still operate on the single-app
-root schema and the pre-split web seed.
+Or from `apps/ledger`: `npm run dev`, `npm run build`, `npm run bundle` (esbuild
+only), `npm run typecheck`, `npm run start`, `npm run db:generate`,
+`npm run db:migrate`, `npm run db:migrate:dev` (creates a new migration), and
+`npm run db:seed`. The root `db:generate`, `db:migrate`, and `db:seed` still
+operate on the single-app root schema and the pre-split web seed.
 
 The ledger app is type-checked and compiled with `module: ESNext` +
 `moduleResolution: Bundler` because the deterministic seed consumes
 `@spendlab/domain`, which ships TypeScript sources rather than a build. Every
-relative import in the service still carries its `.js` extension, so the emitted
-`dist/` runs under plain Node. `src/seed/` is excluded from `tsconfig.build.json`:
-the seed is a `tsx` entrypoint (like the root `db:seed`) and its
-`@spendlab/domain/*` imports only resolve through `tsx`.
+relative import in the service still carries its `.js` extension, and the bundle
+target is Node 22 (the image the targets build on).
 
 ## `POST /transactions`
 
@@ -425,8 +433,8 @@ with a non-zero exit code when they differ. The verified value is stored in
 
 - Re-running against an already-seeded ledger is safe: committed ids come back as
   row-level `rejected` duplicates, nothing is republished, and the fingerprint is
-  unchanged. Reseeding from scratch is the reset flow's job (task 3.4), which
-  truncates before calling the loader.
+  unchanged. Reseeding from scratch is `POST /admin/reset`'s job: it truncates the
+  ledger and purges the queue before calling this loader.
 - A publish failure does not fail the seed or roll back a commit; the loss is
   counted (`eventsFailed`) and logged, matching the ingestion spec.
 - An unreachable `db-ledger` or a fingerprint mismatch fails the run; an unset
@@ -468,57 +476,165 @@ QUEUE_DATABASE_URL='postgresql://…/spendlab_queue' \
 
 ## `GET /health`
 
-Probes `db-ledger` with `SELECT 1`. Connectivity only in this phase: seed totals
-and the queue probe are added by task 3.4.
+Probes both stores and then reports what the ledger holds:
 
-`200` when the probe succeeds:
+- `db-ledger` (`LEDGER_DATABASE_URL`): `SELECT 1`, then the seeded totals —
+  transaction, employee, merchant, and department counts, total spend, and the
+  `LedgerMeta` identity (seed, feature version, fingerprint, row count, seeded-at,
+  last transaction time);
+- `db-queue` (`QUEUE_DATABASE_URL`): `SELECT 1` against the pg-boss transport. A
+  store that is not configured counts as **down**: the ledger cannot publish an
+  event without it, so a green `200` with an unset queue URL would hide the
+  failure this endpoint exists to surface.
+
+`200` when both stores answer and the totals query succeeds:
 
 ```json
 {
   "ok": true,
   "service": "ledger",
   "version": "0.1.0",
-  "stores": [{ "name": "ledger", "envVar": "LEDGER_DATABASE_URL", "ok": true, "latencyMs": 3 }]
+  "database": "up",
+  "queue": "up",
+  "dataset": {
+    "transactions": 30010,
+    "employees": 107,
+    "merchants": 207,
+    "departments": 8,
+    "totalAmountCents": 464058200,
+    "seed": 1337,
+    "featureVersion": "features-v1",
+    "fingerprint": "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
+    "rowCount": 30010,
+    "seededAt": "2025-12-01T09:15:00.000Z",
+    "lastTransactionAt": "2025-11-30T23:56:00.000Z"
+  },
+  "stores": [
+    { "name": "ledger", "envVar": "LEDGER_DATABASE_URL", "ok": true, "latencyMs": 3 },
+    { "name": "queue", "envVar": "QUEUE_DATABASE_URL", "ok": true, "latencyMs": 2 }
+  ]
 }
 ```
 
-`503` when `LEDGER_DATABASE_URL` is unset or the store is unreachable:
+`503` when either store is unset or unreachable, or when the totals query fails:
 
 ```json
 {
   "ok": false,
   "service": "ledger",
   "version": "0.1.0",
-  "error": "ledger store unavailable: LEDGER_DATABASE_URL is not set",
-  "stores": [{ "name": "ledger", "envVar": "LEDGER_DATABASE_URL", "ok": false, "latencyMs": 0, "error": "LEDGER_DATABASE_URL is not set" }]
+  "database": "down",
+  "queue": "down",
+  "error": "ledger store unavailable: connect ECONNREFUSED 127.0.0.1:5433; queue store unavailable: QUEUE_DATABASE_URL is not set",
+  "stores": [
+    { "name": "ledger", "envVar": "LEDGER_DATABASE_URL", "ok": false, "latencyMs": 1, "error": "connect ECONNREFUSED 127.0.0.1:5433" },
+    { "name": "queue", "envVar": "QUEUE_DATABASE_URL", "ok": false, "latencyMs": 0, "error": "QUEUE_DATABASE_URL is not set" }
+  ]
 }
 ```
 
-A missing store URL does not stop the process: the service boots, health reports
-that store as down, and `POST /transactions` answers 503 until the database is
-reachable.
+Notes:
+
+- Health is about reachability, not about the dataset being loaded: an empty,
+  never-seeded ledger is a healthy `200` with zero counts and `null` seed fields.
+- `dataset` is present only on a `200`; a failing check never half-reports totals.
+- A missing store URL does not stop the process: the service boots, health reports
+  that store as down, `POST /transactions` answers 503, and `POST /admin/reset`
+  answers 500 until the store is reachable.
+
+## `POST /admin/reset`
+
+Internal service endpoint: puts the ledger back at the seeded baseline. It takes
+no body, has no auth (the services are internal and the product surfaces are
+unauthenticated in the sandbox), and touches **only** `db-ledger` and `db-queue`
+— never the control or analytics stores, which belong to simopt.
+
+What it does, in this order:
+
+1. **Truncate** every ledger table in one statement, children first:
+   `Transaction`, `Employee`, `Merchant`, `Department`, `LedgerMeta`. Listing all
+   of them satisfies Postgres' foreign-key rule, so `CASCADE` is never used and
+   the command cannot reach a table the ledger does not own.
+2. **Purge** the `transaction-created` queue (pg-boss `deleteAllJobs`, which
+   truncates the queue's table and zeroes its counters; the purged count is read
+   first with `count(*)`). The queue then holds exactly what step 3 publishes.
+3. **Reseed** through the deterministic seed loader in process: the same
+   validator, atomic writer, and `TransactionCreated` v1 publisher that
+   `POST /transactions` uses, so 30,010 rows and 30,010 events are produced with
+   the documented fingerprint.
+4. **Read back** the ledger totals and assert they match the loader's count and
+   fingerprint.
+
+`200` with the summary:
+
+```json
+{
+  "ok": true,
+  "dataset": {
+    "seed": 1337,
+    "featureVersion": "features-v1",
+    "fingerprint": "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
+    "transactions": 30010,
+    "employees": 107,
+    "merchants": 207,
+    "departments": 8,
+    "totalAmountCents": 464058200,
+    "seededAt": "2025-12-01T09:15:00.000Z",
+    "lastTransactionAt": "2025-11-30T23:56:00.000Z"
+  },
+  "events": { "purged": 30010, "published": 30010, "failed": 0 },
+  "durationMs": 12434
+}
+```
+
+`500` when a step fails:
+
+```json
+{ "ok": false, "error": "deterministic seed failed: ledger fingerprint 8f21…c0 does not match the reference 63ada325…d7fb" }
+```
+
+Decisions:
+
+- **Idempotent.** Reset empties what it is about to rewrite, so a second call — or
+  a call after a failed one — reproduces the same ledger, the same fingerprint,
+  and the same 30,010 events. There is no cross-store rollback and no retry
+  machinery; re-running the endpoint is the recovery path.
+- **A failed publish fails the reset.** Intake accepts publish loss (fire and
+  forget), but a reset that could not enqueue the reseeded stream has not restored
+  the baseline, so `events.failed > 0` returns 500 instead of a green summary.
+- **A truncate that did not empty the ledger fails the reset.** If the loader had
+  to reject duplicates, the reset did not start from an empty ledger; that is a
+  500 with the count, not a silent no-op.
+- **Not a job.** Reset runs in the request and has no run id, progress, or cancel.
+  The multi-service orchestration (pause the consumer, truncate analytics, clear
+  control drafts, then reset the ledger and drain) belongs to simopt and
+  `scripts/e2e.ts`; this endpoint only owns the ledger half.
 
 ## Tests
 
 Unit tests need no database:
 
 ```bash
-npx vitest run apps/ledger/src/events apps/ledger/src/transactions apps/ledger/src/seed
+npx vitest run apps/ledger/src/admin apps/ledger/src/events apps/ledger/src/health apps/ledger/src/transactions apps/ledger/src/seed
 ```
 
 They cover the event envelope, the publisher (lazy connect, queue options,
 one job per row, chunking, insert/start failures, missing URL, close), the
 service seam (commit order, request order, publish failure swallowed), the
-route behavior, the intake validator, the deterministic dataset (counts, total
-spend, reference fingerprint, label/risk fields, contract-valid ingest rows), and
-the seed loader (batching, fingerprint verification, idempotent re-run, accepted
+route behavior, the intake validator, health (200 with totals, empty ledger,
+503 per store, missing queue URL, failing totals query, both stores down), reset
+(step order, summary, every failure path), the queue purger (lazy connect, queue
+ensure, count before delete, reconnect after a failed start, idempotent close),
+the reset route (200 and 500), the deterministic dataset (counts, total spend,
+reference fingerprint, label/risk fields, contract-valid ingest rows), and the
+seed loader (batching, fingerprint verification, idempotent re-run, accepted
 publish loss, loud failure when the ledger does not hold the reference dataset).
 
 The integration suite runs only when the test URLs point at disposable
 databases: `LEDGER_TEST_DATABASE_URL` (migrated ledger schema) and, for the
-publisher and seed cases, `QUEUE_TEST_DATABASE_URL` (empty database; pg-boss
-migrates its own schema). All suites truncate tables between cases, so never
-point them at the sandbox databases:
+publisher, seed, health, and reset cases, `QUEUE_TEST_DATABASE_URL` (empty
+database; pg-boss migrates its own schema). All suites truncate tables between
+cases, so never point them at the sandbox databases:
 
 ```bash
 docker run -d --rm --name spendlab-ledger-test \
@@ -554,4 +670,11 @@ through the `buildServer` wiring. The seed cases load the real dataset through t
 real writer and publisher and assert 30,010 ledger rows, 107 employees, 207
 merchants, 8 departments, 9 categories, $4,640,582.00, the reference fingerprint
 in `LedgerMeta`, no analytics/policy tables, 30,010 queued v1 events, and an
-identical rerun after a truncate.
+identical rerun after a truncate. The health and reset cases run the real
+`buildServer` wiring against both stores: health returns `200` with the committed
+totals (and `null` seed metadata before a seed), `503` when the queue is
+unreachable or unset, and `503` when the ledger is unreachable; a reset from a
+seeded state returns `200` with 30,010 transactions, 107 employees, 207
+merchants, 8 departments, $4,640,582.00, the reference fingerprint, 30,010
+purged and 30,010 republished events, and a second reset reproduces the same
+baseline with exactly one event per transaction.

@@ -1,34 +1,47 @@
 /**
  * Ledger service entry point.
  *
- * Phase 3.3 scope: `GET /health` probes db-ledger and `POST /transactions`
- * validates and persists batches atomically, then publishes one
- * `TransactionCreated` v1 event per committed row to the pg-boss queue in
- * db-queue. The seed loader, the queue probe and ledger totals, and
- * `POST /admin/reset` arrive in tasks 3.4-3.5.
+ * The service owns `db-ledger` and publishes to `db-queue`:
+ *
+ * - `POST /transactions` validates and persists batches atomically, then
+ *   publishes one `TransactionCreated` v1 event per committed row;
+ * - `GET /health` probes `db-ledger` and `db-queue` and reports the seeded
+ *   totals (counts plus the `LedgerMeta` seed identity);
+ * - `POST /admin/reset` truncates the ledger, purges the queue, reseeds through
+ *   the deterministic loader, and republishes the event stream;
+ * - `npm run db:seed:ledger` (`src/seed/main.ts`) loads the same dataset from the
+ *   command line.
+ *
+ * Both stores are optional at boot: a missing URL makes health report that store
+ * down and intake answer 503 instead of failing the process.
  */
 
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
-import { loadConfig, type LedgerConfig } from "./config.js";
+import { createPgBossQueuePurger } from "./admin/queue.js";
+import { createResetService } from "./admin/reset.js";
+import { registerAdminRoutes } from "./admin/routes.js";
+import {
+  LEDGER_DATABASE_URL_VAR,
+  QUEUE_DATABASE_URL_VAR,
+  loadConfig,
+  type LedgerConfig,
+} from "./config.js";
 import { createPgBossPublisher } from "./events/publisher.js";
-import { createPostgresStore, type Store, type StoreStatus } from "./stores.js";
+import { LEDGER_STORE_NAME, QUEUE_STORE_NAME, registerHealthRoutes } from "./health/routes.js";
+import { createLedgerStore } from "./ledger-store.js";
+import { createPrismaLedgerMetaStore } from "./seed/ledger-meta.js";
+import { seedLedger } from "./seed/seed.js";
+import { createPostgresStore, type Store } from "./stores.js";
 import { MAX_BATCH_BODY_BYTES } from "./transactions/contract.js";
 import { createPrismaTransactionWriter } from "./transactions/prisma-writer.js";
 import { registerTransactionRoutes } from "./transactions/routes.js";
 import { createIngestService } from "./transactions/service.js";
 
+export type { HealthBody } from "./health/routes.js";
+
 export const SERVICE_NAME = "ledger";
 export const SERVICE_VERSION = "0.1.0";
-
-/** Body returned by `GET /health`. */
-export interface HealthBody {
-  ok: boolean;
-  service: string;
-  version: string;
-  stores: StoreStatus[];
-  error?: string;
-}
 
 /** Optional build overrides; tests silence the request log. */
 export interface BuildServerOptions {
@@ -41,19 +54,31 @@ export function buildServer(
 ): FastifyInstance {
   const app = Fastify({ logger: options.logger ?? true, bodyLimit: MAX_BATCH_BODY_BYTES });
 
-  // db-ledger is the only store `/health` probes in this phase; the queue is
-  // transport for the publisher and gets its probe with task 3.4.
+  // Health probes both stores on every request. A store without a URL is not a
+  // boot failure: the probe reports it down, which is what a container without
+  // its database should look like.
   const stores: Store[] = [
-    createPostgresStore("ledger", "LEDGER_DATABASE_URL", config.ledgerDatabaseUrl),
+    createPostgresStore(LEDGER_STORE_NAME, LEDGER_DATABASE_URL_VAR, config.ledgerDatabaseUrl),
+    createPostgresStore(QUEUE_STORE_NAME, QUEUE_DATABASE_URL_VAR, config.queueDatabaseUrl),
   ];
 
-  // Intake is the only writer; the Prisma client is created on the first
-  // batch so a service without LEDGER_DATABASE_URL still boots and reports 503.
+  // Maintenance access (health totals, reset truncate) and the intake writer are
+  // separate clients: neither path can starve the other.
+  const ledgerStore = createLedgerStore(config.ledgerDatabaseUrl);
   const transactionWriter = createPrismaTransactionWriter(config.ledgerDatabaseUrl);
 
-  // The publisher is created eagerly but connects lazily on the first batch, so
+  // The publisher is created eagerly but connects lazily on the first publish, so
   // an unreachable db-queue costs a log line, not a failed request.
   const publisher = createPgBossPublisher({
+    queueDatabaseUrl: config.queueDatabaseUrl,
+    logger: app.log,
+  });
+
+  // Intake and reset share one ingest service: a reset row goes through exactly
+  // the validator, atomic writer, and publisher an HTTP batch does.
+  const ingest = createIngestService(transactionWriter, publisher, app.log);
+  const ledgerMeta = createPrismaLedgerMetaStore(config.ledgerDatabaseUrl);
+  const queuePurger = createPgBossQueuePurger({
     queueDatabaseUrl: config.queueDatabaseUrl,
     logger: app.log,
   });
@@ -61,41 +86,31 @@ export function buildServer(
   app.addHook("onClose", async () => {
     await Promise.all([
       ...stores.map((store) => store.close()),
+      ledgerStore.close(),
       transactionWriter.close(),
       publisher.close(),
+      ledgerMeta.close(),
+      queuePurger.close(),
     ]);
   });
 
-  app.get("/health", async (_request, reply) => {
-    const statuses = await Promise.all(stores.map((store) => store.check()));
-    const failed = statuses.filter((status) => !status.ok);
-
-    if (failed.length > 0) {
-      const error = failed
-        .map((status) => `${status.name} store unavailable: ${status.error ?? "unknown error"}`)
-        .join("; ");
-      const body: HealthBody = {
-        ok: false,
-        service: SERVICE_NAME,
-        version: SERVICE_VERSION,
-        error,
-        stores: statuses,
-      };
-      return reply.code(503).send(body);
-    }
-
-    const body: HealthBody = {
-      ok: true,
-      service: SERVICE_NAME,
-      version: SERVICE_VERSION,
-      stores: statuses,
-    };
-    return reply.code(200).send(body);
+  registerHealthRoutes(app, {
+    service: SERVICE_NAME,
+    version: SERVICE_VERSION,
+    stores,
+    ledger: ledgerStore,
   });
 
-  registerTransactionRoutes(app, {
-    ingest: createIngestService(transactionWriter, publisher, app.log),
+  registerAdminRoutes(app, {
+    reset: createResetService({
+      ledger: ledgerStore,
+      queue: queuePurger,
+      seed: () => seedLedger({ ingest, meta: ledgerMeta, logger: app.log }),
+      logger: app.log,
+    }),
   });
+
+  registerTransactionRoutes(app, { ingest });
 
   return app;
 }

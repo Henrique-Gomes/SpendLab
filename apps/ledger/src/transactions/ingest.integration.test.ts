@@ -31,6 +31,9 @@ import {
   type TransactionCreatedEventV1,
 } from "../events/transaction-created.js";
 import {
+  EXPECTED_DEPARTMENTS,
+  EXPECTED_EMPLOYEES,
+  EXPECTED_MERCHANTS,
   EXPECTED_TOTAL_AMOUNT_CENTS,
   EXPECTED_TRANSACTIONS,
   REFERENCE_FINGERPRINT,
@@ -38,6 +41,8 @@ import {
 import { createPrismaLedgerMetaStore } from "../seed/ledger-meta.js";
 import { seedLedger } from "../seed/seed.js";
 import { buildServer } from "../server.js";
+import type { HealthBody } from "../health/routes.js";
+import type { ResetDatasetSummary, ResetSummary } from "../admin/reset.js";
 import type { ErrorEnvelope, IngestResponse, IngestTransactionRequest } from "./contract.js";
 import { createPrismaTransactionWriter } from "./prisma-writer.js";
 import { registerTransactionRoutes } from "./routes.js";
@@ -787,6 +792,73 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
 });
 
 /**
+ * Shared integration helpers for the seed, health, and reset suites.
+ *
+ * They truncate the same ledger tables and share one disposable queue, which is
+ * why those suites live in one file: vitest runs test files in parallel, and two
+ * files against one database would race.
+ */
+
+/** Empty every ledger table (children first) between cases. */
+async function truncateLedgerTables(prisma: PrismaClient): Promise<void> {
+  await prisma.$executeRawUnsafe(
+    'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
+  );
+}
+
+/** Empty the ingestion queue; pg-boss creates its own schema on the first publish. */
+async function clearQueueJobs(queue: Pool): Promise<void> {
+  const { rows } = await queue.query<{ exists: boolean }>(
+    "SELECT to_regclass('pgboss.job') IS NOT NULL AS exists",
+  );
+  if (rows[0]?.exists === true) {
+    await queue.query("TRUNCATE TABLE pgboss.job");
+  }
+}
+
+/** Every queued ingestion event, oldest first. */
+async function queueJobRows(queue: Pool): Promise<QueueJobRow[]> {
+  const { rows } = await queue.query<QueueJobRow>(
+    "SELECT id, name, data, retry_limit, retry_delay, retry_backoff, dead_letter, state FROM pgboss.job ORDER BY created_on, id",
+  );
+  return rows;
+}
+
+/** Seed through the real writer, real pg-boss publisher, and real meta store. */
+async function seedThroughIngest(
+  ledgerUrl: string,
+  queueUrl: string,
+): Promise<Awaited<ReturnType<typeof seedLedger>>> {
+  const publisher = createPgBossPublisher({ queueDatabaseUrl: queueUrl });
+  const meta = createPrismaLedgerMetaStore(ledgerUrl);
+  try {
+    return await seedLedger({
+      ingest: createIngestService(createPrismaTransactionWriter(ledgerUrl), publisher),
+      meta,
+      logger: { info() {}, error() {} },
+    });
+  } finally {
+    await publisher.close();
+    await meta.close();
+  }
+}
+
+/** The parts of a reset summary that must be identical across resets. */
+function stableDataset(dataset: ResetDatasetSummary): Omit<ResetDatasetSummary, "seededAt"> {
+  return {
+    seed: dataset.seed,
+    featureVersion: dataset.featureVersion,
+    fingerprint: dataset.fingerprint,
+    transactions: dataset.transactions,
+    employees: dataset.employees,
+    merchants: dataset.merchants,
+    departments: dataset.departments,
+    totalAmountCents: dataset.totalAmountCents,
+    lastTransactionAt: dataset.lastTransactionAt,
+  };
+}
+
+/**
  * The deterministic seed loader against a real ledger and queue.
  *
  * Every case builds the full 30,010-row dataset twice or more, so the timeout is
@@ -803,34 +875,16 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
   const LEDGER_TABLES = ["Department", "Employee", "LedgerMeta", "Merchant", "Transaction"];
 
   async function truncateLedger(): Promise<void> {
-    await prisma.$executeRawUnsafe(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
-    );
+    await truncateLedgerTables(prisma);
   }
 
   async function truncateQueue(): Promise<void> {
-    const { rows } = await queue.query<{ exists: boolean }>(
-      "SELECT to_regclass('pgboss.job') IS NOT NULL AS exists",
-    );
-    if (rows[0]?.exists === true) {
-      await queue.query("TRUNCATE TABLE pgboss.job");
-    }
+    await clearQueueJobs(queue);
   }
 
   /** Seed through the real writer, real pg-boss publisher, and real meta store. */
   async function runSeed(): Promise<Awaited<ReturnType<typeof seedLedger>>> {
-    const publisher = createPgBossPublisher({ queueDatabaseUrl: queueUrl });
-    const meta = createPrismaLedgerMetaStore(databaseUrl);
-    try {
-      return await seedLedger({
-        ingest: createIngestService(createPrismaTransactionWriter(databaseUrl), publisher),
-        meta,
-        logger: { info() {}, error() {} },
-      });
-    } finally {
-      await publisher.close();
-      await meta.close();
-    }
+    return seedThroughIngest(databaseUrl, queueUrl);
   }
 
   async function ledgerCounts(): Promise<{
@@ -867,10 +921,7 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
   }
 
   async function queueEvents(): Promise<QueueJobRow[]> {
-    const { rows } = await queue.query<QueueJobRow>(
-      "SELECT id, name, data, retry_limit, retry_delay, retry_backoff, dead_letter, state FROM pgboss.job ORDER BY created_on, id",
-    );
-    return rows;
+    return queueJobRows(queue);
   }
 
   beforeAll(async () => {
@@ -1016,5 +1067,299 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
       expect(await queueEvents()).toHaveLength(EXPECTED_TRANSACTIONS);
     },
     600_000,
+  );
+});
+
+/** A port nothing listens on: connecting fails immediately with ECONNREFUSED. */
+const UNREACHABLE_LEDGER_URL = "postgresql://verify:verify@127.0.0.1:1/ledger_verify";
+
+/**
+ * `GET /health` and `POST /admin/reset` against a real ledger and queue.
+ *
+ * The probe cases need nothing but the two databases; the reset cases build the
+ * full 30,010-row dataset (twice in the idempotency case), so their timeouts are
+ * generous.
+ */
+describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
+  const databaseUrl = TEST_DATABASE_URL as string;
+  const queueUrl = TEST_QUEUE_DATABASE_URL as string;
+
+  let prisma: PrismaClient;
+  let queue: Pool;
+
+  /** The real wiring: both stores from config, reset through the ingest path. */
+  function buildApp(ledgerUrl: string, queueDatabaseUrl: string | undefined): FastifyInstance {
+    return buildServer(
+      { host: "127.0.0.1", port: 0, ledgerDatabaseUrl: ledgerUrl, queueDatabaseUrl },
+      { logger: false },
+    );
+  }
+
+  async function postBatch(app: FastifyInstance, rows: IngestTransactionRequest[]) {
+    return app.inject({ method: "POST", url: "/transactions", payload: { transactions: rows } });
+  }
+
+  async function ledgerCounts(): Promise<{
+    transactions: number;
+    employees: number;
+    merchants: number;
+    departments: number;
+    totalAmountCents: number;
+  }> {
+    const [transactions, employees, merchants, departments, aggregate] = await Promise.all([
+      prisma.transaction.count(),
+      prisma.employee.count(),
+      prisma.merchant.count(),
+      prisma.department.count(),
+      prisma.transaction.aggregate({ _sum: { amountCents: true } }),
+    ]);
+    return {
+      transactions,
+      employees,
+      merchants,
+      departments,
+      totalAmountCents: aggregate._sum.amountCents ?? 0,
+    };
+  }
+
+  async function expectSeededBaseline(): Promise<void> {
+    expect(await ledgerCounts()).toEqual({
+      transactions: EXPECTED_TRANSACTIONS,
+      employees: EXPECTED_EMPLOYEES,
+      merchants: EXPECTED_MERCHANTS,
+      departments: EXPECTED_DEPARTMENTS,
+      totalAmountCents: EXPECTED_TOTAL_AMOUNT_CENTS,
+    });
+
+    const meta = await prisma.ledgerMeta.findUniqueOrThrow({ where: { id: "current" } });
+    expect(meta).toMatchObject({
+      seed: 1337,
+      featureVersion: "features-v1",
+      fingerprint: REFERENCE_FINGERPRINT,
+      rowCount: EXPECTED_TRANSACTIONS,
+    });
+    expect(meta.lastTransactionAt?.toISOString()).toBe("2025-11-30T23:56:00.000Z");
+
+    // One v1 event per seeded transaction, no duplicates, retries off.
+    const jobs = await queueJobRows(queue);
+    expect(jobs).toHaveLength(EXPECTED_TRANSACTIONS);
+    expect(new Set(jobs.map((job) => job.data.transaction.id)).size).toBe(EXPECTED_TRANSACTIONS);
+    expect(
+      jobs.every(
+        (job) =>
+          job.name === TRANSACTION_CREATED_QUEUE &&
+          job.retry_limit === 0 &&
+          job.data.eventType === TRANSACTION_CREATED_EVENT_TYPE &&
+          job.data.schemaVersion === TRANSACTION_CREATED_SCHEMA_VERSION,
+      ),
+    ).toBe(true);
+  }
+
+  beforeAll(async () => {
+    prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+    await prisma.$connect();
+    try {
+      await prisma.$queryRawUnsafe('SELECT 1 FROM "Transaction" LIMIT 1');
+    } catch (error) {
+      throw new Error(
+        "LEDGER_TEST_DATABASE_URL does not have the ledger schema; run `LEDGER_DATABASE_URL=<url> npm run db:migrate --workspace apps/ledger` first",
+        { cause: error },
+      );
+    }
+
+    queue = new Pool({ connectionString: queueUrl, max: 2 });
+    await queue.query("SELECT 1");
+  });
+
+  beforeEach(async () => {
+    await truncateLedgerTables(prisma);
+    await clearQueueJobs(queue);
+  });
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+    await queue?.end();
+  });
+
+  it("returns 200 with both stores up and the committed ledger totals", async () => {
+    const app = buildApp(databaseUrl, queueUrl);
+    try {
+      const posted = await postBatch(app, [transaction("txn_health_a"), transaction("txn_health_b")]);
+      expect(posted.statusCode).toBe(201);
+
+      const response = await app.inject({ method: "GET", url: "/health" });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as HealthBody;
+      expect(body).toMatchObject({
+        ok: true,
+        service: "ledger",
+        version: "0.1.0",
+        database: "up",
+        queue: "up",
+      });
+      // Two rows: one employee, one merchant, one department, 2 × 4,200 cents.
+      // No seed yet, so the seed identity is null rather than invented.
+      expect(body.dataset).toEqual({
+        transactions: 2,
+        employees: 1,
+        merchants: 1,
+        departments: 1,
+        totalAmountCents: 8_400,
+        seed: null,
+        featureVersion: null,
+        fingerprint: null,
+        rowCount: null,
+        seededAt: null,
+        lastTransactionAt: null,
+      });
+      expect(body.stores.map((store) => [store.name, store.ok])).toEqual([
+        ["ledger", true],
+        ["queue", true],
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns 503 when the queue store is unreachable", async () => {
+    const app = buildApp(databaseUrl, UNREACHABLE_QUEUE_URL);
+    try {
+      const response = await app.inject({ method: "GET", url: "/health" });
+
+      expect(response.statusCode).toBe(503);
+      const body = response.json() as HealthBody;
+      expect(body).toMatchObject({ ok: false, database: "up", queue: "down" });
+      expect(body.error).toContain("queue store unavailable");
+      expect(body.dataset).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns 503 when QUEUE_DATABASE_URL is not set at all", async () => {
+    const app = buildApp(databaseUrl, undefined);
+    try {
+      const response = await app.inject({ method: "GET", url: "/health" });
+
+      expect(response.statusCode).toBe(503);
+      const body = response.json() as HealthBody;
+      expect(body).toMatchObject({ ok: false, database: "up", queue: "down" });
+      expect(body.error).toContain("queue store unavailable: QUEUE_DATABASE_URL is not set");
+      expect(body.dataset).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns 503 when the ledger store is unreachable", async () => {
+    const app = buildApp(UNREACHABLE_LEDGER_URL, queueUrl);
+    try {
+      const response = await app.inject({ method: "GET", url: "/health" });
+
+      expect(response.statusCode).toBe(503);
+      const body = response.json() as HealthBody;
+      expect(body).toMatchObject({ ok: false, database: "down", queue: "up" });
+      expect(body.error).toContain("ledger store unavailable");
+      expect(body.dataset).toBeUndefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it(
+    "restores the seeded baseline from a seeded state",
+    async () => {
+      const seeded = await seedThroughIngest(databaseUrl, queueUrl);
+      expect(seeded.fingerprint).toBe(REFERENCE_FINGERPRINT);
+      expect(await queueJobRows(queue)).toHaveLength(EXPECTED_TRANSACTIONS);
+
+      const app = buildApp(databaseUrl, queueUrl);
+      try {
+        const response = await app.inject({ method: "POST", url: "/admin/reset" });
+
+        expect(response.statusCode).toBe(200);
+        const summary = response.json() as ResetSummary;
+        expect(summary.ok).toBe(true);
+        expect(summary.dataset).toEqual({
+          seed: 1337,
+          featureVersion: "features-v1",
+          fingerprint: REFERENCE_FINGERPRINT,
+          transactions: EXPECTED_TRANSACTIONS,
+          employees: EXPECTED_EMPLOYEES,
+          merchants: EXPECTED_MERCHANTS,
+          departments: EXPECTED_DEPARTMENTS,
+          totalAmountCents: EXPECTED_TOTAL_AMOUNT_CENTS,
+          seededAt: expect.any(String),
+          lastTransactionAt: "2025-11-30T23:56:00.000Z",
+        });
+        expect(summary.events).toEqual({
+          purged: EXPECTED_TRANSACTIONS,
+          published: EXPECTED_TRANSACTIONS,
+          failed: 0,
+        });
+        expect(summary.durationMs).toBeGreaterThanOrEqual(0);
+
+        // Asserted straight from Postgres and the queue, not from the summary.
+        await expectSeededBaseline();
+
+        // Health agrees with the reset summary, seeded total spend included.
+        const health = await app.inject({ method: "GET", url: "/health" });
+        expect(health.statusCode).toBe(200);
+        const body = health.json() as HealthBody;
+        expect(body.ok).toBe(true);
+        expect(body.dataset).toMatchObject({
+          seed: 1337,
+          featureVersion: "features-v1",
+          fingerprint: REFERENCE_FINGERPRINT,
+          transactions: EXPECTED_TRANSACTIONS,
+          employees: EXPECTED_EMPLOYEES,
+          merchants: EXPECTED_MERCHANTS,
+          departments: EXPECTED_DEPARTMENTS,
+          totalAmountCents: EXPECTED_TOTAL_AMOUNT_CENTS,
+          rowCount: EXPECTED_TRANSACTIONS,
+          lastTransactionAt: "2025-11-30T23:56:00.000Z",
+        });
+        expect(body.dataset?.seededAt).toBe(summary.dataset.seededAt);
+      } finally {
+        await app.close();
+      }
+    },
+    900_000,
+  );
+
+  it(
+    "is idempotent: a second reset reproduces the same baseline and one event per row",
+    async () => {
+      const app = buildApp(databaseUrl, queueUrl);
+      try {
+        const first = await app.inject({ method: "POST", url: "/admin/reset" });
+        expect(first.statusCode).toBe(200);
+        const firstSummary = first.json() as ResetSummary;
+        expect(firstSummary.events).toEqual({
+          purged: 0,
+          published: EXPECTED_TRANSACTIONS,
+          failed: 0,
+        });
+
+        const second = await app.inject({ method: "POST", url: "/admin/reset" });
+        expect(second.statusCode).toBe(200);
+        const secondSummary = second.json() as ResetSummary;
+
+        // Same deterministic state; `seededAt` is wall-clock and may differ.
+        expect(stableDataset(secondSummary.dataset)).toEqual(stableDataset(firstSummary.dataset));
+        // The second reset purged exactly the stream the first one published.
+        expect(secondSummary.events).toEqual({
+          purged: EXPECTED_TRANSACTIONS,
+          published: EXPECTED_TRANSACTIONS,
+          failed: 0,
+        });
+
+        await expectSeededBaseline();
+      } finally {
+        await app.close();
+      }
+    },
+    900_000,
   );
 });

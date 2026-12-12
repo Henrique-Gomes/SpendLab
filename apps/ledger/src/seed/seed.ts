@@ -179,8 +179,9 @@ async function ingestBatch(
  *
  * Re-running against an already-seeded ledger is safe: committed ids come back
  * as row-level `rejected` duplicates, nothing is republished, and the ledger
- * fingerprint is unchanged. Reseeding from scratch is the reset flow's job
- * (task 3.4), which truncates before calling this loader.
+ * fingerprint is unchanged. Reseeding from scratch is `POST /admin/reset`'s job
+ * (`src/admin/reset.ts`): it truncates the ledger and purges the queue before
+ * calling this loader.
  */
 export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult> {
   const { ingest, meta, logger } = deps;
