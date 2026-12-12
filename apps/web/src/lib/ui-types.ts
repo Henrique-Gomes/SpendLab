@@ -23,7 +23,7 @@ export type PolicyView = {
   versions: PolicyVersionView[];
 };
 
-/** Mirrors `CompactDecision` in `src/lib/sim/simulate.ts`. */
+/** Mirrors `CompactDecision` in the simopt service (`apps/simopt/src/sim/view.ts`). */
 export type CompactDecisionView = {
   transactionId: string;
   occurredAt: string;
@@ -92,7 +92,7 @@ export type SimulationView = {
   };
 };
 
-/** Mirrors `EvaluationRowView` in `src/lib/sim/simulate.ts`. */
+/** Mirrors `EvaluationRowView` in the simopt service (`apps/simopt/src/sim/view.ts`). */
 export type FeatureDetailView = {
   transactionId: string;
   featureVersion: string;

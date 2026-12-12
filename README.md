@@ -4,7 +4,7 @@ Corporate spending policy manager: versioned policies, a deterministic simulator
 
 Target topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over four Postgres stores. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
 
-> **Status.** This topology is the target of the active `split-ledger-and-simopt` change. The workspace, services, schemas, and compose described here are not built yet: until the workspace phase lands, the repository is one package and the commands under [Run](#run) are the ones that work today. Task 1.4's check that every documented command matches `package.json` is pending the workspace phase.
+> **Status.** This topology is the target of the active `split-ledger-and-simopt` change. The workspace, services, and schemas exist; Compose, the Dockerfile, and `scripts/e2e.ts` still describe the pre-split layout (phases 6 and 7). `apps/web` is UI-only as of task 5.4: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites. Task 1.4's check that every documented command matches `package.json` is pending.
 
 ## Topology (target)
 
@@ -48,10 +48,19 @@ Local development:
 cp .env.example .env
 docker compose up -d db
 npm install --include=dev
+npm run db:generate
 npm run db:migrate
 npm run db:seed
 npm run dev
 ```
+
+`db:migrate` applies the ledger, control, and analytics migration chains and `db:seed` loads the
+deterministic 30,010-row dataset through the ledger ingest path. The baseline policy seed is separate and
+runs **after** a drain, because it computes the baseline metrics from the drained analytics rows:
+`db:seed:ledger` → drain (`POST /admin/drain`) → `db:seed:simopt`. Until task 6.3 adds them to
+`.env.example`, export `LEDGER_DATABASE_URL`, `QUEUE_DATABASE_URL`, `CONTROL_DATABASE_URL`, and
+`ANALYTICS_DATABASE_URL` yourself. The web app owns no schema: `apps/web` has no Prisma dependency and its
+client `/api/*` calls are proxied by `next.config.ts` to simopt.
 
 Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds the current database; drafts and any activation are lost.
 
@@ -148,21 +157,26 @@ Label fields in responses:
 
 ## Commands
 
-Current single-package commands (they match the root `package.json`):
+Current root commands (they match the root `package.json`):
 
 ```bash
-npm run verify   # lint + tests + production build
-npm run e2e      # reset → simulate → optimize → accept → compare → simulate → activate → reset
-npm run db:seed
-npm run db:migrate
+npm run verify          # lint + tests + production build
+npm run e2e             # reset → simulate → optimize → accept → compare → simulate → activate → reset
+npm run db:generate     # generate the ledger, control, and analytics Prisma clients
+npm run db:migrate      # apply the ledger, control, and analytics migration chains
+npm run db:seed         # deterministic 30,010-row seed through the ledger ingest path
+npm run db:seed:simopt  # baseline policy seed; run after the ledger seed and a drain
 openspec list --specs
 openspec validate --all
 ```
 
-Target after the split, not available yet: `verify` runs lint, unit tests, and a production build for
-every workspace from the root; `e2e` performs the orchestrated reset and an explicit drain before its
-assertions; each schema has its own migrate command; `docker compose up --build` starts the eight
-services. Task 1.4's command check against the workspace `package.json` files is pending.
+There is no root `prisma/schema.prisma`, no root migrations, no `prisma.seed` config, and no `db:push`
+after task 5.4; each schema lives under `prisma/ledger`, `prisma/control`, and `prisma/analytics`, and the
+web app has neither a Prisma dependency nor a route handler of its own.
+
+Remaining for the split: `e2e` performs the orchestrated reset and an explicit drain before its
+assertions; `docker compose up --build` starts the eight services. Task 1.4's command check against the
+workspace `package.json` files is pending.
 
 ## Docs
 

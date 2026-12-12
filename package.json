@@ -19,10 +19,9 @@
     "start:simopt": "npm run start --workspace apps/simopt",
     "lint": "eslint .",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "db:generate": "prisma generate",
-    "db:migrate": "prisma migrate deploy",
-    "db:push": "prisma db push",
-    "db:seed": "tsx prisma/seed.ts",
+    "db:generate": "npm run db:generate:ledger && npm run db:generate:control && npm run db:generate:analytics",
+    "db:migrate": "npm run db:migrate:ledger && npm run db:migrate:control && npm run db:migrate:analytics",
+    "db:seed": "npm run db:seed:ledger",
     "db:generate:ledger": "npm run db:generate --workspace apps/ledger",
     "db:migrate:ledger": "npm run db:migrate --workspace apps/ledger",
     "db:seed:ledger": "npm run db:seed --workspace apps/ledger",
@@ -37,14 +36,10 @@
     "verify": "npm run lint && npm run test && npm run build",
     "e2e": "tsx scripts/e2e.ts"
   },
-  "prisma": {
-    "seed": "tsx prisma/seed.ts"
-  },
   "devDependencies": {
     "@types/node": "^22.20.8",
     "eslint": "^9.39.5",
     "eslint-config-next": "16.5.1",
-    "prisma": "^6.19.3",
     "tsx": "^4.23.15",
     "typescript": "^5",
     "vitest": "^5.1.2"

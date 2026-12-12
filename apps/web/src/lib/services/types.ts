@@ -172,8 +172,8 @@ export interface ActivePolicySummary {
 /**
  * Label coverage at the dataset label date (task 5.2a).
  *
- * The simopt summary reports what the pre-split `@/lib/dataset`
- * `loadDatasetMetadata` computed: matured rows with a decided stored label out
+ * The simopt summary reports what the pre-split web `loadDatasetMetadata`
+ * helper computed: matured rows with a decided stored label out
  * of the dataset's row count. Unknown rows are inside their 90-day window (or
  * matured without a label) and are never presented as clean or bad.
  */

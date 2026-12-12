@@ -59,13 +59,13 @@ const nextConfig: NextConfig = {
    *
    * `beforeFiles` is required, not cosmetic. Next checks rewrites in this order:
    * headers → redirects → proxy → **beforeFiles** → filesystem routes (`app/**`,
-   * including the `app/api/**` route handlers) → afterFiles → dynamic routes →
-   * fallback. The pre-split `app/api/**` handlers still exist until task 5.4, so
-   * an `afterFiles` rewrite (or a plain rewrite array, which behaves the same
-   * way) would lose to the filesystem and `/api/*` would keep being served by
-   * the in-process handlers instead of simopt. With `beforeFiles`, `/api/*`
-   * always reaches simopt; a page path such as `/policies` has no matching
-   * rewrite and is still served by Next.
+   * including any `app/api/**` route handler) → afterFiles → dynamic routes →
+   * fallback. The pre-split `app/api/**` handlers existed until task 5.4 and
+   * would have won over an `afterFiles` rewrite (or a plain rewrite array, which
+   * behaves the same way), so `beforeFiles` is what keeps `/api/*` on the
+   * service side of the boundary regardless of what the filesystem holds. With
+   * `beforeFiles`, `/api/*` always reaches simopt; a page path such as
+   * `/policies` has no matching rewrite and is still served by Next.
    *
    * The ledger rewrite strips the prefix: `/ledger/health` is the ledger
    * service's own `GET /health`, and `/ledger/admin/reset` its
