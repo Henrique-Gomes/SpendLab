@@ -8,9 +8,11 @@
 2. `openspec/changes/` — planned changes and their delta specs. While a change is in flight, its delta specs are the target; `openspec/specs/` stays the current behavior until the change is archived.
 3. `docs/demo.md` — the current click-by-click demo.
 4. `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
-5. `docs/decisions.md` — current decisions and rejected alternatives.
-6. `docs/backlog.md` — deferred work and revisit triggers.
-7. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
+5. `docs/rollback-clickhouse.md` — how to return the analytics store to Postgres (code revert plus
+   re-drain) and the evidence that the reference rows are rebuilt exactly.
+6. `docs/decisions.md` — current decisions and rejected alternatives.
+7. `docs/backlog.md` — deferred work and revisit triggers.
+8. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
 
 `AGENTS.md` contains the operating rules for changing the code.
 
@@ -33,13 +35,14 @@ dead-letter queue, or backoff; loss is accepted and visible as lag, and the cons
 `transactionId` into ClickHouse, where `ReplacingMergeTree` + `FINAL` collapse duplicates. Simulation
 and optimization stay synchronous with no run record, progress, or cancel. The analytics store is
 ClickHouse; the split's `db-analytics` Postgres database was removed from the runtime in phase 3.3,
-and `prisma/analytics` remains only for the task 4.3 rollback.
+and `prisma/analytics` remains only for the rollback path (`docs/rollback-clickhouse.md`).
 
 Status: the split is archived. `adopt-clickhouse-analytics` phases 1–3 are implemented — the
 ClickHouse store, the batched consumer, the `FINAL` read path, parity, reset, the Compose/init
 switch, and the docs — so the runtime is three deployables over three Postgres stores plus
-ClickHouse. Tasks 4.1–4.2 (the e2e update and the full verification run) are done; the
-4.3 rollback verification remains, so
+ClickHouse. Tasks 4.1–4.3 are done: the e2e update, the full verification run, and the rollback
+verification, which rebuilt the reference feature rows in the split's Postgres adapter
+(`docs/rollback-clickhouse.md`). Only archiving remains, so
 `openspec/changes/adopt-clickhouse-analytics/` is still the authority for the analytics store.
 
 ## Commands

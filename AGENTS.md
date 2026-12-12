@@ -41,7 +41,7 @@ Three deployables over three Postgres stores and the ClickHouse analytics store.
 | `db-control` (Postgres, host 5435) | Policies, policy versions, the active pointer, and outcome-label records |
 | `clickhouse` (host 8123) | The analytics store: `policy_feature_rows` (one live row per delivered transaction) and `ingest_state` (the ingest watermark) |
 
-`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine is ClickHouse (`adopt-clickhouse-analytics` phases 1–3): the consumer writes `policy_feature_rows` and `ingest_state` in batches, every read uses `FINAL`, and the split's `db-analytics` Postgres service is gone from the runtime. Keep `prisma/analytics` and the `analytics-data` volume only for the task 4.3 rollback; do not reintroduce a runtime dependency on them.
+`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine is ClickHouse (`adopt-clickhouse-analytics` phases 1–3): the consumer writes `policy_feature_rows` and `ingest_state` in batches, every read uses `FINAL`, and the split's `db-analytics` Postgres service is gone from the runtime. Keep `prisma/analytics` and the `analytics-data` volume only for the verified rollback path (`docs/rollback-clickhouse.md`); do not reintroduce a runtime dependency on them.
 
 ## Hard rules
 
@@ -70,7 +70,7 @@ Next.js 16.5 App Router · React 19 · TypeScript strict · Fastify · Prisma 6 
 
 ## Status
 
-The split is archived. `adopt-clickhouse-analytics` is in flight: phases 1–3 are done — the ClickHouse store and client, the batched consumer and `FINAL` reads, parity, reset, the Compose/init switch that removed `db-analytics` from the runtime, and the docs — and tasks 4.1–4.2 (the e2e update and the lint/typecheck/test/build/validate run) are done; the task 4.3 rollback verification is what remains before archiving. The code lives in the workspaces: `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the ledger and control Prisma chains under `prisma/` (the analytics chain is rollback-only). There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
+The split is archived. `adopt-clickhouse-analytics` is in flight: phases 1–3 are done — the ClickHouse store and client, the batched consumer and `FINAL` reads, parity, reset, the Compose/init switch that removed `db-analytics` from the runtime, and the docs — and tasks 4.1–4.3 (the e2e update, the lint/typecheck/test/build/validate run, and the rollback verification) are done; only archiving remains. The rollback was verified in an isolated split-commit worktree: the Postgres adapter rebuilt 30,010 reference rows with fingerprint `63ada325…d7fb` and the documented metrics, and the delivered ClickHouse stack was left untouched — steps and evidence in `docs/rollback-clickhouse.md`. The code lives in the workspaces: `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the ledger and control Prisma chains under `prisma/` (the analytics chain is rollback-only). There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
 
 ## Commands
 

@@ -6,7 +6,7 @@ Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`ap
 
 > **Status.** The split is implemented and archived: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), three Postgres stores plus ClickHouse, the multi-target Dockerfile, and the eight-service Compose stack. `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy, the orchestrated reset with its synchronous drain, the baseline replay, the default optimizer, accept/compare/draft replay, the activation contract, and a final reset that restores the seeded baseline policy. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
 >
-> **ClickHouse analytics store.** `openspec/changes/adopt-clickhouse-analytics` phases 1–3 are implemented: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows` and `ingest_state` tables idempotently, the ingestion consumer inserts feature rows in ordered micro-batches, and simulation, optimization, evaluation, the data summary, and health all read ClickHouse with `FINAL`. The `db-analytics` Postgres service is **removed from the runtime**; its schema (`prisma/analytics`) and named volume are retained only for the task 4.3 rollback. Tasks 4.1–4.2 (the e2e update and the full lint/typecheck/test/build/validate run) are done; the task 4.3 rollback verification remains before the change is archived.
+> **ClickHouse analytics store.** `openspec/changes/adopt-clickhouse-analytics` phases 1–3 are implemented: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows` and `ingest_state` tables idempotently, the ingestion consumer inserts feature rows in ordered micro-batches, and simulation, optimization, evaluation, the data summary, and health all read ClickHouse with `FINAL`. The `db-analytics` Postgres service is **removed from the runtime**; its schema (`prisma/analytics`) and named volume are retained only for the rollback path. Tasks 4.1–4.3 are done — the e2e update, the full lint/typecheck/test/build/validate run, and the rollback verification, which rebuilt the reference 30,010 feature rows in the split's Postgres adapter (fingerprint `63ada325…d7fb`, 57.9% review / 11.8% bad approvals / 6.1% deny / $212,072) with the ClickHouse runtime left untouched; `docs/rollback-clickhouse.md` holds the steps and evidence. Only archiving remains.
 
 ## Topology
 
@@ -22,7 +22,7 @@ Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`ap
 Packages and schemas:
 
 - `packages/domain` and `packages/optimizer` receive the pure code unchanged; npm workspaces connect the packages to the apps.
-- `prisma/ledger` and `prisma/control` hold the runtime schemas and migration chains. `prisma/analytics` is retained for the task 4.3 rollback only and is not migrated by `init` or `npm run db:migrate`. `db-queue` is managed by pg-boss, not Prisma; ClickHouse's schema is created by `npm run clickhouse:bootstrap`, not Prisma.
+- `prisma/ledger` and `prisma/control` hold the runtime schemas and migration chains. `prisma/analytics` is retained for the rollback path only (`docs/rollback-clickhouse.md`, task 4.3) and is not migrated by `init` or `npm run db:migrate`. `db-queue` is managed by pg-boss, not Prisma; ClickHouse's schema is created by `npm run clickhouse:bootstrap`, not Prisma.
 
 ## Ingestion
 
@@ -77,9 +77,10 @@ The seed order is fixed — `clickhouse:bootstrap` → `db:migrate` → `db:seed
 from the drained ClickHouse rows. `npm run db:seed` is the ledger step only. Root commands cover
 every workspace: `db:migrate` and the `db:*` commands delegate to the owning workspace, and `build`,
 `typecheck`, `lint`, `test`, and `verify` run across all of them. `npm run db:migrate` applies the two
-runtime chains; `npm run db:migrate:analytics` still exists for the task 4.3 rollback but nothing in
-the runtime uses it. The web app owns no schema: `apps/web` has no Prisma dependency and its client
-`/api/*` calls are proxied by `next.config.ts` to simopt.
+runtime chains; `npm run db:migrate:analytics` still exists for the rollback path
+(`docs/rollback-clickhouse.md`) but nothing in the runtime uses it. The web app owns no schema:
+`apps/web` has no Prisma dependency and its client `/api/*` calls are proxied by `next.config.ts` to
+simopt.
 
 Reset the sandbox from `/data` or `POST /api/data/reset`. Reset purges queued events, truncates the
 ClickHouse feature and watermark tables, deletes every policy version except `pv_baseline` (restoring
@@ -107,7 +108,7 @@ runtime.
 | Tables | `spendlab.policy_feature_rows`: `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')` timestamps, integer cents (`Int64`), `LowCardinality(String)` label columns, `Bool`/`UInt32` flags and counts, `Float64` z-score, and `created_at DateTime64(3, 'UTC') DEFAULT now64(3)`. `spendlab.ingest_state`: `ReplacingMergeTree(updated_at)` ordered by `id`, one `current` row holding the consumer watermark and processed-event counter |
 | Client | `apps/simopt/src/clickhouse/` — `@clickhouse/client` connection (lazy, so a dead store never blocks boot), a `SELECT 1` health probe reported as `analytics`/`clickhouse` in `GET /health`, a typed `FeatureRowInput` ↔ snake_case mapper, and the batched insert/`FINAL` read seam |
 | Bootstrap | `npm run clickhouse:bootstrap`: `CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS` for both tables, then verifies engine, sort key, and column types. Idempotent — a second run creates nothing and exits 0. `init` runs it after the Prisma migrations |
-| Removed | The `db-analytics` Postgres service and its host port `5436`. `prisma/analytics` and the `analytics-data` volume are retained only so the task 4.3 rollback can restore the adapter and re-drain into Postgres |
+| Removed | The `db-analytics` Postgres service and its host port `5436`. `prisma/analytics` and the `analytics-data` volume are retained only so the rollback path can restore the adapter and re-drain into Postgres (`docs/rollback-clickhouse.md`) |
 
 The tables are derived and rebuildable: they hold no snapshot, dataset version, or backup artifact.
 If the layout drifts, the bootstrap fails with the exact mismatch instead of adopting it; drop the
@@ -169,7 +170,7 @@ Store ownership:
 | `db-ledger` | `Transaction`, `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the seed fingerprint is ledger-side |
 | `db-queue` | `pgboss` schema | `TransactionCreated` v1 events only |
 | `db-control` | `Policy`, `PolicyVersion` | Immutable policy configs, one active version, and optional metrics |
-| `clickhouse` | `policy_feature_rows`, `ingest_state` | The analytics store: one live row per delivered transaction (policy inputs, aggregates, label fields, report-only risk-engine score) and the ingest watermark. The Postgres `db-analytics` store of the split is retired; `prisma/analytics` stays only for the task 4.3 rollback |
+| `clickhouse` | `policy_feature_rows`, `ingest_state` | The analytics store: one live row per delivered transaction (policy inputs, aggregates, label fields, report-only risk-engine score) and the ingest watermark. The Postgres `db-analytics` store of the split is retired; `prisma/analytics` stays only for the rollback path (`docs/rollback-clickhouse.md`) |
 
 No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. There is no decision-history or approval table: decisions are simulation response bodies, approvals are out of scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the root schema.
 
@@ -282,8 +283,9 @@ npm run db:generate:analytics npm run db:migrate:analytics   # rollback-only, no
 ```
 
 The analytics chain is not part of the runtime: `npm run db:migrate` applies the ledger and control
-chains, and `db:migrate:analytics` exists only for the task 4.3 rollback (start a Postgres analytics
-store explicitly if you use it). Every command documented here exists in the root, `apps/*`, or
+chains, and `db:migrate:analytics` exists only for the rollback path
+(`docs/rollback-clickhouse.md`; start a Postgres analytics store explicitly if you use it). Every
+command documented here exists in the root, `apps/*`, or
 `packages/*` `package.json`. There is no root `prisma/schema.prisma`, no root migrations, no
 `prisma.seed` config, and no `db:push`: each schema lives under `prisma/ledger`, `prisma/control`,
 and `prisma/analytics`, the ClickHouse schema lives in `apps/simopt/src/clickhouse/ddl.ts` and is
@@ -296,6 +298,7 @@ route handler of its own.
 - `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` holds the ClickHouse change in flight.
 - `docs/demo.md` — current demo script.
 - `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
+- `docs/rollback-clickhouse.md` — returning the analytics store to Postgres, with the verified evidence.
 - `docs/decisions.md`, `docs/backlog.md` — decisions and deferred work.
 - `docs/research/` — historical research; not authoritative.
 - `AGENTS.md` — operating rules for future changes.
