@@ -8,6 +8,8 @@
  *   history ordered newest first (`version: "desc"`), and list by `createdAt`
  *   ascending — the pre-split dashboard's "first policy" semantics;
  * - `createPolicyVersion` inserts one immutable draft;
+ * - `updatePolicyName` writes `Policy.name` only — the name is policy-level
+ *   metadata, so no version row is read, created, or rewritten by a rename;
  * - `activateVersion` archives the current active, flips the requested version to
  *   active, and moves the policy pointer **in one transaction**, so the two
  *   sources of truth cannot disagree;
@@ -75,6 +77,12 @@ export interface ControlStore {
   readonly configured: boolean;
   listPolicies(): Promise<PolicyRecord[]>;
   getPolicy(id: string): Promise<PolicyRecord | null>;
+  /**
+   * Write `Policy.name` and return the policy with its active version and
+   * history. `null` when the policy does not exist; every other column, and
+   * every `PolicyVersion` row, is untouched.
+   */
+  updatePolicyName(id: string, name: string): Promise<PolicyRecord | null>;
   /** The first policy by `createdAt`, with its active version (data summary). */
   getActivePolicy(): Promise<PolicyRecord | null>;
   getVersion(id: string): Promise<PolicyVersionRecord | null>;
@@ -166,6 +174,22 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
       const prisma = await load();
       const policy = await prisma.policy.findUnique({ where: { id }, include: POLICY_INCLUDE });
       return policy === null ? null : asPolicy(policy);
+    },
+
+    async updatePolicyName(id: string, name: string): Promise<PolicyRecord | null> {
+      const prisma = await load();
+      // `update` throws `P2025` for a missing row, so the existence check keeps
+      // "unknown policy" a `null` answer for the service's 404 path.
+      const existing = await prisma.policy.findUnique({ where: { id }, select: { id: true } });
+      if (existing === null) {
+        return null;
+      }
+      const policy = await prisma.policy.update({
+        where: { id },
+        data: { name },
+        include: POLICY_INCLUDE,
+      });
+      return asPolicy(policy);
     },
 
     async getActivePolicy(): Promise<PolicyRecord | null> {

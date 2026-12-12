@@ -5,6 +5,7 @@
  * | --- | --- | --- | --- |
  * | GET | `/api/policies` | `200 { policies }` | `500 POLICIES_FAILED`, `503 STORE_UNAVAILABLE` |
  * | GET | `/api/policies/:id` | `200 { policy }` | `404 POLICY_NOT_FOUND`, `500 POLICY_READ_FAILED` |
+ * | PATCH | `/api/policies/:id` | `200 { policy }` | `400 INVALID_PAYLOAD`, `404 POLICY_NOT_FOUND`, `500 POLICY_UPDATE_FAILED` |
  * | POST | `/api/policies/:id/versions` | `201 { version }` | `400 INVALID_PAYLOAD`, `404 POLICY_NOT_FOUND`, `500 VERSION_CREATE_FAILED` |
  * | POST | `/api/policies/:id/activate` | `200 { policy }` | `400 VERSION_NOT_IN_POLICY \| VERSION_NOT_ACTIVATABLE`, `404 POLICY_NOT_FOUND \| POLICY_VERSION_NOT_FOUND`, `500 ACTIVATION_FAILED` |
  * | GET | `/api/policies/:id/compare` | `200 { from, to, diffs }` | `400 INVALID_QUERY`, `404 POLICY_VERSION_NOT_FOUND`, `500 COMPARE_FAILED` |
@@ -18,6 +19,13 @@
  * the pre-split handler did, including its edge behavior: a missing `from`/`to`
  * becomes `Number(null) === 0` and therefore an unknown-version 404, while a
  * non-numeric value is the 400 `INVALID_QUERY`.
+ *
+ * `PATCH /api/policies/:id` (`edit-policy-name`) is the one route that does not
+ * exist pre-split: body `{ name }`, validated by `policyNameSchema` (trimmed,
+ * 1–80 characters) and written to `Policy.name` only. The name is policy-level
+ * metadata, so a rename answers `200 { policy }` and creates no version,
+ * activates nothing, and leaves the active pointer, the version history, the
+ * configuration hashes, and the stored metrics untouched.
  */
 
 import type { FastifyInstance, FastifyReply } from "fastify";
@@ -27,9 +35,11 @@ import { parsePolicyConfig, safePolicyConfig } from "@spendlab/domain/policy";
 import {
   ACTIVATION_FAILED,
   COMPARE_FAILED,
+  INVALID_PAYLOAD,
   INVALID_QUERY,
   POLICY_NOT_FOUND,
   POLICY_READ_FAILED,
+  POLICY_UPDATE_FAILED,
   POLICY_VERSION_NOT_FOUND,
   POLICIES_FAILED,
   STORE_UNAVAILABLE,
@@ -39,11 +49,16 @@ import {
   validationError,
 } from "../http/errors.js";
 import { CLICKHOUSE_URL_VAR } from "../clickhouse/settings.js";
-import type { PolicyService } from "./service.js";
+import {
+  INVALID_POLICY_NAME,
+  POLICY_NAME_MAX_LENGTH,
+  policyNameSchema,
+  type PolicyService,
+} from "./service.js";
 
 /** List route. */
 export const POLICIES_PATH = "/api/policies";
-/** Detail route. */
+/** Detail route; `GET` reads it and `PATCH` renames the policy. */
 export const POLICY_PATH = "/api/policies/:id";
 /** Create-draft route. */
 export const POLICY_VERSIONS_PATH = "/api/policies/:id/versions";
@@ -81,6 +96,15 @@ const createVersionSchema = z.object({
 const activateSchema = z.object({
   versionId: z.string().min(1),
 });
+
+/**
+ * `PATCH /api/policies/:id` body.
+ *
+ * `policyNameSchema` trims the value and enforces 1–80 characters, so
+ * `{ "name": "  Spend policy  " }` stores `"Spend policy"` and an empty,
+ * whitespace-only, or overlong name is the standard 400 validation answer.
+ */
+const renamePolicySchema = z.object({ name: policyNameSchema });
 
 function unavailable(reply: FastifyReply, store: "control" | "analytics", envVar: string) {
   return reply
@@ -120,6 +144,42 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
     } catch (error) {
       request.log.error({ err: error }, "policy read failed");
       return failed(reply, POLICY_READ_FAILED, error);
+    }
+  });
+
+  app.patch<{ Params: { id: string } }>(POLICY_PATH, async (request, reply) => {
+    if (!deps.policies.configured) {
+      return unavailable(reply, "control", "CONTROL_DATABASE_URL");
+    }
+
+    const parsed = renamePolicySchema.safeParse(request.body);
+    if (!parsed.success) return validationError(reply, parsed.error);
+
+    try {
+      // The service re-validates and writes `Policy.name` only: no version is
+      // created, activated, or modified, and the pointer, history, hashes, and
+      // stored metrics are untouched.
+      const policy = await deps.policies.updatePolicyName(request.params.id, parsed.data.name);
+      return reply.code(200).send({ policy });
+    } catch (error) {
+      const message = describeError(error);
+      if (message === POLICY_NOT_FOUND) {
+        return reply.code(404).send(errorBody(POLICY_NOT_FOUND, "Policy not found"));
+      }
+      if (message === INVALID_POLICY_NAME) {
+        // Unreachable through this route (the schema already answered 400); kept
+        // so the envelope is the same if the service contract is reused.
+        return reply.code(400).send(
+          errorBody(INVALID_PAYLOAD, "Request validation failed", [
+            {
+              path: ["name"],
+              message: `Policy name must be 1–${POLICY_NAME_MAX_LENGTH} characters after trimming`,
+            },
+          ]),
+        );
+      }
+      request.log.error({ err: error }, "policy rename failed");
+      return failed(reply, POLICY_UPDATE_FAILED, error);
     }
   });
 

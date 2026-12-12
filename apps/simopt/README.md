@@ -646,6 +646,21 @@ The detail route is `200 { policy }` or `404 POLICY_NOT_FOUND`. Both answer
 `503 STORE_UNAVAILABLE` when `CONTROL_DATABASE_URL` is unset and
 `500 POLICIES_FAILED` / `500 POLICY_READ_FAILED` for an unexpected read failure.
 
+### `PATCH /api/policies/:id`
+
+Body `{ "name": string }`. The name is **policy-level metadata**, not versioned
+configuration: the route trims it, requires 1–80 characters
+(`policyNameSchema`), writes `Policy.name` only, and returns `200 { policy }`
+with the updated policy. An empty, whitespace-only, or overlong name is
+`400 INVALID_PAYLOAD` with the Zod issues in `details`; an unknown policy is
+`404 POLICY_NOT_FOUND`; an unexpected write failure is
+`500 POLICY_UPDATE_FAILED`; an unset `CONTROL_DATABASE_URL` is
+`503 STORE_UNAVAILABLE`. No version is created, activated, or modified, and the
+active pointer, version history, configuration hashes, and stored metrics are
+untouched. The policy detail screen's inline Rename control is this route's only
+caller; the name it stores is what the dashboard, policy list, simulator, and
+optimizer read on their next load.
+
 ### `POST /api/policies/:id/versions`
 
 Body `{ "config": <policy config>, "note"?: string }`. The configuration is the

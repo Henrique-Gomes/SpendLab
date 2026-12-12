@@ -186,6 +186,7 @@ The paths and payloads of the pre-split API are unchanged; simopt serves them be
 | `GET /api/data/summary` | simopt | Counts, baseline summary, label coverage, story sample, pipeline state |
 | `POST /api/data/reset` | simopt | Orchestrated sandbox reset across services |
 | `GET /api/policies`, `/api/policies/:id` | simopt | Policy versions |
+| `PATCH /api/policies/:id` | simopt | Rename the policy (policy-level name; no version is created) |
 | `POST /api/policies/:id/versions` | simopt | Save a draft (policy editor or optimizer accept) |
 | `POST /api/policies/:id/activate` | simopt | Activate a draft; archives the previous active |
 | `GET /api/policies/:id/compare?from=&to=` | simopt | Structural diff |

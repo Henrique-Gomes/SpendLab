@@ -44,6 +44,14 @@ export function postJson<T>(url: string, body: unknown): Promise<T> {
   });
 }
 
+export function patchJson<T>(url: string, body: unknown): Promise<T> {
+  return request<T>(url, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function fetchPolicies(): Promise<PolicyView[]> {
   const payload = await getJson<{ policies: PolicyView[] }>("/api/policies");
   return payload.policies;

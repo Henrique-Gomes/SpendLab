@@ -27,6 +27,7 @@
  *   POST   /api/simulate                        draft replay
  *   POST   /api/policies/:id/activate           404, idempotent, success, archived
  *   POST   /api/simulate                        replay of the activated policy
+ *   PATCH  /api/policies/:id                    rename (valid, invalid, unknown, restore)
  *   POST   /api/data/reset                      back to the seeded baseline
  *   GET    /api/policies, /api/health           the baseline is active again
  *   POST   /api/simulate                        the restored baseline is the seeded one
@@ -506,7 +507,88 @@ async function main() {
   assert.ok(activeRun.metrics.reviewRate < baseline.metrics.reviewRate);
   log("active-policy simulation", `${percent(activeRun.metrics.reviewRate)} review`);
 
-  // 10. Final reset: the dataset **and** the baseline policy come back, so the
+  // 10. Rename contract (`edit-policy-name`): the name is policy-level
+  //     metadata. A valid PATCH trims and stores it — creating, activating, and
+  //     modifying no version — and the detail and list reads return it. The
+  //     name rule is the 400 answer, an unknown policy the 404 one. The original
+  //     name is restored so the final reset starts from the seeded identity.
+  const beforeRename = await request<PolicyBody>(policyPath);
+  const originalName = beforeRename.policy.name;
+  const renamedName = `${originalName} (renamed)`;
+  // Every version's identity, lifecycle status, and configuration hash: a rename
+  // must leave all three untouched.
+  const versionsBefore = beforeRename.policy.versions.map((version) => [
+    version.id,
+    version.status,
+    version.configHash,
+  ]);
+
+  const renamed = await request<PolicyBody>(policyPath, {
+    method: "PATCH",
+    body: JSON.stringify({ name: `  ${renamedName}  ` }),
+  });
+  assert.equal(renamed.policy.name, renamedName, "the trimmed name was not stored");
+  assert.equal(
+    renamed.policy.activeVersionId,
+    beforeRename.policy.activeVersionId,
+    "renaming moved the active pointer",
+  );
+  assert.deepEqual(
+    renamed.policy.versions.map((version) => [version.id, version.status, version.configHash]),
+    versionsBefore,
+    "renaming created, activated, or modified a version",
+  );
+
+  const renamedDetail = await request<PolicyBody>(policyPath);
+  assert.equal(renamedDetail.policy.name, renamedName, "the detail read did not return the new name");
+  const renamedList = await request<PoliciesBody>("/api/policies");
+  assert.equal(
+    renamedList.policies.find((policy) => policy.id === BASELINE_POLICY_ID)?.name,
+    renamedName,
+    "the policy list did not return the new name",
+  );
+  log("rename", `${JSON.stringify(originalName)} -> ${JSON.stringify(renamedName)}`);
+
+  const emptyName = await failure(policyPath, {
+    method: "PATCH",
+    body: JSON.stringify({ name: "   " }),
+  });
+  assert.equal(emptyName.status, 400);
+  assert.equal(emptyName.code, "INVALID_PAYLOAD");
+
+  const longName = await failure(policyPath, {
+    method: "PATCH",
+    body: JSON.stringify({ name: "n".repeat(81) }),
+  });
+  assert.equal(longName.status, 400);
+  assert.equal(longName.code, "INVALID_PAYLOAD");
+
+  const unknownPolicy = await failure("/api/policies/pol_missing", {
+    method: "PATCH",
+    body: JSON.stringify({ name: "Nope" }),
+  });
+  assert.equal(unknownPolicy.status, 404);
+  assert.equal(unknownPolicy.code, "POLICY_NOT_FOUND");
+  log("rename rejections", "400 INVALID_PAYLOAD (empty, 81 chars), 404 POLICY_NOT_FOUND");
+
+  const restoredName = await request<PolicyBody>(policyPath, {
+    method: "PATCH",
+    body: JSON.stringify({ name: originalName }),
+  });
+  assert.equal(restoredName.policy.name, originalName, "the original name was not restored");
+  assert.equal(
+    restoredName.policy.activeVersionId,
+    beforeRename.policy.activeVersionId,
+    "restoring the name moved the active pointer",
+  );
+  assert.deepEqual(
+    restoredName.policy.versions.map((version) => [version.id, version.status, version.configHash]),
+    versionsBefore,
+    "restoring the name changed the version history",
+  );
+  log("restored the policy name", JSON.stringify(originalName));
+
+  // 11. Final reset: the dataset **and** the baseline policy come back, so the
   //     activated draft must be gone and `pv_baseline` active again.
   await reset("final");
   const restored = await request<PolicyBody>(`/api/policies/${BASELINE_POLICY_ID}`);

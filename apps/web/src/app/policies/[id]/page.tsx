@@ -6,6 +6,7 @@ import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
 import { ActivateButton } from "@/components/activate-button";
+import { RenamePolicy } from "@/components/rename-policy";
 import {
   PageHeader,
   StatusBadge,
@@ -41,7 +42,10 @@ function RuleRow({ label, enabled, detail }: { label: string; enabled: boolean; 
 export default async function PolicyDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   // `GET /api/policies/:id`: the helper resolves `null` on the service's
-  // `404 POLICY_NOT_FOUND`, which is this route's not-found page.
+  // `404 POLICY_NOT_FOUND`, which is this route's not-found page. The inline
+  // rename control in the header is the page's only write: it patches
+  // `Policy.name` and refreshes, so the title and every other screen read the
+  // stored name — no version is created, activated, or modified by a rename.
   const policy = await getPolicy(id);
   if (!policy) notFound();
 
@@ -57,6 +61,7 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
         description={policy.description ?? undefined}
         actions={
           <>
+            <RenamePolicy policyId={policy.id} name={policy.name} />
             <Link className={buttonSecondaryClass} href="/policies">
               All policies
             </Link>

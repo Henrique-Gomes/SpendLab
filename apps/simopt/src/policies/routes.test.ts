@@ -62,6 +62,9 @@ function makeService(overrides: Partial<PolicyService> = {}): PolicyService {
     async get(id: string): Promise<PolicyRecord | null> {
       return id === POLICY.id ? POLICY : null;
     },
+    async updatePolicyName(_policyId: string, name: string): Promise<PolicyRecord> {
+      return { ...POLICY, name };
+    },
     async getVersion(): Promise<null> {
       return null;
     },
@@ -178,6 +181,167 @@ describe("GET /api/policies/:id", () => {
     expect(response.json()).toEqual({
       error: { code: "POLICY_READ_FAILED", message: "boom" },
     } satisfies ErrorEnvelope);
+  });
+});
+
+describe("PATCH /api/policies/:id", () => {
+  const url = "/api/policies/pol_corp_spend";
+
+  it("renames the policy and returns 200 with the updated policy", async () => {
+    let received: { policyId: string; name: string } | undefined;
+    const app = buildApp(
+      makeService({
+        async updatePolicyName(policyId, name) {
+          received = { policyId, name };
+          return { ...POLICY, name: name.trim() };
+        },
+      }),
+    );
+
+    const response = await app.inject({
+      method: "PATCH",
+      url,
+      payload: { name: "  Corporate spend policy 2026  " },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { policy: PolicyRecord }).policy).toMatchObject({
+      id: "pol_corp_spend",
+      name: "Corporate spend policy 2026",
+      activeVersionId: "pv_baseline",
+      activeVersion: { id: "pv_baseline", version: 1, status: "active" },
+      versions: [{ id: "pv_baseline", version: 1, status: "active" }],
+    });
+    // The name reaches the service already trimmed by the request schema.
+    expect(received).toEqual({ policyId: "pol_corp_spend", name: "Corporate spend policy 2026" });
+  });
+
+  it("accepts an 80-character name and rejects 81", async () => {
+    const app = buildApp();
+
+    const longest = await app.inject({ method: "PATCH", url, payload: { name: "n".repeat(80) } });
+    expect(longest.statusCode).toBe(200);
+    expect((longest.json() as { policy: PolicyRecord }).policy.name).toHaveLength(80);
+
+    const tooLong = await app.inject({ method: "PATCH", url, payload: { name: "n".repeat(81) } });
+    expect(tooLong.statusCode).toBe(400);
+    expect((tooLong.json() as ErrorEnvelope).error.code).toBe("INVALID_PAYLOAD");
+  });
+
+  it.each([
+    ["an empty name", ""],
+    ["a whitespace-only name", "   "],
+    ["a missing name", undefined],
+    ["a non-string name", 42],
+  ])("returns 400 INVALID_PAYLOAD for %s without calling the service", async (_label, name) => {
+    let calls = 0;
+    const app = buildApp(
+      makeService({
+        async updatePolicyName() {
+          calls += 1;
+          return POLICY;
+        },
+      }),
+    );
+
+    const response = await app.inject({ method: "PATCH", url, payload: { name } });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as ErrorEnvelope;
+    expect(body.error.code).toBe("INVALID_PAYLOAD");
+    expect(body.error.message).toBe("Request validation failed");
+    expect(Array.isArray(body.error.details)).toBe(true);
+    expect(calls).toBe(0);
+  });
+
+  it("returns 404 POLICY_NOT_FOUND for an unknown policy", async () => {
+    const app = buildApp(
+      makeService({
+        async updatePolicyName() {
+          throw new Error("POLICY_NOT_FOUND");
+        },
+      }),
+    );
+
+    const response = await app.inject({ method: "PATCH", url, payload: { name: "New name" } });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({
+      error: { code: "POLICY_NOT_FOUND", message: "Policy not found" },
+    } satisfies ErrorEnvelope);
+  });
+
+  it("returns 400 INVALID_PAYLOAD when the service rejects the name", async () => {
+    const app = buildApp(
+      makeService({
+        async updatePolicyName() {
+          throw new Error("INVALID_POLICY_NAME");
+        },
+      }),
+    );
+
+    const response = await app.inject({ method: "PATCH", url, payload: { name: "New name" } });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as ErrorEnvelope;
+    expect(body.error.code).toBe("INVALID_PAYLOAD");
+    expect(body.error.message).toBe("Request validation failed");
+  });
+
+  it("returns 500 POLICY_UPDATE_FAILED for an unexpected failure", async () => {
+    const app = buildApp(
+      makeService({
+        async updatePolicyName() {
+          throw new Error("write failed");
+        },
+      }),
+    );
+
+    const response = await app.inject({ method: "PATCH", url, payload: { name: "New name" } });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({
+      error: { code: "POLICY_UPDATE_FAILED", message: "write failed" },
+    } satisfies ErrorEnvelope);
+  });
+
+  it("returns 503 when the control store is not configured", async () => {
+    const response = await buildApp(makeService({ configured: false })).inject({
+      method: "PATCH",
+      url,
+      payload: { name: "New name" },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: {
+        code: "STORE_UNAVAILABLE",
+        message: "control store unavailable: CONTROL_DATABASE_URL is not set",
+      },
+    } satisfies ErrorEnvelope);
+  });
+
+  it("creates and activates no version", async () => {
+    let created = 0;
+    let activated = 0;
+    const app = buildApp(
+      makeService({
+        async createVersion() {
+          created += 1;
+          return DRAFT;
+        },
+        async activate() {
+          activated += 1;
+          return POLICY;
+        },
+      }),
+    );
+
+    const response = await app.inject({ method: "PATCH", url, payload: { name: "New name" } });
+
+    expect(response.statusCode).toBe(200);
+    expect(created).toBe(0);
+    expect(activated).toBe(0);
   });
 });
 

@@ -32,12 +32,13 @@ function makeRecord(overrides: Partial<PolicyRecord> = {}): PolicyRecord {
 interface ControlCalls {
   created: unknown[];
   activated: { policyId: string; versionId: string }[];
+  renamed: { id: string; name: string }[];
 }
 
 function makeControl(
   overrides: Partial<ControlStore> = {},
 ): { control: ControlStore; calls: ControlCalls } {
-  const calls: ControlCalls = { created: [], activated: [] };
+  const calls: ControlCalls = { created: [], activated: [], renamed: [] };
   const record = makeRecord();
   const control: ControlStore = {
     configured: true,
@@ -46,6 +47,10 @@ function makeControl(
     },
     async getPolicy() {
       return record;
+    },
+    async updatePolicyName(id, name) {
+      calls.renamed.push({ id, name });
+      return id === record.id ? { ...record, name } : null;
     },
     async getActivePolicy() {
       return record;
@@ -117,6 +122,69 @@ function makeAnalytics(overrides: Partial<AnalyticsReader> = {}): AnalyticsReade
     ...overrides,
   };
 }
+
+describe("updatePolicyName", () => {
+  it("trims the name, writes it once, and returns the policy with its history intact", async () => {
+    const { control, calls } = makeControl();
+    const service = createPolicyService({ control, analytics: makeAnalytics() });
+
+    const policy = await service.updatePolicyName(
+      "pol_corp_spend",
+      "  Corporate spend policy 2026  ",
+    );
+
+    expect(calls.renamed).toEqual([{ id: "pol_corp_spend", name: "Corporate spend policy 2026" }]);
+    expect(policy).toMatchObject({
+      id: "pol_corp_spend",
+      name: "Corporate spend policy 2026",
+      activeVersionId: "pv_baseline",
+      activeVersion: { id: "pv_baseline", version: 1, status: "active", configHash: "hash-v1" },
+      versions: [{ id: "pv_baseline", version: 1, status: "active", configHash: "hash-v1" }],
+    });
+    // A rename is policy-level metadata: no version is created or activated, and
+    // the version's configuration, hash, note, and stored metrics are untouched.
+    expect(calls.created).toHaveLength(0);
+    expect(calls.activated).toHaveLength(0);
+    expect(policy.activeVersion?.configHash).toBe("hash-v1");
+    expect(policy.activeVersion?.metrics).toEqual({ reviewRate: 0.579 });
+  });
+
+  it("accepts a single character and an 80-character name", async () => {
+    const { control, calls } = makeControl();
+    const service = createPolicyService({ control, analytics: makeAnalytics() });
+
+    expect((await service.updatePolicyName("pol_corp_spend", "x")).name).toBe("x");
+    const longest = await service.updatePolicyName("pol_corp_spend", "n".repeat(80));
+    expect(longest.name).toHaveLength(80);
+    expect(calls.renamed.map((call) => call.name.length)).toEqual([1, 80]);
+  });
+
+  it.each([
+    ["an empty name", ""],
+    ["a whitespace-only name", "   \t "],
+    ["a name of 81 characters", "n".repeat(81)],
+  ])("rejects %s before touching the store", async (_label, name) => {
+    const { control, calls } = makeControl();
+    const service = createPolicyService({ control, analytics: makeAnalytics() });
+
+    await expect(service.updatePolicyName("pol_corp_spend", name)).rejects.toThrow(
+      "INVALID_POLICY_NAME",
+    );
+    expect(calls.renamed).toHaveLength(0);
+    expect(calls.created).toHaveLength(0);
+  });
+
+  it("rejects an unknown policy", async () => {
+    const { control, calls } = makeControl();
+    const service = createPolicyService({ control, analytics: makeAnalytics() });
+
+    await expect(service.updatePolicyName("pol_missing", "New name")).rejects.toThrow(
+      "POLICY_NOT_FOUND",
+    );
+    expect(calls.renamed).toEqual([{ id: "pol_missing", name: "New name" }]);
+    expect(calls.created).toHaveLength(0);
+  });
+});
 
 describe("createPolicyVersion", () => {
   it("creates the next draft with the config hash and metrics from analytics", async () => {

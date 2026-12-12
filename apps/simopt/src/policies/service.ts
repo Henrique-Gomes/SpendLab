@@ -1,5 +1,5 @@
 /**
- * Policy use cases: list, read, save a draft, activate, compare.
+ * Policy use cases: list, read, rename, save a draft, activate, compare.
  *
  * The logic is a direct port of the pre-split `apps/web/src/lib/policies.ts`; only
  * the data access moved (control store for policies, analytics store for the
@@ -14,13 +14,18 @@
  *   already-active version → 200 with no write;
  * - activation archives the current active, activates the draft, and moves the
  *   policy pointer in one control-store transaction;
- * - compare returns the two versions and the structural `diffPolicy` output.
+ * - compare returns the two versions and the structural `diffPolicy` output;
+ * - rename (`updatePolicyName`) touches `Policy.name` only: the name is
+ *   policy-level metadata, not versioned configuration, so no version is
+ *   created, activated, or modified and no stored hash or metrics change.
  *
  * Errors are the pre-split sentinel messages (`POLICY_NOT_FOUND`, …), which the
- * routes map to status codes and the stable envelope.
+ * routes map to status codes and the stable envelope. A rejected name is
+ * `INVALID_POLICY_NAME`, mapped to the 400 `INVALID_PAYLOAD` validation answer.
  */
 
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import { evaluatePolicy, type PolicyContext } from "@spendlab/domain/evaluator";
 import { computeMetrics } from "@spendlab/domain/metrics";
 import { hashConfig } from "@spendlab/domain/hash";
@@ -45,6 +50,14 @@ export interface PolicyService {
   readonly analyticsConfigured: boolean;
   list(): Promise<PolicyRecord[]>;
   get(id: string): Promise<PolicyRecord | null>;
+  /**
+   * Rename a policy: `Policy.name` only, trailing/leading whitespace removed.
+   *
+   * Throws `INVALID_POLICY_NAME` for a name that is not 1–80 characters after
+   * trimming and `POLICY_NOT_FOUND` for an unknown policy; never creates,
+   * activates, or modifies a version.
+   */
+  updatePolicyName(policyId: string, name: string): Promise<PolicyRecord>;
   /** One version in the shape simulation and evaluation read. */
   getVersion(id: string): Promise<PolicyVersionRow | null>;
   /** The data summary's active-policy block; `null` with no policy. */
@@ -60,6 +73,40 @@ export interface PolicyService {
     fromVersion: number,
     toVersion: number,
   ): Promise<{ from: PolicyVersionRecord; to: PolicyVersionRecord }>;
+}
+
+/** Longest accepted policy name, in characters after trimming. */
+export const POLICY_NAME_MAX_LENGTH = 80;
+
+/** Sentinel message for a rejected name; the route maps it to 400. */
+export const INVALID_POLICY_NAME = "INVALID_POLICY_NAME";
+
+/**
+ * The policy-name contract: 1–80 characters after trimming.
+ *
+ * The route validates the `PATCH` body with this schema and the service
+ * re-applies it through `normalizePolicyName`, so the HTTP layer and the use
+ * case cannot drift; the web control mirrors the same 1–80 rule.
+ */
+export const policyNameSchema = z
+  .string()
+  .transform((value) => value.trim())
+  .refine((value) => value.length >= 1 && value.length <= POLICY_NAME_MAX_LENGTH, {
+    message: `Policy name must be 1–${POLICY_NAME_MAX_LENGTH} characters after trimming`,
+  });
+
+/**
+ * Trim and validate a policy name, returning the value to store.
+ *
+ * Every rejection is the same sentinel (`INVALID_POLICY_NAME`): the caller only
+ * needs to know the input is not a name, and the route renders the 1–80 rule.
+ */
+export function normalizePolicyName(name: string): string {
+  const parsed = policyNameSchema.safeParse(name);
+  if (!parsed.success) {
+    throw new Error(INVALID_POLICY_NAME);
+  }
+  return parsed.data;
 }
 
 export interface PolicyServiceDeps {
@@ -101,6 +148,17 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
     list: () => control.listPolicies(),
 
     get: (id) => control.getPolicy(id),
+
+    async updatePolicyName(policyId: string, name: string): Promise<PolicyRecord> {
+      // Validate before the store is touched: an invalid name is a 400 whether
+      // or not the policy exists, and nothing is written for it.
+      const normalized = normalizePolicyName(name);
+      const policy = await control.updatePolicyName(policyId, normalized);
+      if (policy === null) {
+        throw new Error("POLICY_NOT_FOUND");
+      }
+      return policy;
+    },
 
     async getVersion(id: string): Promise<PolicyVersionRow | null> {
       const version = await control.getVersion(id);

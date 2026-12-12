@@ -72,6 +72,9 @@ function makeControl(options: { created?: boolean; error?: Error } = {}): FakeCo
     async getPolicy() {
       return record;
     },
+    async updatePolicyName(id, name) {
+      return id === record.id ? { ...record, name } : null;
+    },
     async getActivePolicy() {
       return record;
     },
