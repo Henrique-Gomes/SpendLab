@@ -3,7 +3,8 @@
  *
  * Everything the payload decides must arrive unchanged; the simple time fields
  * must be derived from `occurredAt` in UTC; and the computed aggregate/velocity
- * features must stay the documented placeholders task 4.4 replaces.
+ * features must start at the documented no-history values the feature pipeline
+ * replaces inside the batch transaction.
  */
 
 import { describe, expect, it } from "vitest";
@@ -157,22 +158,23 @@ describe("buildFeatureRow", () => {
     });
   });
 
-  it("writes the documented placeholders for the computed features", () => {
+  it("writes the no-history state for the computed features", () => {
     const row = buildFeatureRow(event({ amountCents: 7_500 }));
 
-    // Spend aggregates count the current transaction only.
+    // Spend aggregates start as the current transaction only.
     expect(row.employeeDailySpendCents).toBe(7_500);
     expect(row.employeeMonthlySpendCents).toBe(7_500);
     expect(row.departmentMonthlySpendCents).toBe(7_500);
     expect(row.employeeCategoryMonthlySpendCents).toBe(7_500);
 
-    // Velocity, duplicate, z-score, and new-merchant history are task 4.4's.
+    // The pipeline recomputes these from the persisted rows in the same
+    // transaction, so the insert carries the honest "no prior rows" values.
     expect(row.employeeTxnCount24h).toBe(0);
     expect(row.employeeTxnCount7d).toBe(0);
     expect(row.employeeMerchantTxnCount30d).toBe(0);
     expect(row.duplicateCount48h).toBe(0);
     expect(row.amountZscore).toBe(0);
-    expect(row.isNewMerchant).toBe(false);
+    expect(row.isNewMerchant).toBe(true);
   });
 
   it("derives countryMismatch from the payload rather than guessing", () => {

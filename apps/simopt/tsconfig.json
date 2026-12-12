@@ -1,13 +1,16 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
+    // `@spendlab/domain` ships TypeScript sources through its `exports` map, and
+    // this service's parity test reads the ledger's reference dataset module, so
+    // the program is type-checked with bundler-style resolution and `esbuild`
+    // produces the runtime bundle (the `bundle` script) instead of `tsc` emit.
+    // No `rootDir`: the program legitimately spans workspace packages.
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "types": ["node"],
     "verbatimModuleSyntax": true,
-    "rootDir": "src",
-    "outDir": "dist",
-    "sourceMap": true
+    "noEmit": true
   },
   "include": ["src/**/*.ts"],
   "exclude": ["node_modules", "dist"]

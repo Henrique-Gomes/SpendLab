@@ -14,7 +14,9 @@
  * transactions and master data; derived analytics columns (time features, spend
  * aggregates, velocity/duplicate counts, z-score, new-merchant and
  * country-mismatch flags) belong to simopt and are never written to db-ledger.
- * Two things are lifted out of the feature rows:
+ * The computation of those columns lives in `@spendlab/domain/features`, shared
+ * with the simopt feature pipeline so the reference and the derived store are
+ * the same algorithm. Two things are lifted out of the feature rows:
  *
  * - the outcome-label fields (`riskOutcome`, `riskType`, `outcomeSource`,
  *   `labelMaturedAt`), derived exactly as the pre-split seed derived them:
@@ -34,7 +36,15 @@
  */
 
 import type { PolicyContext } from "@spendlab/domain/evaluator";
-import { sha256 } from "@spendlab/domain/hash";
+import {
+  DATASET_SEED,
+  FEATURE_VERSION,
+  REFERENCE_FINGERPRINT,
+  computeFeatureRows,
+  datasetFingerprint as fingerprintDataset,
+  type ComputedFeatures,
+  type DatasetFingerprintInput,
+} from "@spendlab/domain/features";
 import { DEFAULT_LABEL_AS_OF, deriveLabels, type RowLabel } from "@spendlab/domain/labels";
 import { generateOutcomeEvents } from "@spendlab/domain/outcomes";
 import { BLOCKED_CATEGORIES, defaultPolicyConfig } from "@spendlab/domain/policy";
@@ -42,18 +52,25 @@ import { RISK_ENGINE_VERSION, riskEngineScore } from "@spendlab/domain/risk-engi
 import type { IngestTransactionRequest } from "../transactions/contract.js";
 
 /** Fixed RNG seed. Changing it changes every row and the fingerprint. */
-export const DATASET_SEED = 1337;
+export { DATASET_SEED };
 
-/** Feature version the reference rows carry. Analytics rows must match it. */
-export const DATASET_FEATURE_VERSION = "features-v1";
+/**
+ * Feature version the reference rows carry. Analytics rows must match it.
+ *
+ * Shared with the simopt feature pipeline through `@spendlab/domain/features` so
+ * the seed, the analytics rows, and the read cutoff can never disagree.
+ */
+export const DATASET_FEATURE_VERSION = FEATURE_VERSION;
 
 /**
  * The ledger fingerprint of the documented dataset: SHA-256 over
  * `{ seed, featureVersion, rows, totalAmountCents, first, last }`, where `first`
  * and `last` are the first and last transaction ids in occurred-time order.
+ *
+ * Re-exported from `@spendlab/domain/features`: the analytics store recomputes
+ * the same value from its feature rows and must land on this constant.
  */
-export const REFERENCE_FINGERPRINT =
-  "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb";
+export { REFERENCE_FINGERPRINT };
 
 /** Documented dataset totals, asserted by the loader and the test suite. */
 export const EXPECTED_TRANSACTIONS = 30_010;
@@ -179,14 +196,7 @@ export type SeedDataset = {
 };
 
 /** Inputs of the ledger fingerprint: the exact object the reference hashes. */
-export type FingerprintInput = {
-  seed: number;
-  featureVersion: string;
-  rows: number;
-  totalAmountCents: number;
-  first: string | null;
-  last: string | null;
-};
+export type FingerprintInput = DatasetFingerprintInput;
 
 function mulberry32(seed: number) {
   let value = seed;
@@ -430,14 +440,7 @@ function storyTransactions(employees: SeedEmployee[], merchants: SeedMerchant[])
 function labelFor(
   tx: SeedTx,
   merchant: SeedMerchant,
-  features: {
-    isNewMerchant: boolean;
-    countryMismatch: boolean;
-    employeeTxnCount24h: number;
-    employeeTxnCount7d: number;
-    duplicateCount48h: number;
-    amountZscore: number;
-  },
+  features: ComputedFeatures,
 ): { expectedAction: string; riskType: string; riskScore: number } {
   if (BLOCKED_CATEGORIES.includes(merchant.category as (typeof BLOCKED_CATEGORIES)[number])) {
     return { expectedAction: "deny", riskType: "blocked_category", riskScore: 100 };
@@ -471,14 +474,15 @@ function labelFor(
   return { expectedAction, riskType, riskScore: Math.min(100, score) };
 }
 
-function zscore(prior: number[], amount: number): number {
-  if (prior.length < 3) return 0;
-  const mean = prior.reduce((sum, value) => sum + value, 0) / prior.length;
-  const variance = prior.reduce((sum, value) => sum + (value - mean) ** 2, 0) / prior.length;
-  const sd = Math.sqrt(variance);
-  return sd === 0 ? 0 : Number(((amount - mean) / sd).toFixed(4));
-}
-
+/**
+ * Build the in-memory reference rows.
+ *
+ * The computed features come from `@spendlab/domain/features` — the same
+ * function the simopt ingestion pipeline recomputes analytics rows with — so the
+ * reference and the derived store cannot drift. What stays here is the
+ * seed-only part: the internal risk label that drives outcome generation and the
+ * risk-engine score that travels in the event payload.
+ */
 function buildFeatureRows(
   transactions: SeedTx[],
   employees: SeedEmployee[],
@@ -486,71 +490,38 @@ function buildFeatureRows(
 ): SeedFeatureRow[] {
   const employeeById = new Map(employees.map((employee) => [employee.id, employee]));
   const merchantById = new Map(merchants.map((merchant) => [merchant.id, merchant]));
-  const historyByEmployee = new Map<string, { at: number; merchantId: string; amountCents: number }[]>();
-  const dailySpend = new Map<string, number>();
-  const monthlySpend = new Map<string, number>();
-  const departmentMonthlySpend = new Map<string, number>();
-  const categoryMonthlySpend = new Map<string, number>();
-  const duplicateHistory = new Map<string, number[]>();
-  const categoryAmounts = new Map<string, number[]>();
+  const transactionById = new Map(transactions.map((transaction) => [transaction.id, transaction]));
 
-  const sorted = [...transactions].sort(
-    (a, b) => a.occurredAt.getTime() - b.occurredAt.getTime() || a.id.localeCompare(b.id),
+  const computed = computeFeatureRows(
+    transactions.map((tx) => {
+      const employee = employeeById.get(tx.employeeId);
+      const merchant = merchantById.get(tx.merchantId);
+      if (!employee || !merchant) throw new Error(`Missing employee/merchant for ${tx.id}`);
+      return {
+        transactionId: tx.id,
+        occurredAt: tx.occurredAt,
+        amountCents: tx.amountCents,
+        employeeId: employee.id,
+        departmentId: employee.departmentId,
+        employeeCountry: employee.country,
+        merchantId: merchant.id,
+        merchantCategory: merchant.category,
+        merchantCountry: merchant.country,
+      };
+    }),
   );
 
-  return sorted.map((tx) => {
+  return computed.map(({ transactionId, features }) => {
+    const tx = transactionById.get(transactionId);
+    if (tx === undefined) throw new Error(`Missing transaction for ${transactionId}`);
     const employee = employeeById.get(tx.employeeId);
     const merchant = merchantById.get(tx.merchantId);
     if (!employee || !merchant) throw new Error(`Missing employee/merchant for ${tx.id}`);
 
-    const at = tx.occurredAt.getTime();
-    const history = historyByEmployee.get(tx.employeeId) ?? [];
-    const employeeTxnCount24h = history.filter((item) => item.at > at - DAY && item.at < at).length;
-    const employeeTxnCount7d = history.filter((item) => item.at > at - 7 * DAY && item.at < at).length;
-    const employeeMerchantTxnCount30d = history.filter(
-      (item) => item.merchantId === tx.merchantId && item.at > at - 30 * DAY && item.at < at,
-    ).length;
-    const duplicateKey = `${tx.employeeId}|${tx.merchantId}|${tx.amountCents}`;
-    const duplicateCount48h = (duplicateHistory.get(duplicateKey) ?? []).filter(
-      (timestamp) => timestamp > at - 2 * DAY && timestamp < at,
-    ).length;
-    const priorCategoryAmounts = categoryAmounts.get(`${tx.employeeId}|${merchant.category}`) ?? [];
-    const isNewMerchant = !history.some((item) => item.merchantId === tx.merchantId);
-    const countryMismatch = merchant.country !== employee.country;
-    const amountZscore = zscore(priorCategoryAmounts, tx.amountCents);
-
-    const date = tx.occurredAt;
-    const dayKey = `${tx.employeeId}|${date.toISOString().slice(0, 10)}`;
-    const monthKey = `${tx.employeeId}|${date.toISOString().slice(0, 7)}`;
-    const departmentKey = `${employee.departmentId}|${date.toISOString().slice(0, 7)}`;
-    const categoryKey = `${tx.employeeId}|${merchant.category}|${date.toISOString().slice(0, 7)}`;
-
-    const employeeDailySpendCents = (dailySpend.get(dayKey) ?? 0) + tx.amountCents;
-    const employeeMonthlySpendCents = (monthlySpend.get(monthKey) ?? 0) + tx.amountCents;
-    const departmentMonthlySpendCents = (departmentMonthlySpend.get(departmentKey) ?? 0) + tx.amountCents;
-    const employeeCategoryMonthlySpendCents = (categoryMonthlySpend.get(categoryKey) ?? 0) + tx.amountCents;
-
-    dailySpend.set(dayKey, employeeDailySpendCents);
-    monthlySpend.set(monthKey, employeeMonthlySpendCents);
-    departmentMonthlySpend.set(departmentKey, departmentMonthlySpendCents);
-    categoryMonthlySpend.set(categoryKey, employeeCategoryMonthlySpendCents);
-
-    history.push({ at, merchantId: tx.merchantId, amountCents: tx.amountCents });
-    historyByEmployee.set(tx.employeeId, history);
-    duplicateHistory.set(duplicateKey, [...(duplicateHistory.get(duplicateKey) ?? []), at]);
-    categoryAmounts.set(`${tx.employeeId}|${merchant.category}`, [...priorCategoryAmounts, tx.amountCents]);
-
-    const label = labelFor(tx, merchant, {
-      isNewMerchant,
-      countryMismatch,
-      employeeTxnCount24h,
-      employeeTxnCount7d,
-      duplicateCount48h,
-      amountZscore,
-    });
+    const label = labelFor(tx, merchant, features);
 
     return {
-      transactionId: tx.id,
+      transactionId,
       featureVersion: DATASET_FEATURE_VERSION,
       occurredAt: tx.occurredAt,
       employeeId: employee.id,
@@ -566,20 +537,20 @@ function buildFeatureRows(
       approvedVendor: merchant.approvedVendor,
       amountCents: tx.amountCents,
       currency: "USD",
-      hourOfDay: date.getUTCHours(),
-      dayOfWeek: date.getUTCDay(),
-      isWeekend: date.getUTCDay() === 0 || date.getUTCDay() === 6,
-      employeeDailySpendCents,
-      employeeMonthlySpendCents,
-      departmentMonthlySpendCents,
-      employeeCategoryMonthlySpendCents,
-      employeeTxnCount24h,
-      employeeTxnCount7d,
-      employeeMerchantTxnCount30d,
-      duplicateCount48h,
-      amountZscore,
-      isNewMerchant,
-      countryMismatch,
+      hourOfDay: features.hourOfDay,
+      dayOfWeek: features.dayOfWeek,
+      isWeekend: features.isWeekend,
+      employeeDailySpendCents: features.employeeDailySpendCents,
+      employeeMonthlySpendCents: features.employeeMonthlySpendCents,
+      departmentMonthlySpendCents: features.departmentMonthlySpendCents,
+      employeeCategoryMonthlySpendCents: features.employeeCategoryMonthlySpendCents,
+      employeeTxnCount24h: features.employeeTxnCount24h,
+      employeeTxnCount7d: features.employeeTxnCount7d,
+      employeeMerchantTxnCount30d: features.employeeMerchantTxnCount30d,
+      duplicateCount48h: features.duplicateCount48h,
+      amountZscore: features.amountZscore,
+      isNewMerchant: features.isNewMerchant,
+      countryMismatch: features.countryMismatch,
       expectedAction: label.expectedAction,
       riskType: label.riskType,
       riskScore: riskEngineScore(tx.id, label.riskScore),
@@ -620,18 +591,12 @@ export function totalAmountCents(rows: readonly Pick<SeedFeatureRow, "amountCent
 /**
  * The ledger fingerprint: SHA-256 over the JSON object the reference seed
  * hashed, with `first`/`last` taken from occurred-time order.
+ *
+ * Delegates to `@spendlab/domain/features` so the analytics store recomputes the
+ * identical value from its feature rows.
  */
 export function ledgerFingerprint(input: FingerprintInput): string {
-  return sha256(
-    JSON.stringify({
-      seed: input.seed,
-      featureVersion: input.featureVersion,
-      rows: input.rows,
-      totalAmountCents: input.totalAmountCents,
-      first: input.first,
-      last: input.last,
-    }),
-  );
+  return fingerprintDataset(input);
 }
 
 /** Fingerprint the reference rows exactly as the pre-split seed did. */

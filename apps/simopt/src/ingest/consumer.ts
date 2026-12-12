@@ -10,10 +10,11 @@
  * - **Micro-batches.** Each poll fetches at most `batchSize` jobs. pg-boss
  *   delivers in queue order, which is not occurrence order, so the batch is
  *   sorted by `occurredAt` and then by transaction id *before* it is applied.
- *   The comparator matches the reference pipeline
- *   (`occurredAt` ascending, `transactionId.localeCompare`) so the velocity,
- *   duplicate, and history features task 4.4 recomputes from persisted rows see
- *   the same sequence the batch pipeline saw.
+ *   The comparator is the reference pipeline's
+ *   (`@spendlab/domain/features`), so the upserts happen in the same sequence a
+ *   single ordered pass would produce. The history-dependent features no longer
+ *   depend on this order at all: the feature pipeline recomputes them from the
+ *   persisted rows in the reference order inside the same batch transaction.
  * - **Drop, never crash.** An unknown `schemaVersion` or an invalid payload is
  *   logged and its job is completed without a write. The rest of the batch is
  *   processed normally, and the watermark does not advance for a dropped event:
@@ -30,6 +31,7 @@
  * deterministic seam for tests (and for `POST /admin/drain` later).
  */
 
+import { compareByOccurrence } from "@spendlab/domain/features";
 import { PgBoss, type ConstructorOptions, type Queue, type StopOptions } from "pg-boss";
 import { parseTransactionCreatedEvent, TRANSACTION_CREATED_QUEUE, type IngestedEvent } from "./event.js";
 import { buildFeatureRow } from "./feature-row.js";
@@ -183,15 +185,19 @@ function createPgBossConsumerClient(connectionString: string): QueueConsumerClie
 /**
  * Order a micro-batch by occurrence time, then by transaction id.
  *
- * This is the reference pipeline's comparator, kept identical on purpose: within
- * one batch, features that depend on prior rows must see the same sequence the
- * deterministic seed produced, whatever order the queue delivered.
+ * This is the reference pipeline's comparator (`@spendlab/domain/features`), so
+ * the upserts of one batch happen in the sequence the deterministic seed
+ * produced, whatever order the queue delivered. The history-dependent features
+ * are later recomputed from the persisted rows in the same order, so the batch
+ * order only decides which upsert wins when the same transaction is delivered
+ * twice inside one batch.
  */
 export function orderByOccurrence(events: readonly IngestedEvent[]): IngestedEvent[] {
-  return [...events].sort(
-    (left, right) =>
-      left.transaction.occurredAt.getTime() - right.transaction.occurredAt.getTime() ||
-      left.transaction.id.localeCompare(right.transaction.id),
+  return [...events].sort((left, right) =>
+    compareByOccurrence(
+      { transactionId: left.transaction.id, occurredAt: left.transaction.occurredAt },
+      { transactionId: right.transaction.id, occurredAt: right.transaction.occurredAt },
+    ),
   );
 }
 

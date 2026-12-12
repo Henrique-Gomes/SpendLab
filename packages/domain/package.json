@@ -14,6 +14,7 @@
     "./calibration": "./src/calibration.ts",
     "./diff": "./src/diff.ts",
     "./evaluator": "./src/evaluator.ts",
+    "./features": "./src/features.ts",
     "./hash": "./src/hash.ts",
     "./labels": "./src/labels.ts",
     "./metrics": "./src/metrics.ts",

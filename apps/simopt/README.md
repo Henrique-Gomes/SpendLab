@@ -5,18 +5,17 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.3 ingestion consumer.** `GET /health` is the only route so
-> far. `prisma/analytics/schema.prisma` and `prisma/control/schema.prisma` (each
-> with its initial migration) define the `db-analytics` and `db-control` stores
-> and their dedicated Prisma clients, and
+> **Status: phase 4.4 feature pipeline and parity.** `GET /health` is the only
+> route so far. `prisma/analytics/schema.prisma` and
+> `prisma/control/schema.prisma` (each with its initial migration) define the
+> `db-analytics` and `db-control` stores and their dedicated Prisma clients, and
 > `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
 > `npm run db:generate:control` / `npm run db:migrate:control` operate them. The
-> `TransactionCreated` v1 consumer reads `db-queue` in ordered micro-batches and
-> upserts `PolicyFeatureRow` plus the `IngestState` watermark, but the computed
-> features are still deterministic placeholders: the feature pipeline and its
-> parity test are task 4.4, watermark/lag reporting is 4.5, `POST /admin/drain`
-> and `POST /admin/reset` are 4.6, and the policy/simulation/optimization API is
-> 4.7.
+> `TransactionCreated` v1 consumer reads `db-queue` in ordered micro-batches,
+> upserts `PolicyFeatureRow`, recomputes every computed feature column from the
+> persisted rows, and advances the `IngestState` watermark in one transaction;
+> watermark/lag reporting is 4.5, `POST /admin/drain` and `POST /admin/reset` are
+> 4.6, and the policy/simulation/optimization API is 4.7.
 
 ## Environment
 
@@ -38,7 +37,7 @@ From the repository root:
 
 ```bash
 npm run dev:simopt             # tsx watch src/server.ts
-npm run build:simopt           # generate both Prisma clients, tsc -> apps/simopt/dist
+npm run build:simopt           # typecheck (generates both Prisma clients) + esbuild bundle to dist/server.js
 npm run start:simopt           # node dist/server.js
 npm run db:generate:analytics  # generate the analytics Prisma client
 npm run db:migrate:analytics   # prisma migrate deploy against ANALYTICS_DATABASE_URL
@@ -138,23 +137,65 @@ What the consumer does with a fetched micro-batch (`DEFAULT_MICRO_BATCH_SIZE`
    the reference pipeline's comparator — before it is applied, because pg-boss
    delivers in queue order, not occurrence order. Ordering is per batch, so a
    late batch is still late.
-3. **Apply.** `createPrismaFeatureStore` upserts every row by `transactionId`
-   and advances `IngestState` (`id = 'current'`) in **one** Postgres
-   transaction. Duplicate deliveries update the same row; a dropped event never
-   advances the watermark; `processedEventCount` counts applied events and only
-   ever increments, `lastProcessedEventAt` keeps the newest `publishedAt` it has
-   processed, and `lastEventId` names the event carrying that time.
+3. **Apply.** `createPrismaFeatureStore` runs one Postgres transaction per
+   micro-batch:
+   1. upsert every row by `transactionId` with the payload columns;
+   2. recompute the computed columns for the feature version from the rows that
+      are now persisted, in the reference order, and rewrite only the rows that
+      changed (see *Feature pipeline* below), refreshing `FeatureMeta`;
+   3. advance `IngestState` (`id = 'current'`).
+
+   Duplicate deliveries update the same row; a dropped event never advances the
+   watermark; `processedEventCount` counts applied events and only ever
+   increments, `lastProcessedEventAt` keeps the newest `publishedAt` it has
+   processed, and `lastEventId` names the event carrying that time. Because all
+   three steps share one transaction, a pipeline failure rolls the payload
+   upserts back as well: the batch is failed as a whole (terminal, `retryLimit:
+   0`), nothing is half-written, and the watermark stays behind so the lag
+   remains visible.
 
 `PolicyFeatureRow` columns are filled from the payload (identity, occurrence
 time, amount/currency, employee/department, merchant/category/country/approved
-vendor, story flag, label fields, risk-engine fields) plus the simple UTC time
-features (`hourOfDay`, `dayOfWeek`, `isWeekend`). The computed
-aggregate/velocity/duplicate/z-score/new-merchant columns are **deterministic
-placeholders** in this sub-task and are not parity values: the spend aggregates
-count only the current transaction, the velocity and duplicate counts are `0`,
-`amountZscore` is `0`, and `isNewMerchant` is `false`. `countryMismatch` is
-derived from the payload (`employee.country !== merchant.country`). Task 4.4
-replaces the placeholders with the recomputed pipeline and owns parity.
+vendor, story flag, label fields, risk-engine fields) plus the computed features
+and the simple UTC time features (`hourOfDay`, `dayOfWeek`, `isWeekend`).
+
+## Feature pipeline
+
+`src/ingest/feature-pipeline.ts` owns the columns neither the ledger nor the
+event payload can decide: the spend aggregates (`employeeDailySpendCents`,
+`employeeMonthlySpendCents`, `departmentMonthlySpendCents`,
+`employeeCategoryMonthlySpendCents`), the velocity and duplicate counts
+(`employeeTxnCount24h`, `employeeTxnCount7d`, `employeeMerchantTxnCount30d`,
+`duplicateCount48h`), `amountZscore`, `isNewMerchant`, and `countryMismatch`.
+
+It is a deterministic **full recompute from the persisted rows** after every
+micro-batch, not an incremental update:
+
+- the rows of the feature version are read back inside the batch transaction,
+  sorted by `occurredAt` and then `transactionId` (the reference order), and the
+  computed columns are recalculated with
+  `@spendlab/domain/features` — the same function the ledger seed uses for its
+  in-memory reference rows, so the seed and the store cannot drift;
+- only the rows whose values moved are written, via one
+  `UPDATE … FROM jsonb_to_recordset(…)` statement per 500 rows;
+- delivery order therefore stops mattering: a caught-up store equals the
+  reference rows field by field, whatever order the queue delivered in;
+- the event-provided label and risk-engine fields are never touched. The
+  pipeline does not evaluate policy and does not derive labels.
+
+`FeatureMeta` (`id = 'current'`) is refreshed from the same pass: feature
+version, the deterministic dataset fingerprint recomputed over the stored rows,
+seed (`1337`), distinct `rowCount`, `lastTransactionAt`, `labelAsOf`, and the
+risk-engine version. `calibration` stays `null`: it needs the policy
+configuration, which belongs to the control plane, not the feature pipeline.
+
+Cost: one read of the feature version per micro-batch (`O(N)` rows, 23 narrow
+columns) plus one reference-algorithm pass over them (`O(N × H)`, `H` the
+per-employee history length — roughly `10^7` comparisons for the 30,010-row
+seed, well under a second). With a batch size `B` a full drain costs
+`O(N² / B)` row computations, so drains should use large batches: the parity
+test drains the 30k-event seed in 16 batches of 2,000. The consumer's default
+100-row micro-batch is tuned for steady-state arrival, not for loading 30k rows.
 
 Lifecycle (all in `createIngestionConsumer`):
 
@@ -183,8 +224,38 @@ ANALYTICS_TEST_DATABASE_URL=postgresql://... QUEUE_TEST_DATABASE_URL=postgresql:
 
 The cases cover duplicate delivery (one row), out-of-order delivery within a
 batch (processed in occurrence order), unknown schema version, invalid payloads,
-watermark monotonicity, the full row mapping, and the batch size. Each case
-truncates both stores, so neither URL may point at the sandbox databases.
+watermark monotonicity, the full row mapping, a pipeline failure rolling the
+whole batch back, and the batch size. Each case truncates both stores, so neither
+URL may point at the sandbox databases.
+
+### Parity suite
+
+`src/ingest/parity.integration.test.ts` is the acceptance test for the feature
+pipeline. It runs the ledger seed against a disposable `db-ledger` and
+`db-queue`, drains the real consumer into a disposable `db-analytics`, and
+compares **every column of every feature row** with the reference dataset the
+ledger seed generates in memory (38 columns; only the storage-only `createdAt`
+is ignored). It also checks the 30,010 distinct rows, the dataset metadata
+(`FeatureMeta`: fingerprint `63ada325…d7fb`, seed, row count, label as-of,
+risk-engine version), the ingest watermark, and the documented demo metrics
+(57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost). It is
+skipped unless all three URLs are set:
+
+```bash
+LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
+ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
+LEDGER_TEST_DATABASE_URL=postgresql://... \
+  QUEUE_TEST_DATABASE_URL=postgresql://... \
+  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
+  npx vitest run apps/simopt/src/ingest/parity.integration.test.ts
+```
+
+It truncates all three stores and takes roughly 90 seconds (seed ~10s, drain of
+16 × 2,000-event batches ~75s, comparison ~5s); never point it at the sandbox
+databases. Run it on its own: it drops the queue's `pgboss` schema and truncates
+the analytics store, so it cannot share a disposable store pair with the
+consumer integration suite (`npx vitest run apps/simopt/src/ingest` runs both
+files concurrently).
 
 ## `GET /health`
 

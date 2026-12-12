@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sha256 } from "@spendlab/domain/hash";
 import {
   DATASET_FEATURE_VERSION,
   DATASET_SEED,
@@ -121,6 +122,38 @@ describe("deterministic seed dataset", () => {
       }),
     ).not.toBe(REFERENCE_FINGERPRINT);
   });
+
+  it(
+    "pins the computed feature columns to the documented digest",
+    () => {
+      const FIELDS = [
+        "hourOfDay",
+        "dayOfWeek",
+        "isWeekend",
+        "employeeDailySpendCents",
+        "employeeMonthlySpendCents",
+        "departmentMonthlySpendCents",
+        "employeeCategoryMonthlySpendCents",
+        "employeeTxnCount24h",
+        "employeeTxnCount7d",
+        "employeeMerchantTxnCount30d",
+        "duplicateCount48h",
+        "amountZscore",
+        "isNewMerchant",
+        "countryMismatch",
+      ] as const;
+
+      // The computed columns come from `@spendlab/domain/features`, the module
+      // the simopt pipeline recomputes analytics rows with. Pinning them here
+      // means a change to that shared algorithm cannot silently move the
+      // reference dataset (and therefore the analytics parity target).
+      const digest = sha256(
+        JSON.stringify(dataset.rows.map((row) => FIELDS.map((field) => row[field]))),
+      );
+      expect(digest).toBe("6d20c287176885704b35865f27a47b1204e88e96f00f79533236319e2c3c2bda");
+    },
+    TIMEOUT_MS,
+  );
 
   it(
     "regenerates identical rows on every run",

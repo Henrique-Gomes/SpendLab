@@ -7,28 +7,38 @@
  * risk-engine fields, and the simple time features (`hourOfDay`, `dayOfWeek`,
  * `isWeekend`) derived from `occurredAt` in UTC.
  *
- * It does **not** own the computed features yet. Task 4.4 implements the feature
- * pipeline (spend aggregates, velocity counts, duplicate detection, z-score,
- * new merchant) by recomputing them from the persisted analytics rows plus the
- * ordered micro-batch, and that task owns parity with the reference output.
- * Until then this module writes explicit, deterministic placeholders — see
- * `buildFeatureRow` — so no analytics value is ever invented that a reader could
- * mistake for a parity-correct number.
+ * It does **not** own the history-dependent features. Spend aggregates, velocity
+ * counts, duplicate detection, z-score, and new-merchant come from the feature
+ * pipeline (`feature-pipeline.ts`), which recomputes them from the persisted
+ * rows inside the same batch transaction, after this row is upserted and before
+ * the watermark moves. The insert therefore carries
+ * {@link featuresWithoutHistory} — the honest "no prior rows" answer, not a
+ * parity value — and the pipeline replaces it before the transaction commits, so
+ * no reader can observe it.
  *
  * The row shape mirrors `prisma/analytics/schema.prisma` exactly; the store
  * binds it to the generated Prisma types with `satisfies`, so a schema change
  * fails the type check instead of drifting silently.
  */
 
+import {
+  FEATURE_VERSION,
+  featuresWithoutHistory,
+  timeFeatures,
+  type TimeFeatures,
+} from "@spendlab/domain/features";
 import type { IngestedEvent } from "./event.js";
 
 /**
  * Feature version stamped on every row. It is the read cutoff simulation and
- * optimization select by (`[featureVersion, occurredAt]`), and it matches the
- * version the ledger seed records for the dataset (`features-v1`). The dataset
- * metadata row (`FeatureMeta`) that names it belongs to task 4.4's pipeline.
+ * optimization select by (`[featureVersion, occurredAt]`), it matches the
+ * version the ledger seed records for the dataset (`features-v1`), and the
+ * feature pipeline recomputes one feature version at a time.
  */
-export const ANALYTICS_FEATURE_VERSION = "features-v1";
+export const ANALYTICS_FEATURE_VERSION = FEATURE_VERSION;
+
+/** Simple time features, derived from the occurrence time in UTC. */
+export { timeFeatures, type TimeFeatures };
 
 /**
  * One `PolicyFeatureRow`, without the store-managed `createdAt`.
@@ -65,13 +75,14 @@ export interface FeatureRowInput {
   dayOfWeek: number;
   isWeekend: boolean;
 
-  // Spend aggregates. Placeholders in this sub-task; task 4.4 owns them.
+  // Spend aggregates: inserted as the no-history value, then recomputed by the
+  // feature pipeline in the same transaction.
   employeeDailySpendCents: number;
   employeeMonthlySpendCents: number;
   departmentMonthlySpendCents: number;
   employeeCategoryMonthlySpendCents: number;
 
-  // Velocity and duplicate counts. Placeholders in this sub-task.
+  // Velocity and duplicate counts: same lifecycle as the spend aggregates.
   employeeTxnCount24h: number;
   employeeTxnCount7d: number;
   employeeMerchantTxnCount30d: number;
@@ -95,28 +106,6 @@ export interface FeatureRowInput {
   riskScoreAsOf: Date | null;
 }
 
-/** Simple time features, derived from the occurrence time in UTC. */
-export interface TimeFeatures {
-  hourOfDay: number;
-  dayOfWeek: number;
-  isWeekend: boolean;
-}
-
-/**
- * Derive `hourOfDay`, `dayOfWeek`, and `isWeekend` from `occurredAt`.
- *
- * UTC on purpose: the seed and the reference feature rows use `getUTCHours()`
- * and `getUTCDay()`, so the derivation must not depend on the host time zone.
- */
-export function timeFeatures(occurredAt: Date): TimeFeatures {
-  const dayOfWeek = occurredAt.getUTCDay();
-  return {
-    hourOfDay: occurredAt.getUTCHours(),
-    dayOfWeek,
-    isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
-  };
-}
-
 export interface BuildFeatureRowOptions {
   /** Overrides the feature version stamped on the row; defaults to `features-v1`. */
   featureVersion?: string;
@@ -125,32 +114,20 @@ export interface BuildFeatureRowOptions {
 /**
  * Build the feature row for one event.
  *
- * Every field that the payload decides is copied verbatim. The computed
- * aggregate/velocity/duplicate/z-score/new-merchant features are written as the
- * deterministic placeholders below and are **not** parity values:
+ * Every field that the payload decides is copied verbatim; the label and
+ * risk-engine fields are carried through untouched, because the consumer
+ * persists them for metrics and must never derive a policy label itself.
  *
- * | Column | Placeholder |
- * | --- | --- |
- * | `employeeDailySpendCents` | the transaction's own amount (no prior rows counted) |
- * | `employeeMonthlySpendCents` | the transaction's own amount |
- * | `departmentMonthlySpendCents` | the transaction's own amount |
- * | `employeeCategoryMonthlySpendCents` | the transaction's own amount |
- * | `employeeTxnCount24h` / `7d` | `0` — prior rows only, and none are counted yet |
- * | `employeeMerchantTxnCount30d` | `0` |
- * | `duplicateCount48h` | `0` |
- * | `amountZscore` | `0` |
- * | `isNewMerchant` | `false` — no merchant history is consulted yet |
- *
- * `countryMismatch` is *not* a placeholder: it follows from the payload alone
- * (`employee.country !== merchant.country`), so it is written exactly as task
- * 4.4 will. Task 4.4 replaces the placeholders with the recomputed features and
- * adds the parity test.
+ * The computed columns hold the documented no-history values (the current
+ * amount as the whole spend window, every count zero, the merchant unseen) and
+ * are replaced by the pipeline before the batch commits.
  */
 export function buildFeatureRow(
   event: IngestedEvent,
   options: BuildFeatureRowOptions = {},
 ): FeatureRowInput {
   const { transaction } = event;
+
   return {
     transactionId: transaction.id,
     featureVersion: options.featureVersion ?? ANALYTICS_FEATURE_VERSION,
@@ -172,23 +149,14 @@ export function buildFeatureRow(
     merchantCountry: transaction.merchant.country,
     approvedVendor: transaction.merchant.approvedVendor,
 
-    ...timeFeatures(transaction.occurredAt),
+    // Computed columns: the no-history state, corrected by the pipeline.
+    ...featuresWithoutHistory({
+      occurredAt: transaction.occurredAt,
+      amountCents: transaction.amountCents,
+      employeeCountry: transaction.employee.country,
+      merchantCountry: transaction.merchant.country,
+    }),
 
-    // Placeholders for the task 4.4 feature pipeline: they count nothing but the
-    // current transaction and must never be read as parity output.
-    employeeDailySpendCents: transaction.amountCents,
-    employeeMonthlySpendCents: transaction.amountCents,
-    departmentMonthlySpendCents: transaction.amountCents,
-    employeeCategoryMonthlySpendCents: transaction.amountCents,
-    employeeTxnCount24h: 0,
-    employeeTxnCount7d: 0,
-    employeeMerchantTxnCount30d: 0,
-    duplicateCount48h: 0,
-    amountZscore: 0,
-    isNewMerchant: false,
-
-    // Decided by the payload, not by history.
-    countryMismatch: transaction.employee.country !== transaction.merchant.country,
     isStory: transaction.isStory,
 
     riskOutcome: transaction.riskOutcome,

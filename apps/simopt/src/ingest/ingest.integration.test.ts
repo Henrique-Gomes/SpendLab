@@ -430,7 +430,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     expect(await featureRows()).toHaveLength(2);
   });
 
-  it("writes every payload field, the UTC time features, and the documented placeholders", async () => {
+  it("writes every payload field, the UTC time features, and the recomputed features", async () => {
     await publish([
       transactionCreated("txn_rich", {
         occurredAt: "2025-02-01T18:30:00.000Z",
@@ -480,7 +480,9 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
       outcomeSource: "chargeback",
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
-      // Placeholders until task 4.4 owns these features.
+      // The pipeline recomputed the history-dependent columns. With one row in
+      // the store, the current transaction is the whole spend window, every
+      // count is zero, and the merchant has never been seen.
       employeeDailySpendCents: 18_500,
       employeeMonthlySpendCents: 18_500,
       departmentMonthlySpendCents: 18_500,
@@ -490,11 +492,44 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
       employeeMerchantTxnCount30d: 0,
       duplicateCount48h: 0,
       amountZscore: 0,
-      isNewMerchant: false,
+      isNewMerchant: true,
     });
     expect(row.occurredAt).toBe("2025-02-01T18:30:00.000Z");
     expect(row.labelMaturedAt).toBe("2025-04-24T18:05:00.000Z");
     expect(row.riskScoreAsOf).toBe("2025-02-01T18:30:00.000Z");
+  });
+
+  it("rolls the payload upsert back when the feature pipeline fails", async () => {
+    // Break the pipeline's last write (`FeatureMeta`) so the recompute fails
+    // after the rows were upserted: the batch transaction must take the payload
+    // upserts and the watermark with it, leaving the batch recoverable and the
+    // watermark where it was (visible lag) instead of a half-applied store.
+    await analytics.query('ALTER TABLE "FeatureMeta" RENAME TO "FeatureMeta_pipeline_off"');
+    try {
+      await publish([
+        transactionCreated("txn_atomic_a", { occurredAt: "2025-05-01T08:00:00.000Z" }),
+        transactionCreated("txn_atomic_b", { occurredAt: "2025-05-01T09:00:00.000Z" }),
+      ]);
+
+      await expect(consumer.pollOnce()).rejects.toThrow();
+
+      // Nothing was written: no rows, no watermark.
+      expect(await featureRows()).toHaveLength(0);
+      expect(await ingestState()).toBeUndefined();
+      // The jobs are terminal (retryLimit 0) and visible as failed.
+      expect(await jobStates()).toEqual(["failed", "failed"]);
+    } finally {
+      await analytics.query('ALTER TABLE "FeatureMeta_pipeline_off" RENAME TO "FeatureMeta"');
+    }
+
+    // The store is usable again for the next batch; there is no retry of the
+    // failed one (the loss is accepted and the gap stays visible).
+    await publish([
+      transactionCreated("txn_atomic_c", { occurredAt: "2025-05-02T08:00:00.000Z" }),
+    ]);
+    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0 });
+    expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_atomic_c"]);
+    expect((await ingestState())?.processedEventCount).toBe(1);
   });
 
   it("fetches at most one micro-batch per poll", async () => {

@@ -17,7 +17,8 @@
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "npm run db:generate && tsc -p tsconfig.json",
+    "build": "npm run typecheck && npm run bundle",
+    "bundle": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node22 --sourcemap --outfile=dist/server.js --external:fastify --external:pg --external:pg-boss --external:zod --external:@prisma/client --external:#prisma --external:#prisma/*",
     "typecheck": "npm run db:generate && tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
     "db:generate": "npm run db:generate:analytics && npm run db:generate:control",
@@ -30,6 +31,7 @@
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
+    "@spendlab/domain": "*",
     "fastify": "^5.12.9",
     "pg": "^8.23.1",
     "pg-boss": "^12.41.0"
@@ -37,6 +39,7 @@
   "devDependencies": {
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
     "prisma": "^6.19.3",
     "tsx": "^4.23.15",
     "typescript": "^5"
