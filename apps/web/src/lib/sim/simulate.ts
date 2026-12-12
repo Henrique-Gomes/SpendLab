@@ -1,6 +1,6 @@
 import type { PolicyFeatureRow } from "@prisma/client";
 import { prisma } from "../db";
-import { evaluatePolicy, type Action, type Decision, type PolicyContext, type ReviewTier } from "../domain/evaluator";
+import { evaluatePolicy, type Action, type Decision, type PolicyContext, type ReviewTier } from "@spendlab/domain/evaluator";
 import {
   DEFAULT_LABEL_AS_OF,
   deriveLabels,
@@ -13,10 +13,10 @@ import {
   type OutcomeSource,
   type RiskOutcome,
   type RowLabel,
-} from "../domain/labels";
-import { computeMetrics, type Metrics, type ScoredRow } from "../domain/metrics";
-import { parsePolicyConfig, type PolicyConfig } from "../domain/policy";
-import { hashConfig } from "../hash";
+} from "@spendlab/domain/labels";
+import { computeMetrics, type Metrics, type ScoredRow } from "@spendlab/domain/metrics";
+import { parsePolicyConfig, type PolicyConfig } from "@spendlab/domain/policy";
+import { hashConfig } from "@spendlab/domain/hash";
 
 export type CompactDecision = {
   transactionId: string;

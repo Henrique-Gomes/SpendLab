@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { errorResponse, validationError } from "@/lib/api";
 import { createPolicyVersion } from "@/lib/policies";
-import { safePolicyConfig } from "@/lib/domain/policy";
+import { safePolicyConfig } from "@spendlab/domain/policy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";

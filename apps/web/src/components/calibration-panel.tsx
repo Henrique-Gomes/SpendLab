@@ -1,4 +1,4 @@
-import type { Calibration } from "@/lib/domain/calibration";
+import type { Calibration } from "@spendlab/domain/calibration";
 import { number, percent } from "@/lib/format";
 import { cardClass, eyebrowClass } from "@/components/ui";
 

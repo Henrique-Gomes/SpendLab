@@ -2,7 +2,7 @@ import { CalibrationPanel } from "@/components/calibration-panel";
 import { prisma } from "@/lib/db";
 import { loadDatasetMetadata } from "@/lib/dataset";
 import { dateOnly, money, number, percent } from "@/lib/format";
-import { shortHash } from "@/lib/hash";
+import { shortHash } from "@spendlab/domain/hash";
 import { ResetButton } from "@/components/reset-button";
 import { MetricCard, PageHeader, cardClass, eyebrowClass, monoClass } from "@/components/ui";
 

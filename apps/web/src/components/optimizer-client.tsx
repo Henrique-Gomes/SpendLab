@@ -5,10 +5,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { fetchPolicies, postJson } from "@/lib/client";
 import type { PolicyVersionView } from "@/lib/ui-types";
-import type { OptimizerResult } from "@/lib/optimizer/search";
-import { DEFAULT_KNOB_IDS, KNOBS } from "@/lib/optimizer/knobs";
+import type { OptimizerResult } from "@spendlab/optimizer/search";
+import { DEFAULT_KNOB_IDS, KNOBS } from "@spendlab/optimizer/knobs";
 import { classNames, money, number, percent } from "@/lib/format";
-import type { Metrics } from "@/lib/domain/metrics";
+import type { Metrics } from "@spendlab/domain/metrics";
 import { VersionDiffTable } from "@/components/version-diff";
 import {
   ActionBadge,

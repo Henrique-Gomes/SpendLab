@@ -1,8 +1,8 @@
-import { evaluateAction, evaluatePolicy, type PolicyContext } from "../domain/evaluator";
-import { computeMetrics, type Metrics, type ScoredRow } from "../domain/metrics";
-import { diffPolicy, type PolicyDiff } from "../domain/diff";
-import type { PolicyConfig } from "../domain/policy";
-import { hashConfig } from "../hash";
+import { evaluateAction, evaluatePolicy, type PolicyContext } from "@spendlab/domain/evaluator";
+import { computeMetrics, type Metrics, type ScoredRow } from "@spendlab/domain/metrics";
+import { diffPolicy, type PolicyDiff } from "@spendlab/domain/diff";
+import type { PolicyConfig } from "@spendlab/domain/policy";
+import { hashConfig } from "@spendlab/domain/hash";
 import { clampKnob, getKnobValue, KNOBS, knobById, setKnobValue, type Knob } from "./knobs";
 
 export const OPTIMIZER_VERSION = "coordinate-hill-climb@2";

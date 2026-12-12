@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { CompactDecisionView, EvaluationDetailView } from "@/lib/ui-types";
-import type { Action } from "@/lib/domain/evaluator";
+import type { Action } from "@spendlab/domain/evaluator";
 import { classNames, dateOnly, dateTime, money, number, outcomeSourceLabel } from "@/lib/format";
 import {
   ActionBadge,

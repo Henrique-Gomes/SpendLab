@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PolicyFeatureRow } from "@prisma/client";
-import type { Decision } from "../domain/evaluator";
-import { labelMaturedAt, type RowLabel } from "../domain/labels";
+import type { Decision } from "@spendlab/domain/evaluator";
+import { labelMaturedAt, type RowLabel } from "@spendlab/domain/labels";
 import { compactDecision, evaluationRowView } from "./simulate";
 
 const occurredAt = new Date("2025-03-03T12:00:00.000Z");

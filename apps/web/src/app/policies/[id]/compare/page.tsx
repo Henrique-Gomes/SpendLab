@@ -1,9 +1,9 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPolicy } from "@/lib/policies";
-import type { Metrics } from "@/lib/domain/metrics";
-import { diffPolicy } from "@/lib/domain/diff";
-import { parsePolicyConfig } from "@/lib/domain/policy";
+import type { Metrics } from "@spendlab/domain/metrics";
+import { diffPolicy } from "@spendlab/domain/diff";
+import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, percent } from "@/lib/format";
 import { VersionDiffTable } from "@/components/version-diff";
 import {

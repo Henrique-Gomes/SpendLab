@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { listPolicies } from "@/lib/policies";
-import type { Metrics } from "@/lib/domain/metrics";
+import type { Metrics } from "@spendlab/domain/metrics";
 import { dateOnly, number, percent } from "@/lib/format";
 import {
   EmptyState,

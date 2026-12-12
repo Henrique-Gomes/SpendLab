@@ -1,4 +1,4 @@
-import type { PolicyConfig } from "../domain/policy";
+import type { PolicyConfig } from "@spendlab/domain/policy";
 
 export type Knob = {
   id: string;

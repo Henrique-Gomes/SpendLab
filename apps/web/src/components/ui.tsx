@@ -1,5 +1,5 @@
-import type { Action } from "@/lib/domain/evaluator";
-import type { OutcomeSource, RiskOutcome } from "@/lib/domain/labels";
+import type { Action } from "@spendlab/domain/evaluator";
+import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
 import { classNames, dateOnly, outcomeSourceLabel } from "@/lib/format";
 
 export const cardClass = "rounded-2xl border border-slate-200 bg-white shadow-sm";

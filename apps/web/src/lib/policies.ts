@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "./db";
-import { parsePolicyConfig, type PolicyConfig } from "./domain/policy";
-import { evaluatePolicy } from "./domain/evaluator";
-import { decideActivation, POLICY_STATUS } from "./domain/policy-lifecycle";
-import { computeMetrics } from "./domain/metrics";
-import { hashConfig } from "./hash";
+import { parsePolicyConfig, type PolicyConfig } from "@spendlab/domain/policy";
+import { evaluatePolicy } from "@spendlab/domain/evaluator";
+import { decideActivation, POLICY_STATUS } from "@spendlab/domain/policy-lifecycle";
+import { computeMetrics } from "@spendlab/domain/metrics";
+import { hashConfig } from "@spendlab/domain/hash";
 import { loadLabeledRows, toScoredRow } from "./sim/simulate";
 
 export async function listPolicies() {

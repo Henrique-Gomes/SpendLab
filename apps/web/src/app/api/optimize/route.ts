@@ -2,9 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { errorResponse, parseDate, validationError } from "@/lib/api";
 import { prisma } from "@/lib/db";
-import { parsePolicyConfig } from "@/lib/domain/policy";
-import { DEFAULT_KNOB_IDS } from "@/lib/optimizer/knobs";
-import { runOptimizer } from "@/lib/optimizer/search";
+import { parsePolicyConfig } from "@spendlab/domain/policy";
+import { DEFAULT_KNOB_IDS } from "@spendlab/optimizer/knobs";
+import { runOptimizer } from "@spendlab/optimizer/search";
 import { loadLabeledRows, toScoredRow } from "@/lib/sim/simulate";
 
 export const runtime = "nodejs";

@@ -1,4 +1,4 @@
-import type { PolicyDiff } from "@/lib/domain/diff";
+import type { PolicyDiff } from "@spendlab/domain/diff";
 import { money, percent } from "@/lib/format";
 import { cardClass, eyebrowClass } from "@/components/ui";
 

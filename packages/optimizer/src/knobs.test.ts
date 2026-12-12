@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultPolicyConfig } from "../domain/policy";
+import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import { getKnobValue, KNOBS } from "./knobs";
 
 function policyPaths(value: unknown, prefix = ""): string[] {

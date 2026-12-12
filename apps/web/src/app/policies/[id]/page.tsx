@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPolicy } from "@/lib/policies";
-import { POLICY_STATUS } from "@/lib/domain/policy-lifecycle";
-import type { Metrics } from "@/lib/domain/metrics";
-import { parsePolicyConfig } from "@/lib/domain/policy";
+import { POLICY_STATUS } from "@spendlab/domain/policy-lifecycle";
+import type { Metrics } from "@spendlab/domain/metrics";
+import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
-import { shortHash } from "@/lib/hash";
+import { shortHash } from "@spendlab/domain/hash";
 import { ActivateButton } from "@/components/activate-button";
 import {
   PageHeader,

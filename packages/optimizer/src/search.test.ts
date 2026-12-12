@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { evaluateAction } from "../domain/evaluator";
-import type { ScoredRow } from "../domain/metrics";
-import { defaultPolicyConfig } from "../domain/policy";
+import { evaluateAction } from "@spendlab/domain/evaluator";
+import type { ScoredRow } from "@spendlab/domain/metrics";
+import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import {
   MIN_DATASET_ROWS,
   runOptimizer,

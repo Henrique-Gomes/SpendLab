@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "./db";
-import type { Calibration } from "./domain/calibration";
-import { DEFAULT_LABEL_AS_OF, labelSummary, maturityCutoff } from "./domain/labels";
+import type { Calibration } from "@spendlab/domain/calibration";
+import { DEFAULT_LABEL_AS_OF, labelSummary, maturityCutoff } from "@spendlab/domain/labels";
 
 export type DatasetMetaSource = {
   featureVersion: string;

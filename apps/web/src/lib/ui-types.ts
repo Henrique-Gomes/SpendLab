@@ -1,7 +1,7 @@
-import type { Action, Decision, ReviewTier } from "@/lib/domain/evaluator";
-import type { OutcomeSource, RiskOutcome } from "@/lib/domain/labels";
-import type { Metrics } from "@/lib/domain/metrics";
-import type { PolicyConfig } from "@/lib/domain/policy";
+import type { Action, Decision, ReviewTier } from "@spendlab/domain/evaluator";
+import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
+import type { Metrics } from "@spendlab/domain/metrics";
+import type { PolicyConfig } from "@spendlab/domain/policy";
 
 export type PolicyVersionView = {
   id: string;

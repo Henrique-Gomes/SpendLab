@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getPolicy } from "@/lib/policies";
-import { POLICY_STATUS } from "@/lib/domain/policy-lifecycle";
-import { parsePolicyConfig } from "@/lib/domain/policy";
+import { POLICY_STATUS } from "@spendlab/domain/policy-lifecycle";
+import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { ActivateButton } from "@/components/activate-button";
 import { PolicyEditor } from "@/components/policy-editor";
 import { PageHeader, buttonSecondaryClass } from "@/components/ui";

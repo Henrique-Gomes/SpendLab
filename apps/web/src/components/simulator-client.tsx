@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchPolicies, postJson } from "@/lib/client";
 import type { PolicyVersionView, SimulationView } from "@/lib/ui-types";
 import { dateOnly, money, number, percent } from "@/lib/format";
-import type { Metrics } from "@/lib/domain/metrics";
+import type { Metrics } from "@spendlab/domain/metrics";
 import {
   ActionBadge,
   MetricCard,

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import type { PolicyConfig } from "@/lib/domain/policy";
+import type { PolicyConfig } from "@spendlab/domain/policy";
 import { money, percent, classNames } from "@/lib/format";
 import {
   buttonPrimaryClass,

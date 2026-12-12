@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { errorResponse } from "@/lib/api";
 import { comparePolicyVersions } from "@/lib/policies";
-import { diffPolicy } from "@/lib/domain/diff";
-import { parsePolicyConfig } from "@/lib/domain/policy";
+import { diffPolicy } from "@spendlab/domain/diff";
+import { parsePolicyConfig } from "@spendlab/domain/policy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";

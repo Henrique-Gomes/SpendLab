@@ -2,11 +2,11 @@ import Link from "next/link";
 import { CalibrationPanel } from "@/components/calibration-panel";
 import { prisma } from "@/lib/db";
 import { loadDatasetMetadata } from "@/lib/dataset";
-import { DEFAULT_LABEL_AS_OF, deriveLabels, labelMaturedAt } from "@/lib/domain/labels";
-import type { Metrics } from "@/lib/domain/metrics";
-import { parsePolicyConfig } from "@/lib/domain/policy";
+import { DEFAULT_LABEL_AS_OF, deriveLabels, labelMaturedAt } from "@spendlab/domain/labels";
+import type { Metrics } from "@spendlab/domain/metrics";
+import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
-import { shortHash } from "@/lib/hash";
+import { shortHash } from "@spendlab/domain/hash";
 import { toOutcomeEventLikes } from "@/lib/sim/simulate";
 import {
   EmptyState,
