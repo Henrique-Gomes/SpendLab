@@ -303,7 +303,7 @@ describe("POST /api/policies/:id/versions", () => {
     expect(response.json()).toEqual({
       error: {
         code: "STORE_UNAVAILABLE",
-        message: "analytics store unavailable: ANALYTICS_DATABASE_URL is not set",
+        message: "analytics store unavailable: CLICKHOUSE_URL is not set",
       },
     } satisfies ErrorEnvelope);
   });

@@ -17,14 +17,21 @@ import {
   FEATURE_SORT_KEY,
   FEATURE_TABLE,
   FEATURE_TABLE_ENGINE,
+  INGEST_STATE_COLUMNS,
+  INGEST_STATE_ROW_ID,
+  INGEST_STATE_SORT_KEY,
+  INGEST_STATE_TABLE,
   assertDatabaseIdentifier,
   createDatabaseStatement,
   createFeatureTableStatement,
+  createIngestStateStatement,
   featureTableColumns,
   featureTableParams,
+  ingestStateParams,
   normalizeClickHouseType,
   parseSortingKey,
   qualifiedFeatureTable,
+  qualifiedIngestStateTable,
 } from "./ddl.js";
 import { toClickHouseFeatureRow } from "./mapper.js";
 import { makeFeatureRow } from "../test-fixtures.js";
@@ -140,6 +147,41 @@ describe("feature column list", () => {
   it("is the 38 input columns plus the store-managed write time", () => {
     expect(FEATURE_ROW_COLUMNS).toHaveLength(38);
     expect(featureTableColumns()).toHaveLength(39);
+  });
+});
+
+describe("ClickHouse ingest-state DDL (task 2.3)", () => {
+  it("is a versioned ReplacingMergeTree keyed by the singleton id", () => {
+    const ddl = createIngestStateStatement("spendlab");
+
+    expect(ddl).toContain("CREATE TABLE IF NOT EXISTS spendlab.ingest_state");
+    expect(ddl).toContain("ENGINE = ReplacingMergeTree(updated_at)");
+    expect(ddl).toContain("ORDER BY (id)");
+    expect(INGEST_STATE_TABLE).toBe("ingest_state");
+    expect(INGEST_STATE_SORT_KEY).toEqual(["id"]);
+    expect(INGEST_STATE_ROW_ID).toBe("current");
+  });
+
+  it("stores the watermark, the applied-event counter, and the write time", () => {
+    const ddl = createIngestStateStatement("spendlab");
+
+    expect(ddl).toContain("id LowCardinality(String)");
+    expect(ddl).toContain("last_processed_event_at DateTime64(3, 'UTC')");
+    expect(ddl).toContain("processed_event_count UInt64");
+    expect(ddl).toContain("last_event_id String");
+    expect(ddl).toContain("updated_at DateTime64(3, 'UTC')");
+    expect(INGEST_STATE_COLUMNS).toHaveLength(5);
+  });
+
+  it("validates the database and qualifies the table", () => {
+    expect(qualifiedIngestStateTable("spendlab")).toBe("spendlab.ingest_state");
+    expect(ingestStateParams("spendlab")).toEqual({
+      database: "spendlab",
+      table: "ingest_state",
+    });
+    expect(() => qualifiedIngestStateTable("bad name")).toThrow(
+      /invalid ClickHouse database name/,
+    );
   });
 });
 

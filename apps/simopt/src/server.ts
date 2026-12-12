@@ -1,26 +1,30 @@
 /**
  * Simulator/optimizer service entry point.
  *
- * Simopt owns `db-control` and `db-analytics` and connects to `db-queue` for
- * queue operations only:
+ * Simopt owns `db-control` and the ClickHouse analytics store and connects to
+ * `db-queue` for queue operations only:
  *
  * - the ingestion consumer (`src/ingest/`) reads `TransactionCreated` v1 events
- *   from `db-queue` in ordered micro-batches and upserts `PolicyFeatureRow` rows
- *   plus the `IngestState` watermark in `db-analytics`;
- * - `GET /health` probes all three stores and reports the dataset metadata, the
- *   ingest watermark, and lag against the ledger (`src/health/routes.ts`);
+ *   from `db-queue` in ordered micro-batches and appends `PolicyFeatureRow` rows
+ *   plus the ingest watermark to ClickHouse (`src/ingest/clickhouse-store.ts`);
+ * - `GET /health` probes all three stores and reports the dataset metadata
+ *   derived from ClickHouse, the ingest watermark, and lag against the ledger
+ *   (`src/health/routes.ts`);
  * - `GET /api/data/summary` is the data screen's read model
  *   (`src/data/routes.ts`);
  * - the policy API (`src/policies/`), synchronous `POST /api/simulate`,
  *   `GET /api/evaluate`, and `POST /api/optimize` (`src/sim/`) read policies from
- *   `db-control` and feature rows from `db-analytics`;
- * - the ClickHouse client (`src/clickhouse/`) is initialized and probed by
- *   `/health` but is not on any read or write path yet: phase 1 of
- *   `adopt-clickhouse-analytics` adds the store and the client, phase 2 moves the
- *   consumer and the reads;
+ *   `db-control` and feature rows from ClickHouse with `FINAL`
+ *   (`src/sim/clickhouse-analytics.ts`);
  * - `POST /admin/drain` processes everything queued synchronously
  *   (`src/admin/drain.ts`), and `POST /admin/reset` plus `POST /api/data/reset`
- *   run the two-service reset (`src/admin/reset.ts`).
+ *   run the two-service reset (`src/admin/reset.ts`), which truncates the
+ *   ClickHouse tables.
+ *
+ * There is no `db-analytics` Postgres read path after task 2.2. The Compose
+ * service and its volume stay until task 3.3; `ANALYTICS_DATABASE_URL` is still
+ * parsed so an existing deployment's environment keeps booting, but nothing in
+ * this service reads it.
  *
  * The ledger is a peer service, not a store: simopt reads its transaction totals
  * over HTTP at `LEDGER_URL` to compute lag, calls its `POST /admin/reset` during
@@ -34,13 +38,13 @@
 
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
-import { createAnalyticsResetter } from "./admin/analytics.js";
+import { createClickHouseAnalyticsResetter } from "./admin/analytics.js";
 import { createControlResetter } from "./admin/control.js";
 import { createDrainService } from "./admin/drain.js";
 import { createQueuePurger } from "./admin/queue.js";
 import { createResetService } from "./admin/reset.js";
 import { registerAdminRoutes } from "./admin/routes.js";
-import { createAnalyticsStatsStore } from "./analytics/stats.js";
+import { createClickHouseAnalyticsStatsStore } from "./analytics/stats.js";
 import { createClickHouseStore } from "./clickhouse/client.js";
 import { loadClickHouseSettings } from "./clickhouse/settings.js";
 import { loadConfig, type SimoptConfig } from "./config.js";
@@ -48,12 +52,12 @@ import { registerDataRoutes } from "./data/routes.js";
 import { registerErrorEnvelope } from "./http/errors.js";
 import { registerHealthRoutes } from "./health/routes.js";
 import { createIngestionConsumer, type IngestionConsumer } from "./ingest/consumer.js";
-import { createPrismaFeatureStore } from "./ingest/store.js";
+import { createClickHouseFeatureStore } from "./ingest/clickhouse-store.js";
 import { createLedgerClient } from "./ledger/client.js";
 import { registerPolicyRoutes } from "./policies/routes.js";
 import { createPolicyService } from "./policies/service.js";
 import { createPrismaControlStore } from "./policies/store.js";
-import { createPrismaAnalyticsReader } from "./sim/analytics.js";
+import { createClickHouseAnalyticsReader } from "./sim/clickhouse-analytics.js";
 import { registerSimRoutes } from "./sim/routes.js";
 import { createPostgresStore, type Store } from "./stores.js";
 
@@ -99,50 +103,57 @@ export function buildService(
   // same `{ error: { code, message, details? } }` envelope as every route.
   registerErrorEnvelope(app);
 
-  // The queue probe is a plain connectivity check; the consumer below is what
-  // actually works jobs.
-  const stores: Store[] = [
-    createPostgresStore("control", "CONTROL_DATABASE_URL", config.controlDatabaseUrl),
-    createPostgresStore("analytics", "ANALYTICS_DATABASE_URL", config.analyticsDatabaseUrl),
-    createPostgresStore("queue", "QUEUE_DATABASE_URL", config.queueDatabaseUrl),
-  ];
-
-  // The ClickHouse analytics store added by `adopt-clickhouse-analytics` phase 1.
-  // It is probed for /health but is not yet on any read or write path: the
-  // Postgres db-analytics adapter below stays authoritative until phase 2. A
-  // missing CLICKHOUSE_URL simply means no probe is registered.
   const clickhouseSettings = config.clickhouse ?? loadClickHouseSettings({});
+
+  // The analytics store's probe. The store is ClickHouse, so the probe is the
+  // ClickHouse connectivity check; it is registered under the `analytics` key
+  // health has always reported, and its detail is also exposed as `clickhouse`.
   const clickhouse = createClickHouseStore(clickhouseSettings, {
     application: "spendlab-simopt",
   });
+  const analyticsProbe: Store = {
+    name: "analytics",
+    envVar: clickhouse.envVar,
+    async check() {
+      const status = await clickhouse.check();
+      return { ...status, name: "analytics" };
+    },
+    close: () => clickhouse.close(),
+  };
+
+  // The control store and the queue are unchanged; only the analytics store moved.
+  const stores: Store[] = [
+    createPostgresStore("control", "CONTROL_DATABASE_URL", config.controlDatabaseUrl),
+    analyticsProbe,
+    createPostgresStore("queue", "QUEUE_DATABASE_URL", config.queueDatabaseUrl),
+  ];
+
   if (clickhouse.configured) {
     app.log.info(
       { database: clickhouseSettings.database, url: clickhouseSettings.url },
-      "clickhouse client configured; analytics reads and ingestion stay on db-analytics in this phase",
+      "clickhouse configured as the analytics store; every feature read uses FINAL",
     );
   }
 
   // The analytics writer and the health/summary reads are separate clients: a
-  // batch upsert must not starve (or be starved by) a read of the pipeline state.
-  const featureStore = createPrismaFeatureStore({
-    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+  // batch insert must not starve (or be starved by) a read of the pipeline state.
+  const featureStore = createClickHouseFeatureStore({
+    settings: clickhouseSettings,
     logger: app.log,
   });
-  const statsStore = createAnalyticsStatsStore({
-    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
-  });
+  const statsStore = createClickHouseAnalyticsStatsStore({ settings: clickhouseSettings });
   // The ledger client is lazy: nothing is contacted until health or the summary
   // is requested, and an unset URL reports the ledger as unknown.
   const ledgerClient = createLedgerClient({ ledgerUrl: config.ledgerUrl });
 
-  // The policy API's two stores. Both clients load lazily, so a service with a
-  // missing URL still boots and the routes answer 503 per missing store.
+  // The policy API's two stores: `db-control` for versions, ClickHouse for the
+  // metrics computed when a version is saved.
   const controlStore = createPrismaControlStore({
     controlDatabaseUrl: config.controlDatabaseUrl,
     logger: app.log,
   });
-  const analyticsReader = createPrismaAnalyticsReader({
-    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+  const analyticsReader = createClickHouseAnalyticsReader({
+    settings: clickhouseSettings,
     logger: app.log,
   });
   const policies = createPolicyService({ control: controlStore, analytics: analyticsReader });
@@ -160,8 +171,8 @@ export function buildService(
     queueDatabaseUrl: config.queueDatabaseUrl,
     logger: app.log,
   });
-  const analyticsResetter = createAnalyticsResetter({
-    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+  const analyticsResetter = createClickHouseAnalyticsResetter({
+    settings: clickhouseSettings,
   });
   const controlResetter = createControlResetter({
     controlDatabaseUrl: config.controlDatabaseUrl,
@@ -179,7 +190,6 @@ export function buildService(
     await ingestion.stop();
     await Promise.all([
       ...stores.map((store) => store.close()),
-      clickhouse.close(),
       featureStore.close(),
       statsStore.close(),
       controlStore.close(),
@@ -194,7 +204,6 @@ export function buildService(
     service: SERVICE_NAME,
     version: SERVICE_VERSION,
     stores,
-    ...(clickhouse.configured ? { clickhouse } : {}),
     stats: statsStore,
     ledger: ledgerClient,
   });

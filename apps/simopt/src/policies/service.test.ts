@@ -97,6 +97,7 @@ function makeAnalytics(overrides: Partial<AnalyticsReader> = {}): AnalyticsReade
   ];
   return {
     configured: true,
+    envVar: "CLICKHOUSE_URL",
     async getFeatureMeta() {
       return makeFeatureMeta({ rowCount: rows.length, lastTransactionAt: rows[1]?.occurredAt ?? null });
     },

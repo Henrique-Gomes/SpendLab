@@ -2,9 +2,9 @@
  * `POST /admin/reset` / `POST /api/data/reset` (task 4.6): back to the baseline.
  *
  * Reset is the sandbox's only way back to a known state, and it spans both
- * services. Simopt owns four of the five steps because it owns three of the four
- * stores; the ledger owns the one that writes `db-ledger`. The order is fixed
- * and every step depends on the previous one:
+ * services. Simopt owns the analytics, control, and queue steps; the ledger owns
+ * the one that writes `db-ledger`. The order is fixed and every step depends on
+ * the previous one:
  *
  * 1. **Pause ingestion.** The consumer's poll loop stops, so nothing can apply an
  *    event while analytics is truncated and the queue is rewritten (see
@@ -13,9 +13,10 @@
  *    left behind by a failed drain, must not reach the truncated analytics store.
  *    The ledger purges again before it republishes, so the events that survive are
  *    exactly the new stream.
- * 3. **Truncate analytics** (`db-analytics`): `PolicyFeatureRow`, `FeatureMeta`,
- *    and `IngestState`, so the dataset metadata and the watermark cannot survive a
- *    reseed they do not describe.
+ * 3. **Truncate analytics** (ClickHouse): `policy_feature_rows` and
+ *    `ingest_state`, so the feature rows and the watermark cannot survive a
+ *    reseed they do not describe. The dataset metadata is derived from the rows,
+ *    so it disappears with them.
  * 4. **Restore the seeded baseline** (`db-control`): delete every non-baseline
  *    version of the baseline policy (drafts and any version an activation
  *    promoted), delete the remaining drafts of any other policy, re-activate
@@ -81,7 +82,7 @@ export interface ResetCleared {
    * the ledger's own purge reports.
    */
   purgedEvents: number;
-  /** `PolicyFeatureRow` rows removed from `db-analytics`. */
+  /** `policy_feature_rows` rows removed from ClickHouse (after `FINAL`). */
   featureRows: number;
   /** `processedEventCount` the truncated watermark had counted. */
   processedEvents: number;
@@ -132,7 +133,7 @@ export interface ResetServiceDeps {
   ingestion: IngestionControl;
   /** Purge `db-queue` (step 2). */
   queue: Pick<QueuePurger, "purge">;
-  /** Truncate `db-analytics` (step 3). */
+  /** Truncate the ClickHouse tables (step 3). */
   analytics: Pick<AnalyticsResetter, "truncate">;
   /** Restore the seeded baseline in `db-control` (step 4). */
   control: Pick<ControlResetter, "resetControl">;

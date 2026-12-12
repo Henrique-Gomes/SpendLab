@@ -41,7 +41,7 @@ import type {
 export interface PolicyService {
   /** False when `CONTROL_DATABASE_URL` is unset. */
   readonly configured: boolean;
-  /** False when `ANALYTICS_DATABASE_URL` is unset (version metrics need it). */
+  /** False when `CLICKHOUSE_URL` is unset (version metrics need the analytics rows). */
   readonly analyticsConfigured: boolean;
   list(): Promise<PolicyRecord[]>;
   get(id: string): Promise<PolicyRecord | null>;

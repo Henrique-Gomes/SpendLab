@@ -8,14 +8,14 @@
 
 ## 2. Consumer and read path
 
-- [ ] 2.1 Switch the queue consumer to batched ClickHouse inserts while keeping ordered micro-batches and the existing drop rules; verify duplicate delivery, out-of-order-within-batch, unknown version, and invalid payload tests pass.
-- [ ] 2.2 Switch simulation, optimization, evaluation, and decision-table reads to ClickHouse with `FINAL`; verify a duplicate insert is returned once by every read path.
-- [ ] 2.3 Derive the ingest watermark and lag from ClickHouse counts in `GET /health` and `GET /api/data/summary`; verify positive lag with pending events and zero after a drain.
+- [x] 2.1 Switch the queue consumer to batched ClickHouse inserts while keeping ordered micro-batches and the existing drop rules; verify duplicate delivery, out-of-order-within-batch, unknown version, and invalid payload tests pass.
+- [x] 2.2 Switch simulation, optimization, evaluation, and decision-table reads to ClickHouse with `FINAL`; verify a duplicate insert is returned once by every read path.
+- [x] 2.3 Derive the ingest watermark and lag from ClickHouse counts in `GET /health` and `GET /api/data/summary`; verify positive lag with pending events and zero after a drain.
 
 ## 3. Parity, reset, deployment, and docs
 
-- [ ] 3.1 Add the parity integration test: seed → drain → compare every `FINAL` row to the reference feature rows; verify 30,010 rows, the fingerprint, and the documented review, bad-approval, deny, and review-cost numbers.
-- [ ] 3.2 Update reset to truncate the ClickHouse table and clear control-store drafts; verify the ledger and queue reset steps are unchanged and a service failure returns 500/503 as specified.
+- [x] 3.1 Add the parity integration test: seed → drain → compare every `FINAL` row to the reference feature rows; verify 30,010 rows, the fingerprint, and the documented review, bad-approval, deny, and review-cost numbers.
+- [x] 3.2 Update reset to truncate the ClickHouse table and clear control-store drafts; verify the ledger and queue reset steps are unchanged and a service failure returns 500/503 as specified.
 - [ ] 3.3 Update Compose and init: keep `db-ledger`, `db-queue`, and `db-control`; add `clickhouse`; remove `db-analytics` from the runtime; init applies the ledger/control migrations, bootstraps ClickHouse, and seeds; verify a clean `docker compose up --build` from an empty volume.
 - [ ] 3.4 Update `.env.example`, README, decisions, and backlog for the ClickHouse store and the removed analytics Postgres; verify the documented commands and ports match Compose.
 

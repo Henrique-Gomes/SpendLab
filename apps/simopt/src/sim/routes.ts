@@ -10,8 +10,9 @@
  * Payloads, response bodies, defaults, and sentinel error codes are the pre-split
  * ones. Two things are added by the split:
  *
- * - the version config comes from `db-control` and the rows from `db-analytics`
- *   (two stores, one request; no ledger table is read);
+ * - the version config comes from `db-control` and the rows from ClickHouse
+ *   (two stores, one request; no ledger table is read, and every feature read
+ *   uses `FINAL`);
  * - the `dataset` block carries the pipeline state the `policy-simulation` and
  *   `policy-optimization` delta specs require — the `IngestState` watermark
  *   (`ingest`) and lag — read after the computation from the analytics store and
@@ -87,7 +88,7 @@ export interface OptimizationBody extends OptimizerResult {
 export interface SimRouteDeps {
   /** Policy versions from `db-control`. */
   policies: Pick<PolicyService, "configured" | "getVersion">;
-  /** Feature rows and dataset metadata from `db-analytics`. */
+  /** Feature rows and dataset metadata from ClickHouse (`FINAL` reads). */
   analytics: AnalyticsReader;
   /** Analytics totals + watermark reader for the pipeline report. */
   stats: { read(): Promise<AnalyticsStats> };
@@ -131,6 +132,11 @@ function unavailable(reply: FastifyReply, store: "control" | "analytics", envVar
     .send(errorBody(STORE_UNAVAILABLE, `${store} store unavailable: ${envVar} is not set`));
 }
 
+/** The analytics store is ClickHouse after task 2.2; name its URL in the 503. */
+function analyticsUnavailable(reply: FastifyReply, analytics: SimRouteDeps["analytics"]) {
+  return unavailable(reply, "analytics", analytics.envVar);
+}
+
 function failed(reply: FastifyReply, code: string, error: unknown) {
   return reply.code(500).send(errorBody(code, describeError(error)));
 }
@@ -149,7 +155,7 @@ export function registerSimRoutes(app: FastifyInstance, deps: SimRouteDeps): voi
       return unavailable(reply, "control", "CONTROL_DATABASE_URL");
     }
     if (!deps.analytics.configured) {
-      return unavailable(reply, "analytics", "ANALYTICS_DATABASE_URL");
+      return analyticsUnavailable(reply, deps.analytics);
     }
 
     const parsed = simulateSchema.safeParse(request.body);
@@ -201,7 +207,7 @@ export function registerSimRoutes(app: FastifyInstance, deps: SimRouteDeps): voi
       return unavailable(reply, "control", "CONTROL_DATABASE_URL");
     }
     if (!deps.analytics.configured) {
-      return unavailable(reply, "analytics", "ANALYTICS_DATABASE_URL");
+      return analyticsUnavailable(reply, deps.analytics);
     }
 
     const url = new URL(request.url, "http://simopt.local");
@@ -234,7 +240,7 @@ export function registerSimRoutes(app: FastifyInstance, deps: SimRouteDeps): voi
       return unavailable(reply, "control", "CONTROL_DATABASE_URL");
     }
     if (!deps.analytics.configured) {
-      return unavailable(reply, "analytics", "ANALYTICS_DATABASE_URL");
+      return analyticsUnavailable(reply, deps.analytics);
     }
 
     const parsed = optimizeSchema.safeParse(request.body);

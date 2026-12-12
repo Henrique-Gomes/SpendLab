@@ -132,6 +132,7 @@ function recordingStore(options: { configured?: boolean; failTimes?: number } = 
   let failuresLeft = options.failTimes ?? 0;
   const store: RecordingStore = {
     configured: options.configured ?? true,
+    envVar: "CLICKHOUSE_URL",
     batches: [],
     async applyBatch(rows, progress) {
       if (failuresLeft > 0) {
@@ -221,7 +222,7 @@ describe("createIngestionConsumer: lifecycle", () => {
     expect(result).toEqual({
       started: false,
       reason: "disabled",
-      detail: "ANALYTICS_DATABASE_URL is not set",
+      detail: "CLICKHOUSE_URL is not set",
     });
     expect(queue.starts).toBe(0);
     expect(ingestion.state).toBe("stopped");

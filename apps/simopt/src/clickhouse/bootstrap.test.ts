@@ -15,6 +15,8 @@ import {
 import type { ClickHouseExecutor } from "./client.js";
 import {
   DATABASE_EXISTS_SQL,
+  INGEST_STATE_COLUMNS,
+  INGEST_STATE_TABLE,
   TABLE_COLUMNS_SQL,
   TABLE_ENGINE_SQL,
   TABLE_EXISTS_SQL,
@@ -48,6 +50,14 @@ function expectedTable(): FakeTable {
   };
 }
 
+function expectedIngestState(): FakeTable {
+  return {
+    engine: "ReplacingMergeTree",
+    sortingKey: "id",
+    columns: INGEST_STATE_COLUMNS.map((column) => ({ name: column.name, type: column.type })),
+  };
+}
+
 function fakeState(options: FakeOptions = {}): FakeState {
   const state: FakeState = {
     databases: new Set(options.database === undefined ? [] : [options.database]),
@@ -74,7 +84,10 @@ function fakeExecutor(state: FakeState): ClickHouseExecutor {
       if (table?.[1] !== undefined && table[2] !== undefined) {
         const key = `${table[1]}.${table[2]}`;
         if (!state.tables.has(key)) {
-          state.tables.set(key, expectedTable());
+          state.tables.set(
+            key,
+            table[2] === INGEST_STATE_TABLE ? expectedIngestState() : expectedTable(),
+          );
         }
       }
     },
@@ -117,10 +130,14 @@ describe("bootstrapClickHouse", () => {
       engine: "ReplacingMergeTree",
       sortingKey: ["feature_version", "transaction_id"],
       columns: 39,
+      ingestStateTable: "ingest_state",
+      ingestStateCreated: true,
+      ingestStateColumns: 5,
     });
-    expect(state.commands).toHaveLength(2);
+    expect(state.commands).toHaveLength(3);
     expect(state.commands[0]).toContain("CREATE DATABASE IF NOT EXISTS spendlab");
     expect(state.commands[1]).toContain("CREATE TABLE IF NOT EXISTS spendlab.policy_feature_rows");
+    expect(state.commands[2]).toContain("CREATE TABLE IF NOT EXISTS spendlab.ingest_state");
   });
 
   it("is harmless when run twice: the second run creates nothing and still verifies", async () => {
@@ -136,13 +153,18 @@ describe("bootstrapClickHouse", () => {
       ...first,
       databaseCreated: false,
       tableCreated: false,
+      ingestStateCreated: false,
     });
-    // Both runs issue the same two idempotent statements; the table is unchanged.
-    expect(state.commands).toHaveLength(4);
-    expect(state.commands[2]).toContain("CREATE DATABASE IF NOT EXISTS");
-    expect(state.commands[3]).toContain("CREATE TABLE IF NOT EXISTS");
+    // Both runs issue the same three idempotent statements; the tables are unchanged.
+    expect(state.commands).toHaveLength(6);
+    expect(state.commands[3]).toContain("CREATE DATABASE IF NOT EXISTS");
+    expect(state.commands[4]).toContain("CREATE TABLE IF NOT EXISTS");
+    expect(state.commands[5]).toContain("CREATE TABLE IF NOT EXISTS spendlab.ingest_state");
     expect(state.tables.get("spendlab.policy_feature_rows")?.columns).toEqual(
       featureTableColumns(),
+    );
+    expect(state.tables.get("spendlab.ingest_state")?.columns).toEqual(
+      expectedIngestState().columns,
     );
   });
 

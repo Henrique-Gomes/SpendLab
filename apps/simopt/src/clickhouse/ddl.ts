@@ -31,6 +31,41 @@ export const DEFAULT_CLICKHOUSE_DATABASE = "spendlab";
 /** The feature table. It holds `PolicyFeatureRow` only. */
 export const FEATURE_TABLE = "policy_feature_rows";
 
+/**
+ * The ingest-state table (phase 2, task 2.3).
+ *
+ * It holds the one thing ClickHouse cannot derive from the feature rows: the
+ * consumer's watermark (newest processed event publication time and its event
+ * id) and the applied-event counter. One row, `id = 'current'`, versioned by
+ * `updated_at` so `FINAL` always reads the newest write.
+ *
+ * Keeping it in the analytics store is what makes health, the data summary, and
+ * the reset ClickHouse-only: there is no `db-analytics` read anywhere after
+ * phase 2.
+ */
+export const INGEST_STATE_TABLE = "ingest_state";
+
+/** The physical row identity of `ingest_state`. */
+export const INGEST_STATE_SORT_KEY = ["id"] as const;
+
+/** The ingest-state engine and its replacing version column. */
+export const INGEST_STATE_ENGINE = "ReplacingMergeTree";
+
+/** The column that decides which ingest-state write wins under `FINAL`. */
+export const INGEST_STATE_VERSION_COLUMN = "updated_at";
+
+/** The singleton row id of the ingest watermark. */
+export const INGEST_STATE_ROW_ID = "current";
+
+/** Every column of `ingest_state`, in DDL order. */
+export const INGEST_STATE_COLUMNS = [
+  { name: "id", type: "LowCardinality(String)" },
+  { name: "last_processed_event_at", type: "DateTime64(3, 'UTC')" },
+  { name: "processed_event_count", type: "UInt64" },
+  { name: "last_event_id", type: "String" },
+  { name: "updated_at", type: "DateTime64(3, 'UTC')" },
+] as const satisfies readonly FeatureColumn[];
+
 /** A ClickHouse column: name plus its DDL type. */
 export interface FeatureColumn {
   readonly name: string;
@@ -149,9 +184,35 @@ export function qualifiedFeatureTable(database: string): string {
   return `${assertDatabaseIdentifier(database)}.${FEATURE_TABLE}`;
 }
 
+/** `database.table` for the ingest state, validated. */
+export function qualifiedIngestStateTable(database: string): string {
+  return `${assertDatabaseIdentifier(database)}.${INGEST_STATE_TABLE}`;
+}
+
 /** `CREATE DATABASE IF NOT EXISTS …` — idempotent by construction. */
 export function createDatabaseStatement(database: string): string {
   return `CREATE DATABASE IF NOT EXISTS ${assertDatabaseIdentifier(database)}`;
+}
+
+/**
+ * `CREATE TABLE IF NOT EXISTS …` for the ingest-state table.
+ *
+ * `ReplacingMergeTree(updated_at)` keeps one logical row per `id`: every batch
+ * appends the new watermark, and `FINAL` reads only the newest one.
+ */
+export function createIngestStateStatement(database: string): string {
+  const columns = INGEST_STATE_COLUMNS.map(
+    (column) => `    ${column.name} ${column.type}`,
+  ).join(",\n");
+
+  return [
+    `CREATE TABLE IF NOT EXISTS ${qualifiedIngestStateTable(database)}`,
+    "(",
+    columns,
+    ")",
+    `ENGINE = ${INGEST_STATE_ENGINE}(${INGEST_STATE_VERSION_COLUMN})`,
+    `ORDER BY (${INGEST_STATE_SORT_KEY.join(", ")})`,
+  ].join("\n");
 }
 
 /**
@@ -217,6 +278,12 @@ SELECT name,
 export function featureTableParams(database: string): { database: string; table: string } {
   assertDatabaseIdentifier(database);
   return { database, table: FEATURE_TABLE };
+}
+
+/** Parameters of the ingest-state inspection statements. */
+export function ingestStateParams(database: string): { database: string; table: string } {
+  assertDatabaseIdentifier(database);
+  return { database, table: INGEST_STATE_TABLE };
 }
 
 /**

@@ -7,9 +7,9 @@
  *    against a disposable `db-ledger` and `db-queue`, exactly as an operator runs
  *    it;
  * 2. the **real simopt service** is built in process against disposable
- *    `db-control`/`db-analytics`/`db-queue` with `LEDGER_URL` pointing at the
- *    spawned ledger. Its ingestion loop is never started: the drain and the reset
- *    are the only things that consume, which is what makes the counts exact;
+ *    `db-control`/ClickHouse/`db-queue` with `LEDGER_URL` pointing at the spawned
+ *    ledger. Its ingestion loop is never started: the drain and the reset are the
+ *    only things that consume, which is what makes the counts exact;
  * 3. `POST /admin/drain` processes the seeded 30,010-event backlog;
  * 4. `POST /api/data/reset` (the product path) pauses, purges, truncates,
  *    restores the seeded baseline policy, resets the ledger, and drains the
@@ -18,8 +18,8 @@
  *    ledger that refuses the reset produces a 500 (the failure contract), and a
  *    re-run recovers (the documented recovery path).
  *
- * The cases assert the *stores*, not just the responses: `PolicyFeatureRow` rows
- * and the `FeatureMeta` fingerprint in `db-analytics`, the surviving baseline in
+ * The cases assert the *stores*, not just the responses: `policy_feature_rows`
+ * rows and the derived fingerprint in ClickHouse, the surviving baseline in
  * `db-control`, and the seeded ledger counts in `db-ledger`. The cases run in
  * order and share the sandbox they build, so each one starts from what the
  * previous one left.
@@ -28,16 +28,17 @@
  *
  *   LEDGER_TEST_DATABASE_URL=postgresql://...     # disposable db-ledger, migrated
  *   CONTROL_TEST_DATABASE_URL=postgresql://...    # disposable db-control, migrated
- *   ANALYTICS_TEST_DATABASE_URL=postgresql://...  # disposable db-analytics, migrated
  *   QUEUE_TEST_DATABASE_URL=postgresql://...      # disposable db-queue, empty
+ *   CLICKHOUSE_TEST_URL=http://127.0.0.1:8123     # disposable CH database
+ *   CLICKHOUSE_TEST_DATABASE=spendlab_test        # (the helper refuses `spendlab`)
  *
  *   LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
  *   CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
- *   ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
  *   LEDGER_TEST_DATABASE_URL=postgresql://... \
  *     CONTROL_TEST_DATABASE_URL=postgresql://... \
- *     ANALYTICS_TEST_DATABASE_URL=postgresql://... \
  *     QUEUE_TEST_DATABASE_URL=postgresql://... \
+ *     CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 \
+ *     CLICKHOUSE_TEST_DATABASE=spendlab_test \
  *     npx vitest run apps/simopt/src/admin/reset.integration.test.ts
  *
  * It takes roughly ten minutes: one drain and five resets, each of them a 30k
@@ -60,10 +61,17 @@ import type { SimoptConfig } from "../config.js";
 import type { ErrorEnvelope } from "../http/errors.js";
 import { TRANSACTION_CREATED_QUEUE } from "../ingest/event.js";
 import { buildService, type SimoptService } from "../server.js";
+import { datasetMetadataFrom, readDatasetAggregate, readIngestWatermark } from "../analytics/dataset.js";
+import {
+  openTestClickHouse,
+  testClickHouseSettings,
+  testClickHouseUrl,
+  truncateAnalytics,
+  type TestClickHouse,
+} from "../clickhouse/test-support.js";
 
 const LEDGER_DATABASE_URL = process.env.LEDGER_TEST_DATABASE_URL?.trim();
 const CONTROL_DATABASE_URL = process.env.CONTROL_TEST_DATABASE_URL?.trim();
-const ANALYTICS_DATABASE_URL = process.env.ANALYTICS_TEST_DATABASE_URL?.trim();
 const QUEUE_DATABASE_URL = process.env.QUEUE_TEST_DATABASE_URL?.trim();
 
 const missingStores =
@@ -71,10 +79,9 @@ const missingStores =
   LEDGER_DATABASE_URL.length === 0 ||
   CONTROL_DATABASE_URL === undefined ||
   CONTROL_DATABASE_URL.length === 0 ||
-  ANALYTICS_DATABASE_URL === undefined ||
-  ANALYTICS_DATABASE_URL.length === 0 ||
   QUEUE_DATABASE_URL === undefined ||
-  QUEUE_DATABASE_URL.length === 0;
+  QUEUE_DATABASE_URL.length === 0 ||
+  testClickHouseUrl() === undefined;
 
 const describeWithStores = missingStores ? describe.skip : describe;
 
@@ -200,15 +207,15 @@ async function startRefusingLedger(): Promise<RefusingLedger> {
   };
 }
 
-describeWithStores("drain and reset (Postgres ledger + control + analytics + queue)", () => {
+describeWithStores("drain and reset (Postgres ledger + control + queue, ClickHouse analytics)", () => {
   const ledgerStoreUrl = LEDGER_DATABASE_URL as string;
   const controlUrl = CONTROL_DATABASE_URL as string;
-  const analyticsUrl = ANALYTICS_DATABASE_URL as string;
   const queueUrl = QUEUE_DATABASE_URL as string;
+  const clickhouseSettings = testClickHouseSettings();
 
   let ledger: Pool;
   let control: Pool;
-  let analytics: Pool;
+  let ch: TestClickHouse;
   let queue: Pool;
   /** Producer side: inserts jobs exactly the way the ledger publisher does. */
   let producer: PgBoss;
@@ -226,9 +233,9 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
       host: "127.0.0.1",
       port: 0,
       controlDatabaseUrl: controlUrl,
-      analyticsDatabaseUrl: analyticsUrl,
       queueDatabaseUrl: queueUrl,
       ledgerUrl,
+      clickhouse: clickhouseSettings,
       ...overrides,
     };
   }
@@ -329,23 +336,25 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
     processedEvents: number | null;
     staleRows: number;
   }> {
-    const rows = await analytics.query<{ count: number }>(
-      'SELECT count(*)::int AS count FROM "PolicyFeatureRow"',
+    const table = `${ch.settings.database}.policy_feature_rows`;
+    const [rows] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${table} FINAL`,
     );
-    const meta = await analytics.query<{ fingerprint: string }>(
-      'SELECT "fingerprint" FROM "FeatureMeta" WHERE "id" = \'current\'',
+    const [stale] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${table} FINAL WHERE transaction_id LIKE 'txn_stale%'`,
     );
-    const ingest = await analytics.query<{ processedEventCount: number }>(
-      'SELECT "processedEventCount" FROM "IngestState" WHERE "id" = \'current\'',
+    const metadata = datasetMetadataFrom(
+      await readDatasetAggregate({ executor: ch.executor, database: ch.settings.database }),
     );
-    const stale = await analytics.query<{ count: number }>(
-      `SELECT count(*)::int AS count FROM "PolicyFeatureRow" WHERE "transactionId" LIKE 'txn_stale%'`,
-    );
+    const ingest = await readIngestWatermark({
+      executor: ch.executor,
+      database: ch.settings.database,
+    });
     return {
-      rows: rows.rows[0]?.count ?? 0,
-      fingerprint: meta.rows[0]?.fingerprint ?? null,
-      processedEvents: ingest.rows[0]?.processedEventCount ?? null,
-      staleRows: stale.rows[0]?.count ?? 0,
+      rows: Number(rows?.count ?? 0),
+      fingerprint: metadata?.fingerprint ?? null,
+      processedEvents: ingest.updatedAt === null ? null : ingest.processedEventCount,
+      staleRows: Number(stale?.count ?? 0),
     };
   }
 
@@ -384,21 +393,19 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
   }
 
   beforeAll(async () => {
+    ch = await openTestClickHouse();
     ledger = new Pool({ connectionString: ledgerStoreUrl, max: 2 });
     control = new Pool({ connectionString: controlUrl, max: 2 });
-    analytics = new Pool({ connectionString: analyticsUrl, max: 2 });
     queue = new Pool({ connectionString: queueUrl, max: 2 });
     await Promise.all([
       ledger.query("SELECT 1"),
       control.query("SELECT 1"),
-      analytics.query("SELECT 1"),
       queue.query("SELECT 1"),
     ]);
 
     for (const [pool, table, envVar] of [
       [ledger, 'public."Transaction"', "LEDGER_TEST_DATABASE_URL"],
       [control, 'public."Policy"', "CONTROL_TEST_DATABASE_URL"],
-      [analytics, 'public."PolicyFeatureRow"', "ANALYTICS_TEST_DATABASE_URL"],
     ] as const) {
       if (!(await tableExists(pool, table))) {
         throw new Error(`${envVar} does not have its schema; run the matching npm run db:migrate:* first`);
@@ -409,7 +416,7 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
     await ledger.query(
       'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
     );
-    await analytics.query('TRUNCATE TABLE "PolicyFeatureRow", "IngestState", "FeatureMeta"');
+    await truncateAnalytics(ch);
     await seedControl();
 
     producer = new PgBoss({ connectionString: queueUrl, schema: "pgboss" });
@@ -454,7 +461,8 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
     await service?.app.close();
     ledgerProcess?.kill("SIGTERM");
     await producer?.stop({ graceful: false, timeout: 2_000 });
-    await Promise.all([ledger?.end(), control?.end(), analytics?.end(), queue?.end()]);
+    await ch?.close();
+    await Promise.all([ledger?.end(), control?.end(), queue?.end()]);
   });
 
   it(
@@ -621,6 +629,30 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
       } finally {
         await refusing.close();
       }
+    },
+    DRAIN_TIMEOUT_MS,
+  );
+
+  it(
+    "returns 500 with the stable envelope when the ClickHouse store is unreachable",
+    async () => {
+      // A dead analytics store fails the truncate step; the reset reports the
+      // step and a 500 instead of claiming a clean sandbox.
+      const broken = buildService(
+        config({ clickhouse: { ...clickhouseSettings, url: "http://127.0.0.1:1" } }),
+        { logger: false },
+      );
+      ephemeral.push(broken);
+
+      const response = await broken.app.inject({ method: "POST", url: "/admin/reset" });
+
+      expect(response.statusCode).toBe(500);
+      const body = response.json() as ErrorEnvelope;
+      expect(body.error.code).toBe("RESET_FAILED");
+      expect(body.error.message).toContain("analytics truncate failed");
+      // The failure is at the truncate: the queue was purged and analytics was
+      // not touched, so the store still reports what the previous case left.
+      expect((await analyticsState()).rows).toBe(0);
     },
     DRAIN_TIMEOUT_MS,
   );

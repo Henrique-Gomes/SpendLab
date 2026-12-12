@@ -19,15 +19,17 @@
  *   logged and its job is completed without a write. The rest of the batch is
  *   processed normally, and the watermark does not advance for a dropped event:
  *   a dropped event is a permanent gap, which is exactly what makes lag visible.
- * - **One transaction per batch.** The rows and the `IngestState` watermark are
- *   written together; if the analytics store rejects the batch the jobs are
- *   failed (no retry, `retryLimit: 0`) and the poll loop logs and continues.
+ * - **One ordered batch per apply.** The rows are appended and the watermark is
+ *   written last; ClickHouse has no transaction, so a failure mid-batch can leave
+ *   the rows an append already wrote while the watermark stays behind — which is
+ *   exactly the visible lag the pipeline reports. The jobs are failed (no retry,
+ *   `retryLimit: 0`) and the poll loop logs and continues.
  *
  * Lifecycle: `start()` connects and runs the poll loop, `stop()` stops the loop
  * and closes the queue client. Both are idempotent, and both are no-ops when a
  * store URL is missing — a service without `QUEUE_DATABASE_URL` or
- * `ANALYTICS_DATABASE_URL` boots, reports the store down in `/health`, and never
- * starts a worker. `pollOnce()` processes exactly one micro-batch and is the
+ * `CLICKHOUSE_URL` boots, reports the store down in `/health`, and never starts
+ * a worker. `pollOnce()` processes exactly one micro-batch and is the
  * deterministic seam for tests (and for `POST /admin/drain` later).
  */
 
@@ -380,8 +382,8 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
       return { started: false, reason: "disabled", detail };
     }
     if (!store.configured) {
-      const detail = "ANALYTICS_DATABASE_URL is not set";
-      logger?.warn({ envVar: "ANALYTICS_DATABASE_URL" }, `ingestion consumer disabled: ${detail}`);
+      const detail = `${store.envVar} is not set`;
+      logger?.warn({ envVar: store.envVar }, `ingestion consumer disabled: ${detail}`);
       return { started: false, reason: "disabled", detail };
     }
 

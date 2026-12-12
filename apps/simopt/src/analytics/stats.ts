@@ -1,107 +1,55 @@
 /**
- * Read-only reads for `db-analytics` (task 4.5, extended in task 5.2a).
+ * Read-only analytics state for `GET /health` and `GET /api/data/summary`
+ * (task 2.3; label coverage and the story sample from task 5.2a).
  *
- * Health and the data summary answer the same questions about the pipeline, so
- * both read them here instead of through the write path:
+ * Both endpoints answer the same questions about the pipeline, so both read them
+ * here instead of through the write path. Since the ClickHouse swap there is no
+ * `db-analytics` Postgres read left anywhere:
  *
  * - the **feature-row count** and the analytics transaction totals (count,
- *   amount, occurrence window, story count);
- * - the **dataset metadata** (`FeatureMeta`, id `current`) the feature pipeline
- *   maintains;
- * - the **ingest watermark** (`IngestState`, id `current`): last processed
- *   event time, processed event count, and the last event id.
+ *   amount, occurrence window, story count) are one aggregate over
+ *   `policy_feature_rows FINAL`;
+ * - the **dataset metadata** (`featureVersion`, fingerprint, row count,
+ *   occurrence window) is derived from that same aggregate — see
+ *   `src/analytics/dataset.ts`;
+ * - the **ingest watermark** is the singleton `ingest_state` row, read with
+ *   `FINAL`;
+ * - the **label coverage** and the **story sample** the dashboard and the data
+ *   screen render are `FINAL` reads filtered by the dataset's feature version.
  *
- * The web screens also need two things that are not pipeline state, so they are
- * read here too (`readExtras`, task 5.2a) and only the data summary reports them:
+ * `FINAL` is mandatory: the consumer appends a feature version repeatedly (one
+ * insert per batch, and a redelivery inserts again), so a read without it would
+ * count duplicates until a background merge collapses them.
  *
- * - the **label coverage** the dashboard and the data screen render — matured
- *   rows at the dataset label date, the pre-split `loadDatasetMetadata` numbers;
- * - the **story sample**: the seven newest story transactions with their stored
- *   label view, which is the dashboard's "policy cases" table.
- *
- * The reader talks to `db-analytics` with `pg`, not through the generated
- * Prisma client. `/health` is the liveness surface of the service, so it must
- * not depend on a client that is generated into a gitignored directory: a fresh
- * checkout can answer health (and report the store down or the tables empty)
- * before `npm run db:generate`. The write path keeps using Prisma
- * (`src/ingest/store.ts`); this module only ever reads.
- *
- * Timestamps are projected to ISO 8601 UTC text in SQL. Prisma stores
- * `DateTime` as `TIMESTAMP(3)` **without** a time zone holding UTC wall time, so
- * a client that parsed them in the host's zone would report different instants
- * than the consumer wrote, and the JSON body would depend on the machine.
- * `to_char` makes the body stable. The one comparison against a timestamp column
- * (the label-coverage maturity cutoff) converts the parameter to UTC wall time
- * explicitly (`$2::timestamptz AT TIME ZONE 'UTC'`), so it does not depend on the
- * session time zone either.
+ * The reader takes a `ClickHouseAnalyticsTarget` (executor + validated database)
+ * so the service can share one client and the tests can hand it a scripted fake.
+ * Nothing here imports a Prisma client.
  */
 
 import { DEFAULT_LABEL_AS_OF, labelSummary, maturityCutoff } from "@spendlab/domain/labels";
 import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
+import { createClickHouseConnection } from "../clickhouse/client.js";
+import { qualifiedFeatureTable } from "../clickhouse/ddl.js";
+import {
+  createLazyClickHouseExecutor,
+  type ClickHouseAnalyticsTarget,
+  type ClickHouseQueryExecutor,
+} from "../clickhouse/executor.js";
+import { formatClickHouseDateTime, parseClickHouseDateTime } from "../clickhouse/mapper.js";
+import { CLICKHOUSE_URL_VAR, type ClickHouseSettings } from "../clickhouse/settings.js";
+import {
+  datasetMetadataFrom,
+  readDatasetAggregate,
+  readIngestWatermark,
+  type DatasetMetadata,
+  type IngestWatermark,
+} from "./dataset.js";
 import { storedRowLabel } from "../sim/labels.js";
-import { createLazyPool, type LazyPool } from "../stores.js";
 
-/** Health/summary key for `db-analytics`. */
+/** Health/summary key for the analytics store (now ClickHouse). */
 export const ANALYTICS_STORE_NAME = "analytics";
 
-/**
- * Clients for the read-only stats pool.
- *
- * `GET /api/data/summary` runs `read()` and `readExtras()` together: three
- * queries for the pipeline state, two for the dataset extras, then the label
- * count once the dataset label date is known — five concurrent reads at peak, so
- * the pool never queues them behind each other.
- */
-const STATS_POOL_SIZE = 5;
-
-/** The aggregate over 30k rows is milliseconds; this only bounds a hung store. */
-const STATS_QUERY_TIMEOUT_MS = 5_000;
-
-/** `to_char` pattern that renders a timestamp column as ISO 8601 UTC. */
-const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
-
-/**
- * `FeatureMeta` as reported by health and the summary.
- *
- * It is the analytics-side dataset identity: one row, id `current`, refreshed by
- * the feature pipeline from the persisted rows. `null` until the first batch
- * lands, which is how an empty analytics store is represented.
- */
-export interface DatasetMetadata {
-  featureVersion: string;
-  /** Deterministic dataset fingerprint recomputed over the stored rows. */
-  fingerprint: string;
-  seed: number;
-  /** Distinct feature rows the metadata was computed over. */
-  rowCount: number;
-  /** ISO 8601 occurrence time of the newest stored row; `null` when empty. */
-  lastTransactionAt: string | null;
-  /** ISO 8601 label as-of date the pipeline stamped; `null` when unset. */
-  labelAsOf: string | null;
-  riskEngineVersion: string | null;
-  /** Risk-score calibration payload; `null` — it is a control-plane diagnostic. */
-  calibration: unknown;
-  /** ISO 8601 time of the last metadata refresh. */
-  updatedAt: string;
-}
-
-/**
- * `IngestState` as reported by health and the summary: the pipeline watermark.
- *
- * `lastProcessedEventAt` is the newest event publication time the consumer has
- * fully processed, `processedEventCount` counts applied events (a duplicate
- * delivery counts again while leaving one row), and `lastEventId` names the
- * event carrying the watermark. An empty store reports the zero state instead
- * of `null`, so consumers never have to special-case a missing row.
- */
-export interface IngestWatermark {
-  /** ISO 8601 publication time of the newest processed event. */
-  lastProcessedEventAt: string | null;
-  processedEventCount: number;
-  lastEventId: string | null;
-  /** ISO 8601 time of the last watermark write; `null` before the first batch. */
-  updatedAt: string | null;
-}
+export type { DatasetMetadata, IngestWatermark };
 
 /** Analytics transaction totals derived from the live feature rows. */
 export interface AnalyticsTotals {
@@ -115,11 +63,11 @@ export interface AnalyticsTotals {
   stories: number;
 }
 
-/** Everything health and the data summary report about `db-analytics`. */
+/** Everything health and the data summary report about the analytics store. */
 export interface AnalyticsStats {
-  /** Rows in `PolicyFeatureRow`; equals `totals.count` (one row per transaction). */
+  /** Rows in `policy_feature_rows` after `FINAL`; equals `totals.count`. */
   featureRows: number;
-  /** `FeatureMeta`; `null` until the first batch is applied. */
+  /** Dataset metadata; `null` until the first batch is applied. */
   dataset: DatasetMetadata | null;
   ingest: IngestWatermark;
   transactions: AnalyticsTotals;
@@ -176,7 +124,7 @@ export interface StoryRow {
  * pipeline-state surface.
  */
 export interface DatasetExtras {
-  /** `null` when nothing has been ingested (no `FeatureMeta` row). */
+  /** `null` when nothing has been ingested (no feature rows). */
   labels: LabelCoverage | null;
   /** Up to seven newest story rows, occurrence time descending. */
   stories: StoryRow[];
@@ -210,7 +158,7 @@ export function labelCoverageWindow(labelAsOf: string | null): LabelCoverageWind
  * Compose the coverage numbers from a matured-row count.
  *
  * `labelSummary` bounds the count to the dataset row count, so a store whose row
- * count disagrees with `FeatureMeta` can never report coverage above 100%.
+ * count disagrees with the aggregate can never report coverage above 100%.
  */
 export function labelCoverage(
   window: LabelCoverageWindow,
@@ -226,7 +174,7 @@ export function labelCoverage(
   };
 }
 
-/** A stored story row as the query returns it (timestamps as ISO text). */
+/** A stored story row as the query returns it (timestamps as ClickHouse text). */
 export interface StoryRowSource {
   transactionId: string;
   occurredAt: string;
@@ -284,170 +232,173 @@ export interface AnalyticsStatsStore {
   close(): Promise<void>;
 }
 
-export interface AnalyticsStatsStoreOptions {
-  /** `ANALYTICS_DATABASE_URL`; `undefined` keeps the reader unconfigured. */
-  analyticsDatabaseUrl: string | undefined;
-}
-
-const EMPTY_WATERMARK: IngestWatermark = {
-  lastProcessedEventAt: null,
-  processedEventCount: 0,
-  lastEventId: null,
-  updatedAt: null,
-};
-
-const TOTALS_SQL = `
-SELECT count(*)::int AS "count",
-       COALESCE(sum("amountCents"), 0)::bigint AS "amountCents",
-       to_char(min("occurredAt"), ${ISO_UTC}) AS "firstAt",
-       to_char(max("occurredAt"), ${ISO_UTC}) AS "lastAt",
-       count(*) FILTER (WHERE "isStory")::int AS "stories"
-  FROM "PolicyFeatureRow"
-`;
-
-const DATASET_SQL = `
-SELECT "featureVersion",
-       "fingerprint",
-       "seed",
-       "rowCount",
-       to_char("lastTransactionAt", ${ISO_UTC}) AS "lastTransactionAt",
-       to_char("labelAsOf", ${ISO_UTC}) AS "labelAsOf",
-       "riskEngineVersion",
-       "calibration",
-       to_char("updatedAt", ${ISO_UTC}) AS "updatedAt"
-  FROM "FeatureMeta"
- WHERE "id" = 'current'
-`;
-
-const INGEST_STATE_SQL = `
-SELECT to_char("lastProcessedEventAt", ${ISO_UTC}) AS "lastProcessedEventAt",
-       "processedEventCount",
-       "lastEventId",
-       to_char("updatedAt", ${ISO_UTC}) AS "updatedAt"
-  FROM "IngestState"
- WHERE "id" = 'current'
-`;
-
 /**
  * Matured rows with a decided stored label, for one feature version.
  *
- * `$2` is the ISO 8601 maturity cutoff; the explicit
- * `$2::timestamptz AT TIME ZONE 'UTC'` yields the same UTC wall clock the column
- * holds, so the comparison never depends on the session time zone. The decided
- * label condition is what makes this "stored analytics labels": a matured row
- * whose payload carried no outcome stays `unknown` and is not counted as labeled.
+ * `$2` is the ISO 8601 maturity cutoff, converted back to the canonical
+ * `DateTime64(3)` text the column stores, so the comparison never depends on a
+ * session time zone (ClickHouse has none, but the parameter type does).
  */
-const LABELED_ROWS_SQL = `
-SELECT count(*) FILTER (
-         WHERE "occurredAt" <= ($2::timestamptz AT TIME ZONE 'UTC')
-           AND "riskOutcome" <> 'unknown'
-       )::int AS "labeledRows"
-  FROM "PolicyFeatureRow"
- WHERE "featureVersion" = $1
+export function selectLabeledRowsSql(database: string): string {
+  return `
+SELECT countIf(occurred_at <= {cutoff:DateTime64(3, 'UTC')}
+           AND risk_outcome <> 'unknown') AS labeled_rows
+  FROM ${qualifiedFeatureTable(database)} FINAL
+ WHERE feature_version = {featureVersion:String}
 `;
+}
 
 /** The dashboard's story sample: newest first, deterministic on a date tie. */
-const STORY_ROWS_SQL = `
-SELECT "transactionId",
-       to_char("occurredAt", ${ISO_UTC}) AS "occurredAt",
-       "employeeName",
-       "merchantName",
-       "merchantCategory",
-       "amountCents",
-       "riskOutcome",
-       "riskType",
-       "outcomeSource",
-       to_char("labelMaturedAt", ${ISO_UTC}) AS "labelMaturedAt",
-       "riskScore"
-  FROM "PolicyFeatureRow"
- WHERE "isStory"
- ORDER BY "occurredAt" DESC, "transactionId" ASC
- LIMIT $1
+export function selectStoryRowsSql(database: string): string {
+  return `
+SELECT transaction_id,
+       occurred_at,
+       employee_name,
+       merchant_name,
+       merchant_category,
+       amount_cents,
+       risk_outcome,
+       risk_type,
+       outcome_source,
+       label_matured_at,
+       risk_score
+  FROM ${qualifiedFeatureTable(database)} FINAL
+ WHERE is_story
+ ORDER BY occurred_at DESC, transaction_id ASC
+ LIMIT {limit:UInt8}
 `;
+}
 
-/** Raw row shape of the totals statement; `pg` returns `bigint` as a string. */
-interface TotalsRow {
-  count: number;
-  amountCents: string;
-  firstAt: string | null;
-  lastAt: string | null;
-  stories: number;
+interface LabeledRow {
+  labeled_rows: number | string;
+}
+
+interface StoryDbRow {
+  transaction_id: string;
+  occurred_at: string;
+  employee_name: string;
+  merchant_name: string;
+  merchant_category: string;
+  amount_cents: number;
+  risk_outcome: string;
+  risk_type: string;
+  outcome_source: string;
+  label_matured_at: string | null;
+  risk_score: number | null;
+}
+
+export interface ClickHouseAnalyticsStatsStoreOptions {
+  /** `CLICKHOUSE_URL`/database/user/password; `url: undefined` keeps it unconfigured. */
+  settings: ClickHouseSettings;
+  /** Test seam: a scripted executor; defaults to a live client on `settings`. */
+  executor?: ClickHouseQueryExecutor;
 }
 
 /**
  * Create the read-only analytics stats reader.
  *
- * The pool is created on first read, so a service with a missing or unreachable
- * analytics store still boots: health reports the store down from its probe and
- * never reaches this reader.
+ * The client is created on first use, so a service with a missing or
+ * unreachable analytics store still boots: health reports the store down from
+ * its probe and never reaches this reader.
  */
-export function createAnalyticsStatsStore(
-  options: AnalyticsStatsStoreOptions,
+export function createClickHouseAnalyticsStatsStore(
+  options: ClickHouseAnalyticsStatsStoreOptions,
 ): AnalyticsStatsStore {
-  const pool: LazyPool = createLazyPool(
-    ANALYTICS_STORE_NAME,
-    "ANALYTICS_DATABASE_URL",
-    options.analyticsDatabaseUrl,
-    { max: STATS_POOL_SIZE, queryTimeoutMs: STATS_QUERY_TIMEOUT_MS },
-  );
+  const { settings } = options;
+  const connection = options.executor === undefined
+    ? createClickHouseConnection(settings, { application: "spendlab-simopt-stats" })
+    : undefined;
+  const target: ClickHouseAnalyticsTarget = {
+    database: settings.database,
+    executor:
+      options.executor ?? createLazyClickHouseExecutor(() => connection!.get()),
+  };
 
   async function read(): Promise<AnalyticsStats> {
-    const client = pool.get();
-    const [totals, dataset, ingest] = await Promise.all([
-      client.query<TotalsRow>(TOTALS_SQL),
-      client.query<DatasetMetadata>(DATASET_SQL),
-      client.query<IngestWatermark>(INGEST_STATE_SQL),
+    const [aggregate, ingest] = await Promise.all([
+      readDatasetAggregate(target),
+      readIngestWatermark(target),
     ]);
 
-    const row = totals.rows[0];
-    const count = row?.count ?? 0;
-
     return {
-      featureRows: count,
-      dataset: dataset.rows[0] ?? null,
-      ingest: ingest.rows[0] ?? EMPTY_WATERMARK,
+      featureRows: aggregate.rowCount,
+      dataset: datasetMetadataFrom(aggregate),
+      ingest,
       transactions: {
-        count,
-        amountCents: Number(row?.amountCents ?? 0),
-        firstAt: row?.firstAt ?? null,
-        lastAt: row?.lastAt ?? null,
-        stories: row?.stories ?? 0,
+        count: aggregate.rowCount,
+        amountCents: aggregate.totalAmountCents,
+        firstAt: aggregate.firstAt,
+        lastAt: aggregate.lastAt,
+        stories: aggregate.stories,
       },
     };
   }
 
   async function readExtras(): Promise<DatasetExtras> {
-    const client = pool.get();
-    // The metadata and the story sample are independent; the label count needs
-    // the label date, so it is the only second step.
-    const [dataset, stories] = await Promise.all([
-      client.query<DatasetMetadata>(DATASET_SQL),
-      client.query<StoryRowSource>(STORY_ROWS_SQL, [STORY_ROW_LIMIT]),
+    // The aggregate names the dataset; the story sample is independent. The
+    // label count needs the label date, so it is the only second step.
+    const [aggregate, stories] = await Promise.all([
+      readDatasetAggregate(target),
+      target.executor.query<StoryDbRow>(selectStoryRowsSql(target.database), {
+        limit: STORY_ROW_LIMIT,
+      }),
     ]);
 
-    const meta = dataset.rows[0] ?? null;
-    const window = labelCoverageWindow(meta?.labelAsOf ?? null);
+    const window = labelCoverageWindow(DEFAULT_LABEL_AS_OF.toISOString());
+    const projected = stories.map((story) =>
+      storyRow(
+        {
+          transactionId: story.transaction_id,
+          occurredAt: parseClickHouseDateTime(story.occurred_at).toISOString(),
+          employeeName: story.employee_name,
+          merchantName: story.merchant_name,
+          merchantCategory: story.merchant_category,
+          amountCents: story.amount_cents,
+          riskOutcome: story.risk_outcome,
+          riskType: story.risk_type,
+          outcomeSource: story.outcome_source,
+          labelMaturedAt:
+            story.label_matured_at === null
+              ? null
+              : parseClickHouseDateTime(story.label_matured_at).toISOString(),
+          riskScore: story.risk_score,
+        },
+        window.labelAsOf,
+      ),
+    );
 
     let labels: LabelCoverage | null = null;
-    if (meta !== null) {
-      const labeled = await client.query<{ labeledRows: number }>(LABELED_ROWS_SQL, [
-        meta.featureVersion,
-        window.cutoff.toISOString(),
-      ]);
-      labels = labelCoverage(window, meta.rowCount, labeled.rows[0]?.labeledRows ?? 0);
+    if (aggregate.featureVersion !== null && aggregate.rowCount > 0) {
+      const [labeled] = await target.executor.query<LabeledRow>(
+        selectLabeledRowsSql(target.database),
+        {
+          featureVersion: aggregate.featureVersion,
+          cutoff: formatClickHouseDateTime(window.cutoff),
+        },
+      );
+      labels = labelCoverage(
+        window,
+        aggregate.rowCount,
+        Number(labeled?.labeled_rows ?? 0),
+      );
     }
 
-    return {
-      labels,
-      stories: stories.rows.map((story) => storyRow(story, window.labelAsOf)),
-    };
+    return { labels, stories: projected };
+  }
+
+  async function close(): Promise<void> {
+    await connection?.close();
   }
 
   return {
     configured:
-      options.analyticsDatabaseUrl !== undefined && options.analyticsDatabaseUrl.length > 0,
+      options.executor !== undefined ||
+      (settings.url !== undefined && settings.url.length > 0),
     read,
     readExtras,
-    close: () => pool.close(),
+    close,
   };
 }
+
+/** The environment variable health/route errors name when the store is unset. */
+export const ANALYTICS_STORE_ENV_VAR = CLICKHOUSE_URL_VAR;

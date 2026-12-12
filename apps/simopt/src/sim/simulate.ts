@@ -7,8 +7,8 @@
  *
  * - the policy version (and optional baseline) is read from `db-control` through
  *   the injected `getVersion` seam;
- * - feature rows and the dataset metadata are read from `db-analytics` through
- *   `AnalyticsReader` (analytics store only — no ledger table, no join);
+ * - feature rows and the dataset metadata are read from ClickHouse through
+ *   `AnalyticsReader` (`FINAL`, analytics store only — no ledger table, no join);
  * - labels come from the stored feature-row label fields (`src/sim/labels.ts`),
  *   because the split removed the `OutcomeEvent` table and the ledger ships the
  *   derived labels in the event payload.
@@ -26,7 +26,7 @@
  *
  * The dataset block gains the pipeline state the split's `policy-simulation`
  * delta requires (`ingest` watermark and `lag`) in the route layer, which reads
- * `db-analytics` and the ledger peer after the simulation; this module keeps the
+ * ClickHouse and the ledger peer after the simulation; this module keeps the
  * pre-split block so its shape is recognizable field-for-field.
  */
 

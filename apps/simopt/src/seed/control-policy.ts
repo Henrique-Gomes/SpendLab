@@ -3,7 +3,7 @@
  *
  * The pre-split web seed created `pol_corp_spend` / `pv_baseline` together with
  * the dataset, including the baseline version's stored metrics. The split moves
- * policies to `db-control` and the metrics to a *derived* read of `db-analytics`,
+ * policies to `db-control` and the metrics to a *derived* read of ClickHouse,
  * so the baseline cannot be written before the event stream has been drained:
  * storing metrics without rows would fabricate the demo numbers. This command is
  * therefore the last step of initialization, after the ledger seed and the
@@ -35,7 +35,7 @@
  * silently replacing history.
  *
  * The command needs both stores:
- * `CONTROL_DATABASE_URL` (the write) and `ANALYTICS_DATABASE_URL` (the metrics
+ * `CONTROL_DATABASE_URL` (the write) and `CLICKHOUSE_URL` (the metrics
  * source). It never reads `db-ledger`: after the drain the analytics rows are the
  * dataset, and `FeatureMeta.rowCount` is the completeness check.
  */

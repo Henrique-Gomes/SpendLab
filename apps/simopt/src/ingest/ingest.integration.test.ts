@@ -1,26 +1,26 @@
 /**
- * Ingestion consumer against real Postgres 16 stores.
+ * Ingestion consumer against a real ClickHouse store and a real `db-queue`.
  *
- * The suite is skipped unless `ANALYTICS_TEST_DATABASE_URL` points at a
- * disposable `db-analytics` with the analytics migration applied and
- * `QUEUE_TEST_DATABASE_URL` at an empty `db-queue` where pg-boss migrates its own
- * `pgboss` schema:
+ * The suite is skipped unless `CLICKHOUSE_TEST_URL` points at a disposable
+ * ClickHouse database (bootstrapped by the suite) and `QUEUE_TEST_DATABASE_URL`
+ * at an empty `db-queue` where pg-boss migrates its own `pgboss` schema:
  *
- *   ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
- *   ANALYTICS_TEST_DATABASE_URL=postgresql://... QUEUE_TEST_DATABASE_URL=postgresql://... \
- *     npx vitest run apps/simopt/src/ingest
+ *   CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 CLICKHOUSE_TEST_DATABASE=spendlab_test \
+ *   QUEUE_TEST_DATABASE_URL=postgresql://... \
+ *     npx vitest run apps/simopt/src/ingest/ingest.integration.test.ts
  *
  * Jobs are inserted the way the ledger publisher inserts them (one
  * `TransactionCreated` v1 envelope per job, `retryLimit: 0`), so the consumer is
  * exercised through pg-boss itself rather than through a fake. Assertions read
- * the analytics store and the queue with plain `pg` queries instead of through
- * the code under test. Neither URL may point at the sandbox databases: every
- * case truncates both stores.
+ * ClickHouse with `FINAL` — the same view every service read uses — and the queue
+ * with plain `pg` queries. Neither store may be the sandbox: every case truncates
+ * both, and the helper refuses the production database name.
  */
 
 import { PgBoss } from "pg-boss";
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { FEATURE_VERSION } from "@spendlab/domain/features";
 import {
   createIngestionConsumer,
   type BatchOutcome,
@@ -28,14 +28,23 @@ import {
 } from "./consumer.js";
 import { TRANSACTION_CREATED_QUEUE } from "./event.js";
 import type { FeatureRowInput } from "./feature-row.js";
-import { createPrismaFeatureStore, type FeatureStore, type IngestProgress } from "./store.js";
+import { createClickHouseFeatureStore } from "./clickhouse-store.js";
+import type { FeatureStore, IngestProgress } from "./store.js";
+import { createClickHouseAnalyticsReader } from "../sim/clickhouse-analytics.js";
+import type { FeatureRow } from "../sim/types.js";
+import {
+  openTestClickHouse,
+  testClickHouseSettings,
+  testClickHouseUrl,
+  truncateAnalytics,
+  type TestClickHouse,
+} from "../clickhouse/test-support.js";
+import { readIngestWatermark } from "../analytics/dataset.js";
 
-const ANALYTICS_DATABASE_URL = process.env.ANALYTICS_TEST_DATABASE_URL?.trim();
 const QUEUE_DATABASE_URL = process.env.QUEUE_TEST_DATABASE_URL?.trim();
 
 const describeWithStores =
-  ANALYTICS_DATABASE_URL === undefined ||
-  ANALYTICS_DATABASE_URL.length === 0 ||
+  testClickHouseUrl() === undefined ||
   QUEUE_DATABASE_URL === undefined ||
   QUEUE_DATABASE_URL.length === 0
     ? describe.skip
@@ -110,12 +119,13 @@ interface RecordedBatch {
   progress: IngestProgress;
 }
 
-/** The real Prisma store with its ordered batches recorded before the write. */
+/** The real store with its ordered batches recorded before the write. */
 function recordingStore(inner: FeatureStore, batches: RecordedBatch[]): FeatureStore {
   return {
     get configured(): boolean {
       return inner.configured;
     },
+    envVar: inner.envVar,
     async applyBatch(rows: readonly FeatureRowInput[], progress: IngestProgress): Promise<void> {
       batches.push({ transactionIds: rows.map((row) => row.transactionId), progress });
       await inner.applyBatch(rows, progress);
@@ -124,68 +134,10 @@ function recordingStore(inner: FeatureStore, batches: RecordedBatch[]): FeatureS
   };
 }
 
-/**
- * Prisma maps `DateTime` to `TIMESTAMP(3)` **without a time zone** holding UTC
- * wall time, and `pg` would parse such a value in the host's time zone. The
- * timestamp columns are therefore projected to ISO 8601 UTC text in SQL, so the
- * assertions compare instants instead of depending on the test machine's zone.
- */
-const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
-
-interface FeatureRowRecord {
-  transactionId: string;
-  featureVersion: string;
-  /** ISO 8601 UTC, projected by SQL: see `featureRows`. */
-  occurredAt: string;
-  amountCents: number;
-  currency: string;
-  employeeId: string;
-  employeeName: string;
-  departmentId: string;
-  departmentName: string;
-  seniority: string;
-  employeeCountry: string;
-  merchantId: string;
-  merchantName: string;
-  merchantCategory: string;
-  merchantCountry: string;
-  approvedVendor: boolean;
-  hourOfDay: number;
-  dayOfWeek: number;
-  isWeekend: boolean;
-  employeeDailySpendCents: number;
-  employeeMonthlySpendCents: number;
-  departmentMonthlySpendCents: number;
-  employeeCategoryMonthlySpendCents: number;
-  employeeTxnCount24h: number;
-  employeeTxnCount7d: number;
-  employeeMerchantTxnCount30d: number;
-  duplicateCount48h: number;
-  amountZscore: number;
-  isNewMerchant: boolean;
-  countryMismatch: boolean;
-  isStory: boolean;
-  riskOutcome: string;
-  riskType: string;
-  outcomeSource: string;
-  labelMaturedAt: string | null;
-  riskScore: number | null;
-  riskEngineVersion: string | null;
-  riskScoreAsOf: string | null;
-}
-
-interface IngestStateRecord {
-  /** ISO 8601 UTC, projected by SQL: see `ingestState`. */
-  lastProcessedEventAt: string | null;
-  processedEventCount: number;
-  lastEventId: string | null;
-}
-
-describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
-  const analyticsUrl = ANALYTICS_DATABASE_URL as string;
+describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
   const queueUrl = QUEUE_DATABASE_URL as string;
 
-  let analytics: Pool;
+  let ch: TestClickHouse;
   let queue: Pool;
   /** Producer side: inserts jobs the way the ledger publisher does. */
   let producer: PgBoss;
@@ -213,39 +165,27 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     }
   }
 
-  async function featureRows(): Promise<FeatureRowRecord[]> {
-    const { rows } = await analytics.query<FeatureRowRecord>(
-      `SELECT "transactionId", "featureVersion",
-              to_char("occurredAt", ${ISO_UTC}) AS "occurredAt",
-              "amountCents", "currency",
-              "employeeId", "employeeName", "departmentId", "departmentName", "seniority",
-              "employeeCountry",
-              "merchantId", "merchantName", "merchantCategory", "merchantCountry",
-              "approvedVendor",
-              "hourOfDay", "dayOfWeek", "isWeekend",
-              "employeeDailySpendCents", "employeeMonthlySpendCents",
-              "departmentMonthlySpendCents", "employeeCategoryMonthlySpendCents",
-              "employeeTxnCount24h", "employeeTxnCount7d", "employeeMerchantTxnCount30d",
-              "duplicateCount48h",
-              "amountZscore", "isNewMerchant", "countryMismatch", "isStory",
-              "riskOutcome", "riskType", "outcomeSource",
-              to_char("labelMaturedAt", ${ISO_UTC}) AS "labelMaturedAt",
-              "riskScore", "riskEngineVersion",
-              to_char("riskScoreAsOf", ${ISO_UTC}) AS "riskScoreAsOf"
-         FROM "PolicyFeatureRow"
-        ORDER BY "occurredAt", "transactionId"`,
-    );
-    return rows;
+  /** Every logical row, in reference order, read with `FINAL`. */
+  async function featureRows(): Promise<FeatureRow[]> {
+    const reader = createClickHouseAnalyticsReader({ settings: ch.settings });
+    try {
+      const { rows } = await reader.loadFeatureRows();
+      return rows;
+    } finally {
+      await reader.close();
+    }
   }
 
-  async function ingestState(): Promise<IngestStateRecord | undefined> {
-    const { rows } = await analytics.query<IngestStateRecord>(
-      `SELECT to_char("lastProcessedEventAt", ${ISO_UTC}) AS "lastProcessedEventAt",
-              "processedEventCount", "lastEventId"
-         FROM "IngestState"
-        WHERE "id" = 'current'`,
+  /** The row count after `FINAL` (empty stores are not an error here). */
+  async function featureRowCount(): Promise<number> {
+    const [row] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${ch.settings.database}.policy_feature_rows FINAL`,
     );
-    return rows[0];
+    return Number(row?.count ?? 0);
+  }
+
+  async function ingestState() {
+    return readIngestWatermark({ executor: ch.executor, database: ch.settings.database });
   }
 
   async function jobStates(): Promise<string[]> {
@@ -256,18 +196,9 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
   }
 
   beforeAll(async () => {
-    analytics = new Pool({ connectionString: analyticsUrl, max: 2 });
+    ch = await openTestClickHouse();
     queue = new Pool({ connectionString: queueUrl, max: 2 });
-    await Promise.all([analytics.query("SELECT 1"), queue.query("SELECT 1")]);
-
-    const { rows } = await analytics.query<{ table: string | null }>(
-      `SELECT to_regclass('public."PolicyFeatureRow"')::text AS "table"`,
-    );
-    if (rows[0]?.table === null || rows[0]?.table === undefined) {
-      throw new Error(
-        "ANALYTICS_TEST_DATABASE_URL does not have the analytics schema; run `ANALYTICS_DATABASE_URL=<url> npm run db:migrate:analytics` first",
-      );
-    }
+    await queue.query("SELECT 1");
 
     producer = new PgBoss({ connectionString: queueUrl, schema: "pgboss" });
     await producer.start();
@@ -278,7 +209,10 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     });
 
     recorded = [];
-    store = recordingStore(createPrismaFeatureStore({ analyticsDatabaseUrl: analyticsUrl }), recorded);
+    store = recordingStore(
+      createClickHouseFeatureStore({ settings: testClickHouseSettings() }),
+      recorded,
+    );
     consumer = createIngestionConsumer({
       queueDatabaseUrl: queueUrl,
       store,
@@ -289,7 +223,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
 
   beforeEach(async () => {
     recorded.length = 0;
-    await analytics.query('TRUNCATE TABLE "PolicyFeatureRow", "IngestState", "FeatureMeta"');
+    await truncateAnalytics(ch);
     if (await tableExists("pgboss.job")) {
       await queue.query("TRUNCATE TABLE pgboss.job");
     }
@@ -301,8 +235,8 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
   afterAll(async () => {
     await consumer?.stop();
     await store?.close();
+    await ch?.close();
     await producer?.stop({ graceful: false, timeout: 2_000 });
-    await analytics?.end();
     await queue?.end();
   });
 
@@ -321,7 +255,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     expect(recorded.map((batch) => batch.transactionIds)).toEqual([
       ["txn_a", "txn_b", "txn_c", "txn_d"],
     ]);
-    // ... and it really landed in Postgres in that order.
+    // ... and ClickHouse `FINAL` returns them in that order.
     expect((await featureRows()).map((row) => row.transactionId)).toEqual([
       "txn_a",
       "txn_b",
@@ -336,10 +270,11 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
       lastProcessedEventAt: "2025-01-15T12:00:00.000Z",
       processedEventCount: 4,
       lastEventId: "event-txn_d",
+      updatedAt: expect.any(String),
     });
   });
 
-  it("upserts by transactionId, so a duplicate delivery leaves exactly one row", async () => {
+  it("collapses a duplicate delivery to one logical row under FINAL", async () => {
     const duplicate = transactionCreated("txn_dup", {
       eventId: "event-first",
       occurredAt: "2025-02-03T18:05:00.000Z",
@@ -354,7 +289,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     expect(rows[0]).toMatchObject({ transactionId: "txn_dup", amountCents: 18_500 });
     expect((await ingestState())?.processedEventCount).toBe(2);
 
-    // A redelivery in a later micro-batch updates the same row.
+    // A redelivery in a later micro-batch updates the same logical row.
     await publish([{ ...duplicate, eventId: "event-second" }]);
     expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0 });
 
@@ -375,7 +310,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     expect(outcome).toEqual({ received: 2, processed: 1, dropped: 1 });
     expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_ok"]);
     // The dropped event leaves a gap: the watermark counts only applied events.
-    expect(await ingestState()).toEqual({
+    expect(await ingestState()).toMatchObject({
       lastProcessedEventAt: "2025-01-15T12:00:00.000Z",
       processedEventCount: 1,
       lastEventId: "event-txn_ok",
@@ -422,12 +357,12 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     ]);
     expect(await consumer.pollOnce()).toMatchObject({ processed: 1 });
 
-    expect(await ingestState()).toEqual({
+    expect(await ingestState()).toMatchObject({
       lastProcessedEventAt: "2025-01-15T12:00:05.000Z",
       processedEventCount: 2,
       lastEventId: "event-new",
     });
-    expect(await featureRows()).toHaveLength(2);
+    expect(await featureRowCount()).toBe(2);
   });
 
   it("writes every payload field, the UTC time features, and the recomputed features", async () => {
@@ -455,7 +390,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
     const [row] = await featureRows();
     expect(row).toMatchObject({
       transactionId: "txn_rich",
-      featureVersion: "features-v1",
+      featureVersion: FEATURE_VERSION,
       amountCents: 18_500,
       currency: "EUR",
       employeeId: "emp_001",
@@ -494,41 +429,43 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
       amountZscore: 0,
       isNewMerchant: true,
     });
-    expect(row.occurredAt).toBe("2025-02-01T18:30:00.000Z");
-    expect(row.labelMaturedAt).toBe("2025-04-24T18:05:00.000Z");
-    expect(row.riskScoreAsOf).toBe("2025-02-01T18:30:00.000Z");
+    expect(row.occurredAt.toISOString()).toBe("2025-02-01T18:30:00.000Z");
+    expect(row.labelMaturedAt?.toISOString()).toBe("2025-04-24T18:05:00.000Z");
+    expect(row.riskScoreAsOf?.toISOString()).toBe("2025-02-01T18:30:00.000Z");
   });
 
-  it("rolls the payload upsert back when the feature pipeline fails", async () => {
-    // Break the pipeline's last write (`FeatureMeta`) so the recompute fails
-    // after the rows were upserted: the batch transaction must take the payload
-    // upserts and the watermark with it, leaving the batch recoverable and the
-    // watermark where it was (visible lag) instead of a half-applied store.
-    await analytics.query('ALTER TABLE "FeatureMeta" RENAME TO "FeatureMeta_pipeline_off"');
+  it("fails the batch and leaves the watermark behind when the store rejects the insert", async () => {
+    // Move the table away so the batch's first read fails: ClickHouse has no
+    // transactions, so the contract is "the watermark does not move", which is
+    // what keeps the loss visible as lag.
+    await ch.executor.command(
+      `RENAME TABLE ${ch.settings.database}.policy_feature_rows TO ${ch.settings.database}.policy_feature_rows_off`,
+    );
     try {
       await publish([
-        transactionCreated("txn_atomic_a", { occurredAt: "2025-05-01T08:00:00.000Z" }),
-        transactionCreated("txn_atomic_b", { occurredAt: "2025-05-01T09:00:00.000Z" }),
+        transactionCreated("txn_fail_a", { occurredAt: "2025-05-01T08:00:00.000Z" }),
+        transactionCreated("txn_fail_b", { occurredAt: "2025-05-01T09:00:00.000Z" }),
       ]);
 
       await expect(consumer.pollOnce()).rejects.toThrow();
 
-      // Nothing was written: no rows, no watermark.
-      expect(await featureRows()).toHaveLength(0);
-      expect(await ingestState()).toBeUndefined();
       // The jobs are terminal (retryLimit 0) and visible as failed.
       expect(await jobStates()).toEqual(["failed", "failed"]);
+      // No watermark was written: the batch is a gap, not a caught-up pipeline.
+      expect(await ingestState()).toMatchObject({ processedEventCount: 0 });
     } finally {
-      await analytics.query('ALTER TABLE "FeatureMeta_pipeline_off" RENAME TO "FeatureMeta"');
+      await ch.executor.command(
+        `RENAME TABLE ${ch.settings.database}.policy_feature_rows_off TO ${ch.settings.database}.policy_feature_rows`,
+      );
     }
 
     // The store is usable again for the next batch; there is no retry of the
     // failed one (the loss is accepted and the gap stays visible).
     await publish([
-      transactionCreated("txn_atomic_c", { occurredAt: "2025-05-02T08:00:00.000Z" }),
+      transactionCreated("txn_after", { occurredAt: "2025-05-02T08:00:00.000Z" }),
     ]);
     expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0 });
-    expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_atomic_c"]);
+    expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_after"]);
     expect((await ingestState())?.processedEventCount).toBe(1);
   });
 
@@ -558,7 +495,7 @@ describeWithStores("ingestion consumer (Postgres analytics + queue)", () => {
         processed: 0,
         dropped: 0,
       });
-      expect(await featureRows()).toHaveLength(3);
+      expect(await featureRowCount()).toBe(3);
     } finally {
       await smallBatchConsumer.stop();
     }

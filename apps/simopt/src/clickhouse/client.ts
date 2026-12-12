@@ -2,11 +2,13 @@
  * ClickHouse connection, health probe, and the small query seam the bootstrap
  * uses.
  *
- * Phase 1 of `adopt-clickhouse-analytics` adds the store and the client; the
- * consumer and every read still go through the Postgres `db-analytics` adapter
- * until phase 2. This module therefore never runs a policy read or a feature
- * insert: it owns the connection, a connectivity probe for `/health`, and the
- * executor the bootstrap command uses.
+ * The store is the analytics backend since phase 2 of `adopt-clickhouse-analytics`:
+ * the feature store (`src/ingest/clickhouse-store.ts`), every feature read
+ * (`src/sim/clickhouse-analytics.ts`), the pipeline state
+ * (`src/analytics/stats.ts`), and the reset (`src/admin/analytics.ts`) all use
+ * this connection factory. This module owns the connection, the connectivity
+ * probe `/health` reports, the bootstrap's executor, and the query/insert
+ * executor the analytics modules share.
  *
  * The connection is lazy for the same reason the Postgres pools are: a service
  * with a missing or unreachable ClickHouse still boots and answers `/health`,
@@ -26,7 +28,7 @@ export const CLICKHOUSE_STORE_NAME = "clickhouse";
 /** Bound a health probe so a hung store fails fast, like the Postgres probes. */
 export const CLICKHOUSE_PROBE_TIMEOUT_MS = 2_000;
 
-/** Default client request budget; inserts in phase 2 can override per call. */
+/** Default client request budget; a caller may override it per connection. */
 export const CLICKHOUSE_REQUEST_TIMEOUT_MS = 10_000;
 
 /** A bounded connectivity answer, shaped like the Postgres store probes. */

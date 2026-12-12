@@ -1,5 +1,9 @@
 /**
- * The deterministic feature pipeline for `db-analytics` (task 4.4).
+ * The deterministic feature pipeline for the analytics store (tasks 4.4 and 2.1).
+ *
+ * It is unchanged by the ClickHouse swap: the ClickHouse writer calls the same
+ * planner (`src/ingest/clickhouse-store.ts`), so the reference computation — not
+ * the storage engine — decides every computed column.
  *
  * After the consumer has upserted a micro-batch's *payload* columns, this module
  * recomputes every computed feature column of the feature version from the rows
@@ -44,6 +48,7 @@ import {
   computeFeatureRows,
   datasetFingerprint,
   featuresEqual,
+  type ComputedFeatureRow,
   type ComputedFeatures,
   type FeatureComputationInput,
 } from "@spendlab/domain/features";
@@ -91,6 +96,15 @@ export interface FeatureRecomputePlan {
   featureVersion: string;
   /** Rows whose computed columns differ from what is stored. */
   updates: FeatureUpdate[];
+  /**
+   * Every row of the feature version with its reference-computed columns, in
+   * occurrence order.
+   *
+   * The ClickHouse writer (task 2.1) appends this whole set and relies on
+   * `ReplacingMergeTree` + `FINAL` to collapse the copies, so a batch must be
+   * able to name the computed state of every row, not only the changed ones.
+   */
+  computed: ComputedFeatureRow[];
   /** Distinct rows in the feature version after the batch. */
   rowCount: number;
   totalAmountCents: number;
@@ -134,6 +148,7 @@ export function planFeatureRecompute(
   return {
     featureVersion,
     updates,
+    computed,
     rowCount: computed.length,
     totalAmountCents,
     meta: {

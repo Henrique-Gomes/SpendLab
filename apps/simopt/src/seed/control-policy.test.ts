@@ -27,6 +27,7 @@ function makeAnalytics(rows = [makeFeatureRow({ transactionId: "txn_1" })]): Ana
   const meta = makeFeatureMeta({ rowCount: rows.length });
   return {
     configured: true,
+    envVar: "CLICKHOUSE_URL",
     async getFeatureMeta() {
       return meta;
     },

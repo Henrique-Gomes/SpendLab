@@ -1,14 +1,14 @@
 /**
  * `db:seed` entrypoint for the simulator/optimizer service.
  *
- * Wires the real `db-control` writer and `db-analytics` reader into the
+ * Wires the real `db-control` writer and the ClickHouse analytics reader into the
  * deterministic baseline policy seed (`src/seed/control-policy.ts`) and prints
  * the summary. Runs with `tsx` (like the ledger and root seeds) because
  * `@spendlab/domain` ships TypeScript sources rather than a build.
  *
- * Usage, after the ledger seed has been drained into analytics:
+ * Usage, after the ledger seed has been drained into the analytics store:
  *
- *   CONTROL_DATABASE_URL=postgresql://... ANALYTICS_DATABASE_URL=postgresql://... \
+ *   CONTROL_DATABASE_URL=postgresql://... CLICKHOUSE_URL=http://127.0.0.1:8123 \
  *     npm run db:seed:simopt
  *
  * The command is idempotent: a second run verifies the baseline policy, version,
@@ -20,21 +20,23 @@
  * printed to stderr).
  */
 
+import { loadClickHouseSettings } from "../clickhouse/settings.js";
 import { loadConfig } from "../config.js";
 import { createPrismaControlStore } from "../policies/store.js";
-import { createPrismaAnalyticsReader } from "../sim/analytics.js";
+import { createClickHouseAnalyticsReader } from "../sim/clickhouse-analytics.js";
 import { seedBaselinePolicy } from "./control-policy.js";
 
 async function main(): Promise<number> {
   const config = loadConfig();
+  const clickhouse = config.clickhouse ?? loadClickHouseSettings({});
 
   if (config.controlDatabaseUrl === undefined) {
     console.error("CONTROL_DATABASE_URL is not set; the baseline policy lives in db-control");
     return 1;
   }
-  if (config.analyticsDatabaseUrl === undefined) {
+  if (clickhouse.url === undefined) {
     console.error(
-      "ANALYTICS_DATABASE_URL is not set; the baseline metrics are computed from the drained analytics store",
+      "CLICKHOUSE_URL is not set; the baseline metrics are computed from the drained analytics store",
     );
     return 1;
   }
@@ -43,8 +45,8 @@ async function main(): Promise<number> {
     controlDatabaseUrl: config.controlDatabaseUrl,
     logger: { error: (context, message) => console.error(`${message} ${JSON.stringify(context)}`) },
   });
-  const analytics = createPrismaAnalyticsReader({
-    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+  const analytics = createClickHouseAnalyticsReader({
+    settings: clickhouse,
     logger: { error: (context, message) => console.error(`${message} ${JSON.stringify(context)}`) },
   });
 

@@ -30,7 +30,7 @@ describe("simopt server without store URLs", () => {
       expect(body).toMatchObject({ ok: false, service: "simopt", version: "0.1.0" });
       expect(body.stores.map((store) => [store.name, store.envVar, store.ok])).toEqual([
         ["control", "CONTROL_DATABASE_URL", false],
-        ["analytics", "ANALYTICS_DATABASE_URL", false],
+        ["analytics", "CLICKHOUSE_URL", false],
         ["queue", "QUEUE_DATABASE_URL", false],
       ]);
       expect(body.error).toContain("control store unavailable: CONTROL_DATABASE_URL is not set");
@@ -39,7 +39,7 @@ describe("simopt server without store URLs", () => {
     }
   });
 
-  it("does not start an ingestion worker when the queue and analytics URLs are missing", async () => {
+  it("does not start an ingestion worker when the queue URL is missing", async () => {
     const { app, ingestion } = buildService(UNCONFIGURED, { logger: false });
     try {
       const result = await ingestion.start();
@@ -64,11 +64,12 @@ describe("simopt server without store URLs", () => {
       { logger: false },
     );
     try {
-      // No queue is reached: the analytics store is what disables consumption.
+      // No queue is reached: the ClickHouse analytics store is what disables
+      // consumption.
       expect(await ingestion.start()).toEqual({
         started: false,
         reason: "disabled",
-        detail: "ANALYTICS_DATABASE_URL is not set",
+        detail: "CLICKHOUSE_URL is not set",
       });
 
       const response = await app.inject({ method: "GET", url: "/health" });
@@ -93,7 +94,7 @@ describe("simopt server without store URLs", () => {
       expect(response.json()).toEqual({
         error: {
           code: "STORE_UNAVAILABLE",
-          message: "analytics store unavailable: ANALYTICS_DATABASE_URL is not set",
+          message: "analytics store unavailable: CLICKHOUSE_URL is not set",
         },
       });
     } finally {

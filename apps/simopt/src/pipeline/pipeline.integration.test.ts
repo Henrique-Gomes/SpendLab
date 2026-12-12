@@ -2,9 +2,10 @@
  * Pipeline state against real stores (task 4.5 acceptance).
  *
  * The suite drives the real service — real pg-boss producer, real consumer, real
- * `db-control`/`db-analytics`/`db-queue` — and a **mock ledger** that serves the
- * ledger's `GET /health` body with the transaction totals the case needs. That is
- * the split's seam: simopt measures lag over HTTP, never by reading `db-ledger`.
+ * `db-control`, real ClickHouse analytics store, real `db-queue` — and a **mock
+ * ledger** that serves the ledger's `GET /health` body with the transaction
+ * totals the case needs. That is the split's seam: simopt measures lag over
+ * HTTP, never by reading `db-ledger`.
  *
  * Cases:
  *
@@ -20,14 +21,14 @@
  * Runs only when the three disposable stores are configured, and truncates them:
  *
  *   CONTROL_TEST_DATABASE_URL=postgresql://...    # disposable db-control, migrated
- *   ANALYTICS_TEST_DATABASE_URL=postgresql://...  # disposable db-analytics, migrated
  *   QUEUE_TEST_DATABASE_URL=postgresql://...      # disposable db-queue, empty
+ *   CLICKHOUSE_TEST_URL=http://127.0.0.1:8123     # disposable CH database
+ *   CLICKHOUSE_TEST_DATABASE=spendlab_test        # (the helper refuses `spendlab`)
  *
  *   CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
- *   ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
  *   npx vitest run apps/simopt/src/pipeline
  *
- * Never point these at the sandbox databases: the suite truncates all three.
+ * Never point these at the sandbox databases: the suite truncates all of them.
  */
 
 import { createServer, type Server } from "node:http";
@@ -41,23 +42,31 @@ import { TRANSACTION_CREATED_QUEUE } from "../ingest/event.js";
 import type { IngestionConsumer } from "../ingest/consumer.js";
 import { buildService, type SimoptService } from "../server.js";
 import type { SimoptConfig } from "../config.js";
+import {
+  openTestClickHouse,
+  testClickHouseSettings,
+  testClickHouseUrl,
+  truncateAnalytics,
+  type TestClickHouse,
+} from "../clickhouse/test-support.js";
 
 const CONTROL_DATABASE_URL = process.env.CONTROL_TEST_DATABASE_URL?.trim();
-const ANALYTICS_DATABASE_URL = process.env.ANALYTICS_TEST_DATABASE_URL?.trim();
 const QUEUE_DATABASE_URL = process.env.QUEUE_TEST_DATABASE_URL?.trim();
 
 const missingStores =
   CONTROL_DATABASE_URL === undefined ||
   CONTROL_DATABASE_URL.length === 0 ||
-  ANALYTICS_DATABASE_URL === undefined ||
-  ANALYTICS_DATABASE_URL.length === 0 ||
   QUEUE_DATABASE_URL === undefined ||
-  QUEUE_DATABASE_URL.length === 0;
+  QUEUE_DATABASE_URL.length === 0 ||
+  testClickHouseUrl() === undefined;
 
 const describeWithStores = missingStores ? describe.skip : describe;
 
 /** A URL nothing listens on: probing or querying it fails fast. */
 const DEAD_DATABASE_URL = "postgresql://127.0.0.1:1/spendlab_missing";
+
+/** A ClickHouse URL nothing listens on. */
+const DEAD_CLICKHOUSE_URL = "http://127.0.0.1:1";
 
 /** A ledger URL nothing listens on, for the "ledger unknown" cases. */
 const DEAD_LEDGER_URL = "http://127.0.0.1:1";
@@ -165,12 +174,12 @@ async function startLedgerMock(): Promise<LedgerMock> {
   };
 }
 
-describeWithStores("pipeline state (Postgres control + analytics + queue)", () => {
+describeWithStores("pipeline state (Postgres control + ClickHouse + queue)", () => {
   const controlUrl = CONTROL_DATABASE_URL as string;
-  const analyticsUrl = ANALYTICS_DATABASE_URL as string;
   const queueUrl = QUEUE_DATABASE_URL as string;
+  const clickhouseSettings = testClickHouseSettings();
 
-  let analytics: Pool;
+  let ch: TestClickHouse;
   let queue: Pool;
   let control: Pool;
   /** Producer side: inserts jobs exactly the way the ledger publisher does. */
@@ -185,9 +194,9 @@ describeWithStores("pipeline state (Postgres control + analytics + queue)", () =
       host: "127.0.0.1",
       port: 0,
       controlDatabaseUrl: controlUrl,
-      analyticsDatabaseUrl: analyticsUrl,
       queueDatabaseUrl: queueUrl,
       ledgerUrl: ledger.url,
+      clickhouse: clickhouseSettings,
       ...overrides,
     };
   }
@@ -235,20 +244,11 @@ describeWithStores("pipeline state (Postgres control + analytics + queue)", () =
   }
 
   beforeAll(async () => {
-    analytics = new Pool({ connectionString: analyticsUrl, max: 2 });
+    ch = await openTestClickHouse();
     queue = new Pool({ connectionString: queueUrl, max: 2 });
     control = new Pool({ connectionString: controlUrl, max: 2 });
-    await Promise.all([
-      analytics.query("SELECT 1"),
-      queue.query("SELECT 1"),
-      control.query("SELECT 1"),
-    ]);
+    await Promise.all([queue.query("SELECT 1"), control.query("SELECT 1")]);
 
-    if (!(await tableExists(analytics, 'public."PolicyFeatureRow"'))) {
-      throw new Error(
-        "ANALYTICS_TEST_DATABASE_URL does not have the analytics schema; run `ANALYTICS_DATABASE_URL=<url> npm run db:migrate:analytics` first",
-      );
-    }
     if (!(await tableExists(control, 'public."Policy"'))) {
       throw new Error(
         "CONTROL_TEST_DATABASE_URL does not have the control schema; run `CONTROL_DATABASE_URL=<url> npm run db:migrate:control` first",
@@ -269,7 +269,7 @@ describeWithStores("pipeline state (Postgres control + analytics + queue)", () =
   });
 
   beforeEach(async () => {
-    await analytics.query('TRUNCATE TABLE "PolicyFeatureRow", "IngestState", "FeatureMeta"');
+    await truncateAnalytics(ch);
     if (await tableExists(queue, "pgboss.job")) {
       await queue.query("TRUNCATE TABLE pgboss.job");
     }
@@ -286,7 +286,7 @@ describeWithStores("pipeline state (Postgres control + analytics + queue)", () =
     await service?.app.close();
     await producer?.stop({ graceful: false, timeout: 2_000 });
     await ledger?.close();
-    await analytics?.end();
+    await ch?.close();
     await queue?.end();
     await control?.end();
   });
@@ -311,6 +311,7 @@ describeWithStores("pipeline state (Postgres control + analytics + queue)", () =
       ["analytics", true],
       ["queue", true],
     ]);
+    expect(body.clickhouse).toMatchObject({ envVar: "CLICKHOUSE_URL", ok: true });
     expect(body.ingest).toEqual({
       lastProcessedEventAt: null,
       processedEventCount: 0,
@@ -426,14 +427,15 @@ describeWithStores("pipeline state (Postgres control + analytics + queue)", () =
 
   it.each([
     ["control", "CONTROL_DATABASE_URL"],
-    ["analytics", "ANALYTICS_DATABASE_URL"],
+    ["analytics", "CLICKHOUSE_URL"],
     ["queue", "QUEUE_DATABASE_URL"],
   ] as const)("returns 503 when the %s store is unreachable", async (name, envVar) => {
     const broken = buildService(
       config({
         controlDatabaseUrl: name === "control" ? DEAD_DATABASE_URL : controlUrl,
-        analyticsDatabaseUrl: name === "analytics" ? DEAD_DATABASE_URL : analyticsUrl,
         queueDatabaseUrl: name === "queue" ? DEAD_DATABASE_URL : queueUrl,
+        clickhouse:
+          name === "analytics" ? { ...clickhouseSettings, url: DEAD_CLICKHOUSE_URL } : clickhouseSettings,
       }),
       { logger: false },
     );

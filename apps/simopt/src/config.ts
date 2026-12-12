@@ -3,10 +3,11 @@
  *
  * Every value comes from the environment so the same image runs locally and in
  * the target Compose stack. The stores are named explicitly: simopt owns
- * db-control and db-analytics and talks to db-queue for queue operations only.
- * ClickHouse is the target analytics store (`adopt-clickhouse-analytics` phase 1);
- * its settings are optional so a config literal written before the swap still
- * type-checks, and `loadConfig` resolves them from the environment.
+ * db-control and the ClickHouse analytics store, and talks to db-queue for queue
+ * operations only. ClickHouse is the analytics store since phase 2 of
+ * `adopt-clickhouse-analytics`; its settings are optional so a config literal
+ * written before the swap still type-checks, and `loadConfig` resolves them from
+ * the environment.
  */
 
 import { loadClickHouseSettings, type ClickHouseSettings } from "./clickhouse/settings.js";
@@ -43,8 +44,15 @@ export interface SimoptConfig {
   port: number;
   /** db-control connection string; undefined when unset or empty. */
   controlDatabaseUrl: string | undefined;
-  /** db-analytics connection string; undefined when unset or empty. */
-  analyticsDatabaseUrl: string | undefined;
+  /**
+   * The old Postgres analytics connection string.
+   *
+   * @deprecated Since `adopt-clickhouse-analytics` task 2.2 nothing in simopt
+   * reads `db-analytics`: the analytics store is ClickHouse. The field is still
+   * parsed so an existing deployment's environment keeps booting, and Compose
+   * keeps the service until task 3.3 removes it.
+   */
+  analyticsDatabaseUrl?: string | undefined;
   /** db-queue connection string; undefined when unset or empty. */
   queueDatabaseUrl: string | undefined;
   /** Ledger service base URL (`LEDGER_URL`); undefined when unset or empty. */

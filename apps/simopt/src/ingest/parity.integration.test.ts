@@ -1,5 +1,5 @@
 /**
- * Analytics parity with the reference dataset (task 4.4 acceptance).
+ * ClickHouse parity with the reference dataset (task 3.1).
  *
  * The whole pipeline, end to end:
  *
@@ -8,37 +8,37 @@
  *    path) against a disposable `db-ledger` and `db-queue`, which loads the
  *    documented 30,010 transactions and publishes one `TransactionCreated` v1
  *    event per transaction;
- * 2. the real ingestion consumer drains `db-queue` into a disposable
- *    `db-analytics`, so every feature row is produced by the pipeline under
- *    test — nothing is seeded into the analytics store;
- * 3. every persisted feature row is compared field by field with the reference
- *    dataset the ledger seed generated in memory, in the reference order
- *    (`occurredAt`, then `transactionId`). `createdAt` is the only column
- *    skipped: it is a storage timestamp with no reference counterpart.
+ * 2. the real ingestion consumer drains `db-queue` into a disposable ClickHouse
+ *    database (bootstrapped by the suite), so every feature row is produced by
+ *    the pipeline under test — nothing is seeded into the analytics store;
+ * 3. every ClickHouse row read with `FINAL` is compared field by field with the
+ *    reference dataset the ledger seed generated in memory, in the reference
+ *    order (`occurredAt`, then `transactionId`). `created_at` is the only column
+ *    skipped: it is a storage timestamp with no reference counterpart;
+ * 4. the documented count (30,010), fingerprint
+ *    (`63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`), and
+ *    demo metrics (57.9% review / 11.8% bad approvals / 6.1% deny / $212,072)
+ *    are asserted from the same `FINAL` rows, and a duplicate redelivery is
+ *    proven to collapse rather than double the row set.
  *
  * The test fails on any field mismatch, on a missing or extra row, and on the
- * dataset metadata (fingerprint, row count, seed, label as-of). It also
- * recomputes the documented demo metrics from the analytics rows, so a silent
- * feature drift cannot hide behind a matching row count.
+ * dataset metadata (fingerprint, row count, label as-of) derived from ClickHouse.
  *
- * Runs only when all three disposable stores are configured, and truncates them:
+ * Runs only when the stores are configured, and truncates them:
  *
  *   LEDGER_TEST_DATABASE_URL=postgresql://...   # disposable db-ledger, migrated
  *   QUEUE_TEST_DATABASE_URL=postgresql://...    # disposable db-queue, empty
- *   ANALYTICS_TEST_DATABASE_URL=postgresql://... # disposable db-analytics, migrated
+ *   CLICKHOUSE_TEST_URL=http://127.0.0.1:8123   # disposable CH database
+ *   CLICKHOUSE_TEST_DATABASE=spendlab_test      # (the helper refuses `spendlab`)
  *
  *   LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
- *   ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
  *   npx vitest run apps/simopt/src/ingest/parity.integration.test.ts
  *
  * Never point these at the sandbox databases: the suite truncates all three.
- * Run it on its own — it drops the queue's `pgboss` schema, so it cannot share
- * its disposable store pair with the consumer integration suite, which vitest
- * would otherwise run concurrently.
  *
  * The drain uses a 2,000-row batch instead of the consumer's 100-row default.
- * The pipeline recomputes the whole feature version after every micro-batch, so
- * a 100-row drain pays that cost 301 times; the parity result does not depend on
+ * The pipeline recomputes the whole feature version after every micro-batch, so a
+ * 100-row drain pays that cost 301 times; the parity result does not depend on
  * the batch size, because the recompute always starts from the persisted rows.
  */
 
@@ -63,24 +63,46 @@ import {
   generateDataset,
   toIngestRequests,
 } from "../../../ledger/src/seed/dataset.js";
-import { createAnalyticsStatsStore } from "../analytics/stats.js";
-import { createIngestionConsumer, type IngestionConsumer } from "./consumer.js";
-import { createPrismaFeatureStore, type FeatureStore } from "./store.js";
+import { createClickHouseAnalyticsStatsStore } from "../analytics/stats.js";
+import {
+  datasetMetadataFrom,
+  readDatasetAggregate,
+  readIngestWatermark,
+} from "../analytics/dataset.js";
+import {
+  FEATURE_ROW_COLUMNS,
+  qualifiedFeatureTable,
+} from "../clickhouse/ddl.js";
+import {
+  fromClickHouseFeatureRow,
+  type ClickHouseStoredFeatureRow,
+} from "../clickhouse/mapper.js";
+import {
+  createIngestionConsumer,
+  type IngestionConsumer,
+} from "./consumer.js";
+import { createClickHouseFeatureStore } from "./clickhouse-store.js";
+import type { FeatureStore } from "./store.js";
 import { computeLag } from "../pipeline/state.js";
+import {
+  openTestClickHouse,
+  testClickHouseSettings,
+  testClickHouseUrl,
+  truncateAnalytics,
+  type TestClickHouse,
+} from "../clickhouse/test-support.js";
 
 const run = promisify(execFile);
 
 const LEDGER_DATABASE_URL = process.env.LEDGER_TEST_DATABASE_URL?.trim();
 const QUEUE_DATABASE_URL = process.env.QUEUE_TEST_DATABASE_URL?.trim();
-const ANALYTICS_DATABASE_URL = process.env.ANALYTICS_TEST_DATABASE_URL?.trim();
 
 const configured =
   LEDGER_DATABASE_URL !== undefined &&
   LEDGER_DATABASE_URL.length > 0 &&
   QUEUE_DATABASE_URL !== undefined &&
   QUEUE_DATABASE_URL.length > 0 &&
-  ANALYTICS_DATABASE_URL !== undefined &&
-  ANALYTICS_DATABASE_URL.length > 0;
+  testClickHouseUrl() !== undefined;
 
 const describeWithStores = configured ? describe : describe.skip;
 
@@ -97,17 +119,9 @@ const SEED_TIMEOUT_MS = 300_000;
 const PARITY_TIMEOUT_MS = 900_000;
 
 /**
- * Postgres stores `DateTime` as `TIMESTAMP(3)` without a time zone holding UTC
- * wall time, and `pg` would parse such a value in the host's time zone. The
- * timestamps are therefore projected to ISO 8601 UTC text in SQL, so the
- * comparison does not depend on the test machine's zone.
- */
-const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
-
-/**
  * A feature row as both sides can express it: the reference row has no
- * `createdAt`, the row has no `expectedAction`/description (seed-internal), and
- * every timestamp is an ISO 8601 UTC string.
+ * `createdAt`, the stored row has no `expectedAction`/description (seed-internal),
+ * and every timestamp is an ISO 8601 UTC string.
  */
 interface ComparableRow {
   transactionId: string;
@@ -279,31 +293,61 @@ function differences(expected: ComparableRow, received: ComparableRow): string[]
   return found;
 }
 
-interface FeatureMetaRecord {
-  featureVersion: string;
-  fingerprint: string;
-  seed: number;
-  rowCount: number;
-  lastTransactionAt: string | null;
-  labelAsOf: string | null;
-  riskEngineVersion: string | null;
-  calibration: unknown;
+/** The write columns of a stored row, in DDL order (never `created_at`). */
+const STORED_COLUMNS = FEATURE_ROW_COLUMNS.map((column) => column.name).join(",\n       ");
+
+/** Project a stored row into the comparable shape (ISO 8601 timestamps). */
+function toComparable(row: ClickHouseStoredFeatureRow): ComparableRow {
+  const mapped = fromClickHouseFeatureRow(row);
+  return {
+    transactionId: mapped.transactionId,
+    featureVersion: mapped.featureVersion,
+    occurredAt: mapped.occurredAt.toISOString(),
+    amountCents: mapped.amountCents,
+    currency: mapped.currency,
+    employeeId: mapped.employeeId,
+    employeeName: mapped.employeeName,
+    departmentId: mapped.departmentId,
+    departmentName: mapped.departmentName,
+    seniority: mapped.seniority,
+    employeeCountry: mapped.employeeCountry,
+    merchantId: mapped.merchantId,
+    merchantName: mapped.merchantName,
+    merchantCategory: mapped.merchantCategory,
+    merchantCountry: mapped.merchantCountry,
+    approvedVendor: mapped.approvedVendor,
+    hourOfDay: mapped.hourOfDay,
+    dayOfWeek: mapped.dayOfWeek,
+    isWeekend: mapped.isWeekend,
+    employeeDailySpendCents: mapped.employeeDailySpendCents,
+    employeeMonthlySpendCents: mapped.employeeMonthlySpendCents,
+    departmentMonthlySpendCents: mapped.departmentMonthlySpendCents,
+    employeeCategoryMonthlySpendCents: mapped.employeeCategoryMonthlySpendCents,
+    employeeTxnCount24h: mapped.employeeTxnCount24h,
+    employeeTxnCount7d: mapped.employeeTxnCount7d,
+    employeeMerchantTxnCount30d: mapped.employeeMerchantTxnCount30d,
+    duplicateCount48h: mapped.duplicateCount48h,
+    amountZscore: mapped.amountZscore,
+    isNewMerchant: mapped.isNewMerchant,
+    countryMismatch: mapped.countryMismatch,
+    isStory: mapped.isStory,
+    riskOutcome: mapped.riskOutcome,
+    riskType: mapped.riskType,
+    outcomeSource: mapped.outcomeSource,
+    labelMaturedAt: mapped.labelMaturedAt?.toISOString() ?? null,
+    riskScore: mapped.riskScore,
+    riskEngineVersion: mapped.riskEngineVersion,
+    riskScoreAsOf: mapped.riskScoreAsOf?.toISOString() ?? null,
+  };
 }
 
-interface IngestStateRecord {
-  lastProcessedEventAt: string | null;
-  processedEventCount: number;
-  lastEventId: string | null;
-}
-
-describeWithStores("analytics parity with the reference dataset", () => {
+describeWithStores("ClickHouse parity with the reference dataset", () => {
   const ledgerUrl = LEDGER_DATABASE_URL as string;
   const queueUrl = QUEUE_DATABASE_URL as string;
-  const analyticsUrl = ANALYTICS_DATABASE_URL as string;
 
+  let ch: TestClickHouse;
   let ledger: Pool;
   let queue: Pool;
-  let analytics: Pool;
   let store: FeatureStore;
   let consumer: IngestionConsumer;
   let seedSummary: { fingerprint?: string; eventsPublished?: number } | undefined;
@@ -317,8 +361,7 @@ describeWithStores("analytics parity with the reference dataset", () => {
   }
 
   async function truncateAll(): Promise<void> {
-    // Analytics: the store under test starts empty.
-    await analytics.query('TRUNCATE TABLE "PolicyFeatureRow", "IngestState", "FeatureMeta"');
+    await truncateAnalytics(ch);
     // Ledger: children before parents, no CASCADE.
     await ledger.query(
       'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
@@ -377,7 +420,7 @@ describeWithStores("analytics parity with the reference dataset", () => {
     let processed = 0;
     let dropped = 0;
     for (let poll = 0; poll < MAX_POLLS; poll++) {
-      const outcome = await consumer.pollOnce();
+      const outcome = await consumer.pollOnce(DRAIN_BATCH_SIZE);
       if (outcome.received === 0) {
         return { processed, dropped, polls: poll };
       }
@@ -387,73 +430,43 @@ describeWithStores("analytics parity with the reference dataset", () => {
     throw new Error(`the drain did not finish within ${MAX_POLLS} polls`);
   }
 
+  /** Every row of the store read with `FINAL`, exactly as the service reads it. */
   async function featureRows(): Promise<ComparableRow[]> {
-    const { rows } = await analytics.query<ComparableRow>(
-      `SELECT "transactionId", "featureVersion",
-              to_char("occurredAt", ${ISO_UTC}) AS "occurredAt",
-              "amountCents", "currency",
-              "employeeId", "employeeName", "departmentId", "departmentName", "seniority",
-              "employeeCountry",
-              "merchantId", "merchantName", "merchantCategory", "merchantCountry",
-              "approvedVendor",
-              "hourOfDay", "dayOfWeek", "isWeekend",
-              "employeeDailySpendCents", "employeeMonthlySpendCents",
-              "departmentMonthlySpendCents", "employeeCategoryMonthlySpendCents",
-              "employeeTxnCount24h", "employeeTxnCount7d", "employeeMerchantTxnCount30d",
-              "duplicateCount48h",
-              "amountZscore", "isNewMerchant", "countryMismatch", "isStory",
-              "riskOutcome", "riskType", "outcomeSource",
-              to_char("labelMaturedAt", ${ISO_UTC}) AS "labelMaturedAt",
-              "riskScore", "riskEngineVersion",
-              to_char("riskScoreAsOf", ${ISO_UTC}) AS "riskScoreAsOf"
-         FROM "PolicyFeatureRow"`,
+    const rows = await ch.executor.query<ClickHouseStoredFeatureRow>(
+      `SELECT ${STORED_COLUMNS}
+         FROM ${qualifiedFeatureTable(ch.settings.database)} FINAL`,
     );
-    return rows;
+    return rows.map(toComparable);
   }
 
-  async function featureMeta(): Promise<FeatureMetaRecord | undefined> {
-    const { rows } = await analytics.query<FeatureMetaRecord>(
-      `SELECT "featureVersion", "fingerprint", "seed", "rowCount",
-              to_char("lastTransactionAt", ${ISO_UTC}) AS "lastTransactionAt",
-              to_char("labelAsOf", ${ISO_UTC}) AS "labelAsOf",
-              "riskEngineVersion", "calibration"
-         FROM "FeatureMeta"
-        WHERE "id" = 'current'`,
+  /** The physical row count with and without `FINAL`. */
+  async function counts(): Promise<{ raw: number; final: number }> {
+    const table = qualifiedFeatureTable(ch.settings.database);
+    const [raw] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${table}`,
     );
-    return rows[0];
-  }
-
-  async function ingestState(): Promise<IngestStateRecord | undefined> {
-    const { rows } = await analytics.query<IngestStateRecord>(
-      `SELECT to_char("lastProcessedEventAt", ${ISO_UTC}) AS "lastProcessedEventAt",
-              "processedEventCount", "lastEventId"
-         FROM "IngestState"
-        WHERE "id" = 'current'`,
+    const [fused] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${table} FINAL`,
     );
-    return rows[0];
+    return { raw: Number(raw?.count ?? 0), final: Number(fused?.count ?? 0) };
   }
 
   beforeAll(async () => {
+    ch = await openTestClickHouse();
     ledger = new Pool({ connectionString: ledgerUrl, max: 2 });
     queue = new Pool({ connectionString: queueUrl, max: 2 });
-    analytics = new Pool({ connectionString: analyticsUrl, max: 2 });
-    await Promise.all([ledger.query("SELECT 1"), queue.query("SELECT 1"), analytics.query("SELECT 1")]);
+    await Promise.all([ledger.query("SELECT 1"), queue.query("SELECT 1")]);
 
     if (!(await tableExists(ledger, 'public."Transaction"'))) {
       throw new Error(
         "LEDGER_TEST_DATABASE_URL does not have the ledger schema; run `LEDGER_DATABASE_URL=<url> npm run db:migrate:ledger` first",
       );
     }
-    if (!(await tableExists(analytics, 'public."PolicyFeatureRow"'))) {
-      throw new Error(
-        "ANALYTICS_TEST_DATABASE_URL does not have the analytics schema; run `ANALYTICS_DATABASE_URL=<url> npm run db:migrate:analytics` first",
-      );
-    }
 
     await truncateAll();
     await seedLedger();
 
-    store = createPrismaFeatureStore({ analyticsDatabaseUrl: analyticsUrl });
+    store = createClickHouseFeatureStore({ settings: testClickHouseSettings() });
     consumer = createIngestionConsumer({
       queueDatabaseUrl: queueUrl,
       store,
@@ -465,11 +478,12 @@ describeWithStores("analytics parity with the reference dataset", () => {
   afterAll(async () => {
     await consumer?.stop();
     await store?.close();
-    await Promise.all([ledger?.end(), queue?.end(), analytics?.end()]);
+    await ch?.close();
+    await Promise.all([ledger?.end(), queue?.end()]);
   });
 
   it(
-    "drains the seeded event stream into feature rows identical to the reference",
+    "drains the seeded event stream into ClickHouse rows identical to the reference",
     async () => {
       const outcome = await drain();
 
@@ -479,13 +493,16 @@ describeWithStores("analytics parity with the reference dataset", () => {
       expect(outcome.dropped).toBe(0);
       expect(seedSummary?.eventsPublished).toBe(EXPECTED_TRANSACTIONS);
 
-      // 30,010 distinct rows, one per transaction, none missing or duplicated.
-      const { rows: counts } = await analytics.query<{ rows: string; distinct: string }>(
-        `SELECT count(*)::text AS rows, count(DISTINCT "transactionId")::text AS distinct
-           FROM "PolicyFeatureRow"`,
-      );
-      expect(Number(counts[0]?.rows)).toBe(EXPECTED_TRANSACTIONS);
-      expect(Number(counts[0]?.distinct)).toBe(EXPECTED_TRANSACTIONS);
+      // The writer appends the whole recomputed set per micro-batch, so the
+      // physical table holds many copies; `FINAL` is what makes it a dataset.
+      const physical = await counts();
+      expect(physical.raw).toBeGreaterThanOrEqual(EXPECTED_TRANSACTIONS);
+      expect(physical.final).toBe(EXPECTED_TRANSACTIONS);
+
+      const { rows: distinct } = { rows: await ch.executor.query<{ count: number | string }>(
+        `SELECT uniqExact(transaction_id) AS count FROM ${qualifiedFeatureTable(ch.settings.database)} FINAL`,
+      ) };
+      expect(Number(distinct[0]?.count)).toBe(EXPECTED_TRANSACTIONS);
 
       const expected = referenceRows().sort(compareByOccurrence);
       const received = (await featureRows()).sort(compareByOccurrence);
@@ -523,11 +540,14 @@ describeWithStores("analytics parity with the reference dataset", () => {
         samples: [],
       });
 
-      // Dataset metadata derived from the analytics rows: the ledger's
+      // Dataset metadata derived from the ClickHouse rows: the ledger's
       // deterministic fingerprint and the documented identity.
-      const meta = await featureMeta();
-      expect(meta).toBeDefined();
-      expect(meta).toMatchObject({
+      const aggregate = await readDatasetAggregate({
+        executor: ch.executor,
+        database: ch.settings.database,
+      });
+      const metadata = datasetMetadataFrom(aggregate);
+      expect(metadata).toMatchObject({
         featureVersion: FEATURE_VERSION,
         fingerprint: REFERENCE_FINGERPRINT,
         seed: DATASET_SEED,
@@ -535,8 +555,6 @@ describeWithStores("analytics parity with the reference dataset", () => {
         lastTransactionAt: "2025-11-30T23:56:00.000Z",
         labelAsOf: "2026-02-28T23:59:59.999Z",
         riskEngineVersion: "risk-engine-sim@1",
-        // Calibration needs the policy configuration, so the feature pipeline
-        // deliberately does not record it.
         calibration: null,
       });
 
@@ -555,15 +573,20 @@ describeWithStores("analytics parity with the reference dataset", () => {
       ).toBe(REFERENCE_FINGERPRINT);
 
       // Watermark: every published event was consumed.
-      const state = await ingestState();
-      expect(state).toMatchObject({ processedEventCount: EXPECTED_TRANSACTIONS });
-      expect(state?.lastEventId).not.toBeNull();
-      expect(state?.lastProcessedEventAt).not.toBeNull();
+      const state = await readIngestWatermark({
+        executor: ch.executor,
+        database: ch.settings.database,
+      });
+      expect(state.processedEventCount).toBe(EXPECTED_TRANSACTIONS);
+      expect(state.lastEventId).not.toBeNull();
+      expect(state.lastProcessedEventAt).not.toBeNull();
 
-      // Pipeline state (task 4.5): the reader health and the data summary use
+      // Pipeline state (task 2.3): the reader health and the data summary use
       // reports the same caught-up store, and lag — ledger transactions minus
       // analytics feature rows — is zero after the parity drain.
-      const stats = createAnalyticsStatsStore({ analyticsDatabaseUrl: analyticsUrl });
+      const stats = createClickHouseAnalyticsStatsStore({
+        settings: testClickHouseSettings(),
+      });
       try {
         const pipeline = await stats.read();
         expect(pipeline.featureRows).toBe(EXPECTED_TRANSACTIONS);
@@ -588,7 +611,7 @@ describeWithStores("analytics parity with the reference dataset", () => {
         await stats.close();
       }
 
-      // The documented demo metrics, recomputed from the analytics rows with the
+      // The documented demo metrics, recomputed from the ClickHouse rows with the
       // default policy: a feature drift that kept the row count intact would
       // still move these.
       const scored = received.map((row) => ({
@@ -605,7 +628,7 @@ describeWithStores("analytics parity with the reference dataset", () => {
 
       // A second drain has nothing left to do: the queue is empty, so the
       // pipeline cannot rewrite a settled store.
-      await expect(consumer.pollOnce()).resolves.toEqual({
+      await expect(consumer.pollOnce(DRAIN_BATCH_SIZE)).resolves.toEqual({
         received: 0,
         processed: 0,
         dropped: 0,
@@ -617,4 +640,114 @@ describeWithStores("analytics parity with the reference dataset", () => {
     },
     PARITY_TIMEOUT_MS,
   );
+
+  it(
+    "collapses a full redelivery: the same events again leave one row each and the reference values",
+    async () => {
+      // Re-apply a slice of the same event stream. The store appends the
+      // recomputed set again, so only `FINAL` can keep the dataset at 30,010.
+      const reference = referenceRows();
+      const sample = reference.slice(0, 100);
+      const events = sample.map((row) => ({
+        eventType: "TransactionCreated",
+        schemaVersion: 1,
+        eventId: `event-redeliver-${row.transactionId}`,
+        publishedAt: "2025-01-15T12:00:00.000Z",
+        transaction: {
+          id: row.transactionId,
+          occurredAt: row.occurredAt,
+          amountCents: row.amountCents,
+          currency: row.currency,
+          description: "Redelivery",
+          isStory: row.isStory,
+          employee: {
+            id: row.employeeId,
+            name: row.employeeName,
+            departmentId: row.departmentId,
+            departmentName: row.departmentName,
+            seniority: row.seniority,
+            country: row.employeeCountry,
+          },
+          merchant: {
+            id: row.merchantId,
+            name: row.merchantName,
+            category: row.merchantCategory,
+            country: row.merchantCountry,
+            approvedVendor: row.approvedVendor,
+          },
+          riskOutcome: row.riskOutcome,
+          riskType: row.riskType,
+          outcomeSource: row.outcomeSource,
+          labelMaturedAt: row.labelMaturedAt,
+          riskScore: row.riskScore,
+          riskEngineVersion: row.riskEngineVersion,
+          riskScoreAsOf: row.riskScoreAsOf,
+        },
+      }));
+
+      await producerPublish(queueUrl, events);
+      const outcome = await drain();
+      expect(outcome.processed).toBe(sample.length);
+      expect(outcome.dropped).toBe(0);
+
+      const counts = await (async () => {
+        const table = qualifiedFeatureTable(ch.settings.database);
+        const [raw] = await ch.executor.query<{ count: number | string }>(
+          `SELECT count() AS count FROM ${table}`,
+        );
+        const [fused] = await ch.executor.query<{ count: number | string }>(
+          `SELECT count() AS count FROM ${table} FINAL`,
+        );
+        return { raw: Number(raw?.count ?? 0), final: Number(fused?.count ?? 0) };
+      })();
+      // The redelivery appended rows again (payload columns of the sample) but
+      // the logical dataset did not grow: `FINAL` still returns one row per
+      // transaction. The raw count may already have been merged down to the
+      // same value, so only the ordering between the two counts is asserted.
+      expect(counts.raw).toBeGreaterThanOrEqual(counts.final);
+      expect(counts.final).toBe(EXPECTED_TRANSACTIONS);
+
+      const received = (await featureRows()).sort(compareByOccurrence);
+      const expected = referenceRows().sort(compareByOccurrence);
+      // Compare the whole set as one JSON document: a field drift anywhere in
+      // 30,010 rows fails without printing 30,010 object diffs.
+      expect(JSON.stringify(received)).toBe(JSON.stringify(expected));
+
+      // The applied-event counter counts events, so it grew by the redelivery
+      // while the feature-row count did not.
+      const state = await readIngestWatermark({
+        executor: ch.executor,
+        database: ch.settings.database,
+      });
+      expect(state.processedEventCount).toBe(EXPECTED_TRANSACTIONS + sample.length);
+    },
+    PARITY_TIMEOUT_MS,
+  );
 });
+
+/** Publish envelopes with pg-boss, exactly like the ledger publisher. */
+async function producerPublish(
+  queueUrl: string,
+  events: readonly Record<string, unknown>[],
+): Promise<void> {
+  const { PgBoss } = await import("pg-boss");
+  const producer = new PgBoss({ connectionString: queueUrl, schema: "pgboss" });
+  try {
+    await producer.start();
+    await producer.createQueue("transaction-created", {
+      retryLimit: 0,
+      retryDelay: 0,
+      retryBackoff: false,
+    });
+    const ids = await producer.insert(
+      "transaction-created",
+      events.map((envelope) => ({ retryLimit: 0, data: envelope as object })),
+      { returnId: true },
+    );
+    if (ids === null || ids.length !== events.length) {
+      throw new Error("the queue did not accept every redelivery job");
+    }
+  } finally {
+    await producer.stop({ graceful: false, timeout: 2_000 });
+  }
+}

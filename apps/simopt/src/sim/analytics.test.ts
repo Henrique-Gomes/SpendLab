@@ -4,13 +4,13 @@
  * `occurredAt` is not unique in the seeded dataset (1,542 timestamps carry more
  * than one transaction), so the analytics read must break ties itself. These
  * cases pin the contract: the order the replay walks the rows in is a property of
- * the rows, not of the physical order Postgres happened to return them in — a
+ * the rows, not of the physical order ClickHouse happened to return them in — a
  * reseed rewrites the table, and before this tiebreak the decision array changed
  * positions between two otherwise identical replays.
  */
 
 import { describe, expect, it } from "vitest";
-import { orderFeatureRows } from "./analytics.js";
+import { orderFeatureRows } from "./clickhouse-analytics.js";
 
 /** The smallest thing the order cares about; a full feature row also satisfies it. */
 interface Row {

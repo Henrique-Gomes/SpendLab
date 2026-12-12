@@ -38,6 +38,7 @@ import {
   errorBody,
   validationError,
 } from "../http/errors.js";
+import { CLICKHOUSE_URL_VAR } from "../clickhouse/settings.js";
 import type { PolicyService } from "./service.js";
 
 /** List route. */
@@ -127,7 +128,7 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
       return unavailable(reply, "control", "CONTROL_DATABASE_URL");
     }
     if (!deps.policies.analyticsConfigured) {
-      return unavailable(reply, "analytics", "ANALYTICS_DATABASE_URL");
+      return unavailable(reply, "analytics", CLICKHOUSE_URL_VAR);
     }
 
     const parsed = createVersionSchema.safeParse(request.body);

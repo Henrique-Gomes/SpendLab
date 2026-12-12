@@ -1,22 +1,25 @@
 /**
- * `GET /health` for the simulator/optimizer service (task 4.5).
+ * `GET /health` for the simulator/optimizer service (tasks 4.5 and 2.3).
  *
  * The endpoint answers one question — can this service do its job, and how far
  * behind is its analytics store — so it probes its three stores and, when they
  * answer, reports the pipeline state:
  *
  * - `db-control` (`CONTROL_DATABASE_URL`): a `SELECT 1` probe;
- * - `db-analytics` (`ANALYTICS_DATABASE_URL`): a `SELECT 1` probe plus the
- *   `FeatureMeta` dataset metadata, the `IngestState` watermark, the feature-row
- *   count, and the analytics transaction totals;
+ * - **ClickHouse** (`CLICKHOUSE_URL`): the analytics store since
+ *   `adopt-clickhouse-analytics` phase 2. The probe is a `SELECT 1` through the
+ *   client; the state it reports is derived from `policy_feature_rows FINAL` and
+ *   `ingest_state FINAL` (feature-row count, dataset metadata/fingerprint,
+ *   ingest watermark, totals);
  * - `db-queue` (`QUEUE_DATABASE_URL`): a `SELECT 1` probe against the pg-boss
  *   transport simopt consumes from.
  *
  * A store that is not configured is *down*, never "healthy": without
- * `CONTROL_DATABASE_URL` or `ANALYTICS_DATABASE_URL` the service cannot serve a
- * policy request, and without `QUEUE_DATABASE_URL` it cannot ingest a single
- * event. Reporting 200 there would hide exactly the failure this endpoint
- * exists to surface.
+ * `CONTROL_DATABASE_URL` or `CLICKHOUSE_URL` the service cannot serve a policy
+ * request, and without `QUEUE_DATABASE_URL` it cannot ingest a single event.
+ * Reporting 200 there would hide exactly the failure this endpoint exists to
+ * surface. The `analytics` field names the analytics store; `clickhouse` carries
+ * the same probe's detail, so an operator sees which backend answered.
  *
  * The ledger is a **peer**, not one of simopt's stores. Its totals are read over
  * HTTP (`LEDGER_URL`) to compute lag; an unset or unreachable ledger reports
@@ -25,16 +28,10 @@
  * `src/pipeline/state.ts` for the lag definition and
  * `src/ledger/client.ts` for the client contract.
  *
- * ClickHouse (`CLICKHOUSE_URL`) is probed too, and its detail is reported as
- * `clickhouse`. In `adopt-clickhouse-analytics` phase 1 the store is initialized
- * and visible but not yet on a read or write path — `db-analytics` Postgres is
- * still authoritative — so a failed ClickHouse probe is reported **without**
- * turning the service unhealthy. Phase 2 makes it a required store.
- *
  * Status contract:
- * - 200 `{ ok: true, control, analytics, queue, clickhouse?, stores, dataset,
+ * - 200 `{ ok: true, control, analytics, queue, clickhouse, stores, dataset,
  *   ingest, featureRows, ledger, lag }`
- * - 503 `{ ok: false, control, analytics, queue, clickhouse?, error, stores }`
+ * - 503 `{ ok: false, control, analytics, queue, clickhouse, error, stores }`
  *   when one of simopt's required stores is unset or unreachable, or when the
  *   analytics reads fail after the probe passed.
  *
@@ -67,23 +64,23 @@ export interface HealthBody {
   version: string;
   /** `db-control` connectivity. */
   control: StoreHealth;
-  /** `db-analytics` connectivity. */
+  /** Analytics-store (ClickHouse) connectivity. */
   analytics: StoreHealth;
   /** `db-queue` connectivity. */
   queue: StoreHealth;
-  /** Per-store detail, in probe order: control, analytics, queue. */
+  /** Per-store detail, in probe order: control, analytics (ClickHouse), queue. */
   stores: StoreStatus[];
   /**
-   * ClickHouse connectivity detail, present when `CLICKHOUSE_URL` is configured.
-   * Advisory in this phase: it never decides the status code because no read or
-   * write uses the store yet.
+   * The analytics store's probe detail. Present on every response: the backend
+   * is ClickHouse since the store swap, and its visibility is part of the
+   * contract (`clickhouse-analytics`: "Health reports ClickHouse").
    */
   clickhouse?: StoreStatus;
-  /** `FeatureMeta`; `null` until the first batch is applied. Present on a 200. */
+  /** Dataset metadata; `null` until the first batch is applied. Present on a 200. */
   dataset?: DatasetMetadata | null;
-  /** `IngestState` watermark and counters. Present on a 200. */
+  /** Ingest watermark and counters. Present on a 200. */
   ingest?: IngestWatermark;
-  /** Rows in `PolicyFeatureRow`. Present on a 200. */
+  /** Rows in `policy_feature_rows` after `FINAL`. Present on a 200. */
   featureRows?: number;
   /** Ledger totals, or the reason they are unknown. Present on a 200. */
   ledger?: LedgerBody;
@@ -97,14 +94,8 @@ export interface HealthRouteDeps {
   /** Service identity reported in every body. */
   service: string;
   version: string;
-  /** The stores to probe: control, analytics, queue. */
+  /** The stores to probe: control, analytics (ClickHouse), queue. */
   stores: readonly Store[];
-  /**
-   * Optional ClickHouse probe, registered when `CLICKHOUSE_URL` is set. It is
-   * reported but does not gate the response while phase 1 keeps db-analytics
-   * authoritative.
-   */
-  clickhouse?: Store;
   /** Analytics totals and watermark reader, used only when every probe passed. */
   stats: { read(): Promise<AnalyticsStats> };
   /** Ledger totals client; never throws and never fails the endpoint. */
@@ -135,13 +126,9 @@ async function settleStats(
  */
 export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps): void {
   app.get("/health", async (_request, reply) => {
-    // ClickHouse is probed beside the required stores but is advisory in this
-    // phase: its result is reported, never added to `failed`.
-    const [statuses, clickhouse] = await Promise.all([
-      Promise.all(deps.stores.map((store) => store.check())),
-      deps.clickhouse?.check(),
-    ]);
-    const clickhouseField = clickhouse === undefined ? {} : { clickhouse };
+    const statuses = await Promise.all(deps.stores.map((store) => store.check()));
+    const analyticsStatus = statuses.find((status) => status.name === ANALYTICS_STORE_NAME);
+    const clickhouseField = analyticsStatus === undefined ? {} : { clickhouse: analyticsStatus };
     const failed = statuses.filter((status) => !status.ok);
 
     if (failed.length > 0) {

@@ -1,17 +1,18 @@
 /**
  * Analytics-store read types for simulation, evaluation, and optimization.
  *
- * The service reads `PolicyFeatureRow` and `FeatureMeta` from `db-analytics` and
- * nothing else: policies come from `db-control` (`src/policies/`), the ledger is
- * a peer read over HTTP for lag, and no reader here joins a ledger table. That is
- * why these types are self-contained instead of reusing the generated Prisma
- * model in public signatures: the routes and the pure helpers must be testable
- * without a generated client, a database, or a Prisma engine.
+ * The service reads `PolicyFeatureRow` from ClickHouse and nothing else:
+ * policies come from `db-control` (`src/policies/`), the ledger is a peer read
+ * over HTTP for lag, and no reader here joins a ledger table. That is why these
+ * types are self-contained instead of reusing a generated client model in public
+ * signatures: the routes and the pure helpers must be testable without a
+ * generated Prisma client or a database.
  *
- * `riskScore`, `labelMaturedAt`, and `riskScoreAsOf` are nullable in the analytics
- * schema (the `TransactionCreated` v1 payload may omit them), unlike the
- * pre-split feature row. The response builders preserve the pre-split JSON shape
- * by falling back as documented in `src/sim/view.ts` and `src/sim/labels.ts`.
+ * `riskScore`, `labelMaturedAt`, and `riskScoreAsOf` are nullable in the
+ * ClickHouse table (the `TransactionCreated` v1 payload may omit them), unlike
+ * the pre-split feature row. The response builders preserve the pre-split JSON
+ * shape by falling back as documented in `src/sim/view.ts` and
+ * `src/sim/labels.ts`.
  */
 
 /** One live `PolicyFeatureRow` (the analytics store's own copy of a transaction). */
@@ -54,14 +55,15 @@ export interface FeatureRow {
   riskScore: number | null;
   riskEngineVersion: string | null;
   riskScoreAsOf: Date | null;
+  /** Store-managed write time (`created_at`). */
   createdAt: Date;
 }
 
 /**
- * The analytics-side dataset identity (`FeatureMeta`, id `current`).
+ * The analytics-side dataset identity, derived from the ClickHouse rows.
  *
  * `lastTransactionAt` is the `asOf` default and the upper bound of a simulation;
- * `labelAsOf` is the label date the pipeline stamped (the seed's
+ * `labelAsOf` is the dataset contract's label date (the seed's
  * `2026-02-28T23:59:59.999Z`), and it is the default label date of simulation and
  * optimization.
  */
@@ -95,15 +97,18 @@ export interface FeatureRowQuery {
  * metrics use.
  *
  * `getFeatureMeta` and `loadFeatureRows` reject with `DATASET_NOT_SEEDED` when
- * the analytics store has no `FeatureMeta.current` row, exactly as the pre-split
+ * the analytics store holds no feature rows, exactly as the pre-split
  * `lib/sim/simulate.ts` did; the routes map that to `422 DATASET_NOT_SEEDED`.
+ * Every implementation reads ClickHouse with `FINAL`.
  */
 export interface AnalyticsReader {
-  /** False when `ANALYTICS_DATABASE_URL` is unset; routes answer 503. */
+  /** False when `CLICKHOUSE_URL` is unset; routes answer 503. */
   readonly configured: boolean;
-  /** `FeatureMeta`; rejects `DATASET_NOT_SEEDED` instead of returning `null`. */
+  /** Environment variable that configures the store (`CLICKHOUSE_URL`). */
+  readonly envVar: string;
+  /** Dataset metadata; rejects `DATASET_NOT_SEEDED` instead of returning `null`. */
   getFeatureMeta(): Promise<FeatureMetaRow>;
-  /** `FeatureMeta`, or `null` when nothing has been ingested (evaluation). */
+  /** Dataset metadata, or `null` when nothing has been ingested (evaluation). */
   findFeatureMeta(): Promise<FeatureMetaRow | null>;
   /** Dataset metadata plus the rows inside the cutoff, occurrence order. */
   loadFeatureRows(options?: FeatureRowQuery): Promise<FeatureRowsResult>;

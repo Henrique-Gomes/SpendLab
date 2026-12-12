@@ -8,7 +8,8 @@
  *    disposable `db-ledger` and publishes one `TransactionCreated` event each into
  *    a disposable `db-queue`;
  * 2. the **real simopt ingestion consumer** drains that queue into a disposable
- *    `db-analytics`, so every feature row and label is produced by the pipeline;
+ *    ClickHouse database, so every feature row and label is produced by the
+ *    pipeline and read with `FINAL`;
  * 3. the **real baseline seed command** (`npm run db:seed:simopt`, run as a
  *    subprocess) creates `pol_corp_spend` / `pv_baseline` in a disposable
  *    `db-control` with metrics computed from the drained rows;
@@ -27,16 +28,17 @@
  *
  *   LEDGER_TEST_DATABASE_URL=postgresql://...     # disposable db-ledger, migrated
  *   CONTROL_TEST_DATABASE_URL=postgresql://...    # disposable db-control, migrated
- *   ANALYTICS_TEST_DATABASE_URL=postgresql://...  # disposable db-analytics, migrated
  *   QUEUE_TEST_DATABASE_URL=postgresql://...      # disposable db-queue, empty
+ *   CLICKHOUSE_TEST_URL=http://127.0.0.1:8123     # disposable CH database
+ *   CLICKHOUSE_TEST_DATABASE=spendlab_test        # (the helper refuses `spendlab`)
  *
  *   LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
  *   CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
- *   ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
  *   LEDGER_TEST_DATABASE_URL=postgresql://... \
  *     CONTROL_TEST_DATABASE_URL=postgresql://... \
- *     ANALYTICS_TEST_DATABASE_URL=postgresql://... \
  *     QUEUE_TEST_DATABASE_URL=postgresql://... \
+ *     CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 \
+ *     CLICKHOUSE_TEST_DATABASE=spendlab_test \
  *     npx vitest run apps/simopt/src/api.integration.test.ts
  *
  * Never point these at the sandbox databases: the suite truncates all four.
@@ -56,6 +58,14 @@ import { defaultPolicyConfig, type PolicyConfig } from "@spendlab/domain/policy"
 import { hashConfig } from "@spendlab/domain/hash";
 import { REFERENCE_FINGERPRINT } from "@spendlab/domain/features";
 import { STORY_ROW_LIMIT } from "./analytics/stats.js";
+import { datasetMetadataFrom, readDatasetAggregate } from "./analytics/dataset.js";
+import {
+  openTestClickHouse,
+  testClickHouseSettings,
+  testClickHouseUrl,
+  truncateAnalytics,
+  type TestClickHouse,
+} from "./clickhouse/test-support.js";
 import type { DataSummaryBody } from "./data/routes.js";
 import type { ErrorEnvelope } from "./http/errors.js";
 import type { HealthBody } from "./health/routes.js";
@@ -69,7 +79,6 @@ const run = promisify(execFile);
 
 const LEDGER_DATABASE_URL = process.env.LEDGER_TEST_DATABASE_URL?.trim();
 const CONTROL_DATABASE_URL = process.env.CONTROL_TEST_DATABASE_URL?.trim();
-const ANALYTICS_DATABASE_URL = process.env.ANALYTICS_TEST_DATABASE_URL?.trim();
 const QUEUE_DATABASE_URL = process.env.QUEUE_TEST_DATABASE_URL?.trim();
 
 const missingStores =
@@ -77,10 +86,9 @@ const missingStores =
   LEDGER_DATABASE_URL.length === 0 ||
   CONTROL_DATABASE_URL === undefined ||
   CONTROL_DATABASE_URL.length === 0 ||
-  ANALYTICS_DATABASE_URL === undefined ||
-  ANALYTICS_DATABASE_URL.length === 0 ||
   QUEUE_DATABASE_URL === undefined ||
-  QUEUE_DATABASE_URL.length === 0;
+  QUEUE_DATABASE_URL.length === 0 ||
+  testClickHouseUrl() === undefined;
 
 const describeWithStores = missingStores ? describe.skip : describe;
 
@@ -148,12 +156,12 @@ const TIGHTER_CONFIG: PolicyConfig = {
 describeWithStores("simopt API against disposable stores", () => {
   const ledgerUrl = LEDGER_DATABASE_URL as string;
   const controlUrl = CONTROL_DATABASE_URL as string;
-  const analyticsUrl = ANALYTICS_DATABASE_URL as string;
   const queueUrl = QUEUE_DATABASE_URL as string;
+  const clickhouseSettings = testClickHouseSettings();
 
   let ledger: Pool;
   let control: Pool;
-  let analytics: Pool;
+  let ch: TestClickHouse;
   let queue: Pool;
   let ledgerMock: LedgerMock;
   let service: SimoptService;
@@ -168,9 +176,9 @@ describeWithStores("simopt API against disposable stores", () => {
       host: "127.0.0.1",
       port: 0,
       controlDatabaseUrl: controlUrl,
-      analyticsDatabaseUrl: analyticsUrl,
       queueDatabaseUrl: queueUrl,
       ledgerUrl: ledgerMock.url,
+      clickhouse: clickhouseSettings,
       ...overrides,
     };
   }
@@ -197,7 +205,7 @@ describeWithStores("simopt API against disposable stores", () => {
   }
 
   async function truncateAll(): Promise<void> {
-    await analytics.query('TRUNCATE TABLE "PolicyFeatureRow", "IngestState", "FeatureMeta"');
+    await truncateAnalytics(ch);
     await control.query('TRUNCATE TABLE "PolicyVersion", "Policy"');
     await ledger.query(
       'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
@@ -269,7 +277,14 @@ describeWithStores("simopt API against disposable stores", () => {
       env: {
         ...process.env,
         CONTROL_DATABASE_URL: controlUrl,
-        ANALYTICS_DATABASE_URL: analyticsUrl,
+        CLICKHOUSE_URL: clickhouseSettings.url,
+        CLICKHOUSE_DATABASE: clickhouseSettings.database,
+        ...(clickhouseSettings.username === undefined
+          ? {}
+          : { CLICKHOUSE_USER: clickhouseSettings.username }),
+        ...(clickhouseSettings.password === undefined
+          ? {}
+          : { CLICKHOUSE_PASSWORD: clickhouseSettings.password }),
       },
       maxBuffer: 16 * 1024 * 1024,
     });
@@ -363,21 +378,19 @@ describeWithStores("simopt API against disposable stores", () => {
   }
 
   beforeAll(async () => {
+    ch = await openTestClickHouse();
     ledger = new Pool({ connectionString: ledgerUrl, max: 2 });
     control = new Pool({ connectionString: controlUrl, max: 2 });
-    analytics = new Pool({ connectionString: analyticsUrl, max: 2 });
     queue = new Pool({ connectionString: queueUrl, max: 2 });
     await Promise.all([
       ledger.query("SELECT 1"),
       control.query("SELECT 1"),
-      analytics.query("SELECT 1"),
       queue.query("SELECT 1"),
     ]);
 
     for (const [pool, table, name] of [
       [ledger, 'public."Transaction"', "LEDGER_TEST_DATABASE_URL"],
       [control, 'public."Policy"', "CONTROL_TEST_DATABASE_URL"],
-      [analytics, 'public."PolicyFeatureRow"', "ANALYTICS_TEST_DATABASE_URL"],
     ] as const) {
       if (!(await tableExists(pool, table))) {
         throw new Error(`${name} does not have its schema; run the matching db:migrate first`);
@@ -403,10 +416,11 @@ describeWithStores("simopt API against disposable stores", () => {
       throw new Error("the first simopt seed did not create pv_baseline");
     }
 
-    const { rows } = await analytics.query<{ transactionId: string }>(
-      'SELECT "transactionId" FROM "PolicyFeatureRow" ORDER BY "occurredAt" DESC LIMIT 1',
+    const [latest] = await ch.executor.query<{ transaction_id: string }>(
+      `SELECT transaction_id FROM ${ch.settings.database}.policy_feature_rows FINAL
+        ORDER BY occurred_at DESC LIMIT 1`,
     );
-    sampleTransactionId = rows[0]?.transactionId ?? "";
+    sampleTransactionId = latest?.transaction_id ?? "";
     if (!sampleTransactionId) {
       throw new Error("the drain produced no feature rows");
     }
@@ -422,7 +436,8 @@ describeWithStores("simopt API against disposable stores", () => {
   afterAll(async () => {
     await service?.app.close();
     await ledgerMock?.close();
-    await Promise.all([ledger?.end(), control?.end(), analytics?.end(), queue?.end()]);
+    await ch?.close();
+    await Promise.all([ledger?.end(), control?.end(), queue?.end()]);
   });
 
   it(
@@ -1053,20 +1068,22 @@ describeWithStores("simopt API against disposable stores", () => {
   });
 
   it("keeps the analytics store's state intact for the suite's final assertions", async () => {
-    // A sanity check directly against the store: one row per transaction, the
-    // reference fingerprint, and the seeded label date the API reported.
-    const { rows } = await analytics.query<{
-      rows: number;
-      fingerprint: string | null;
-      labelAsOf: string | null;
-    }>(
-      `SELECT (SELECT count(*)::int FROM "PolicyFeatureRow") AS "rows",
-              (SELECT "fingerprint" FROM "FeatureMeta" WHERE "id" = 'current') AS "fingerprint",
-              (SELECT to_char("labelAsOf", ${ISO_UTC}) FROM "FeatureMeta" WHERE "id" = 'current') AS "labelAsOf"`,
+    // A sanity check directly against ClickHouse: one row per transaction after
+    // `FINAL`, the reference fingerprint, and the seeded label date the API
+    // reported.
+    const [counts] = await ch.executor.query<{ rows: number | string; distinct: number | string }>(
+      `SELECT count() AS rows, uniqExact(transaction_id) AS distinct
+         FROM ${ch.settings.database}.policy_feature_rows FINAL`,
     );
-    expect(rows[0]).toEqual({
-      rows: SEEDED_TRANSACTIONS,
+    expect(Number(counts?.rows)).toBe(SEEDED_TRANSACTIONS);
+    expect(Number(counts?.distinct)).toBe(SEEDED_TRANSACTIONS);
+
+    const metadata = datasetMetadataFrom(
+      await readDatasetAggregate({ executor: ch.executor, database: ch.settings.database }),
+    );
+    expect(metadata).toMatchObject({
       fingerprint: REFERENCE_FINGERPRINT,
+      rowCount: SEEDED_TRANSACTIONS,
       labelAsOf: DEFAULT_LABEL_AS_OF.toISOString(),
     });
 

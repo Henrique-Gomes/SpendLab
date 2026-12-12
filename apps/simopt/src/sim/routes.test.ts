@@ -122,6 +122,7 @@ function makeAnalytics(options: FakeAnalyticsOptions = {}): AnalyticsReader {
     options.meta ?? makeFeatureMeta({ rowCount: rows.length, lastTransactionAt });
   return {
     configured: true,
+    envVar: "CLICKHOUSE_URL",
     async getFeatureMeta() {
       return meta;
     },
@@ -405,7 +406,7 @@ describe("POST /api/simulate", () => {
     });
 
     expect(response.statusCode).toBe(503);
-    expect((response.json() as ErrorEnvelope).error.message).toContain("ANALYTICS_DATABASE_URL");
+    expect((response.json() as ErrorEnvelope).error.message).toContain("CLICKHOUSE_URL");
   });
 });
 

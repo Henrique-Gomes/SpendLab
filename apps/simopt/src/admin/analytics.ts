@@ -1,43 +1,42 @@
 /**
- * Analytics truncate for `db-analytics` (task 4.6).
+ * Analytics truncate for ClickHouse (task 3.2, moved from `db-analytics`).
  *
  * Reset must leave the analytics store as if the pipeline had never run, so the
  * ledger's republished event stream is the only thing that rebuilds it:
  *
- * - `PolicyFeatureRow` — every feature row, so the stream cannot mix with rows
- *   from the previous seed (or with a transaction the truncated ledger no longer
- *   has);
- * - `FeatureMeta` — the dataset metadata (fingerprint, row count, seed identity),
- *   which the feature pipeline writes again from the first batch;
- * - `IngestState` — the watermark and the processed-event counter, so a truncate
- *   is not reported as a caught-up pipeline with zero events applied.
+ * - `policy_feature_rows` — every feature row, so the stream cannot mix with
+ *   rows from the previous seed (or with a transaction the truncated ledger no
+ *   longer has);
+ * - `ingest_state` — the watermark and the processed-event counter, so a
+ *   truncate is not reported as a caught-up pipeline with zero events applied.
  *
- * One statement, three tables, no `CASCADE`: `db-analytics` holds exactly these
- * three tables, so a truncate that named anything else would mean the store
- * drifted from `prisma/analytics/schema.prisma`. The two reads that report what
- * was cleared run first, because `TRUNCATE` reports nothing useful back.
+ * The dataset metadata is derived from the rows since task 2.3, so it disappears
+ * with the feature rows; there is no third table to clear.
  *
- * The reader uses `pg`, not the generated Prisma client, for the same reason
- * `src/analytics/stats.ts` does: admin maintenance must work on a checkout that
- * has not run `npm run db:generate`, and it must not depend on the write path's
- * client lifecycle. The pool's statement timeout is generous — `TRUNCATE` needs
- * an `ACCESS EXCLUSIVE` lock, and it waits for an in-flight ingest batch to end
- * (the reset pauses the consumer first, so in practice there is none).
+ * The two counts that report what was cleared are read first (with `FINAL`),
+ * because `TRUNCATE` reports nothing useful back. ClickHouse `TRUNCATE TABLE`
+ * drops the table's parts immediately for a MergeTree, so the next read sees an
+ * empty store.
  */
 
-import { createLazyPool, type LazyPool } from "../stores.js";
-
-/** Clients for the reset pool: the two reads run in parallel, then the truncate. */
-const RESET_POOL_SIZE = 2;
-
-/** `TRUNCATE` waits for an in-flight batch; the consumer is paused before this. */
-const RESET_QUERY_TIMEOUT_MS = 60_000;
+import { createClickHouseConnection } from "../clickhouse/client.js";
+import {
+  INGEST_STATE_ROW_ID,
+  qualifiedFeatureTable,
+  qualifiedIngestStateTable,
+} from "../clickhouse/ddl.js";
+import {
+  createLazyClickHouseExecutor,
+  type ClickHouseAnalyticsTarget,
+  type ClickHouseQueryExecutor,
+} from "../clickhouse/executor.js";
+import { CLICKHOUSE_URL_VAR, type ClickHouseSettings } from "../clickhouse/settings.js";
 
 /** What the truncate removed, read before the tables were emptied. */
 export interface AnalyticsCleared {
-  /** `PolicyFeatureRow` rows removed. */
+  /** `policy_feature_rows` rows removed (after `FINAL`). */
   featureRows: number;
-  /** `processedEventCount` the truncated watermark had counted. */
+  /** `processed_event_count` the truncated watermark had counted. */
   processedEvents: number;
 }
 
@@ -47,55 +46,87 @@ export interface AnalyticsResetter {
   close(): Promise<void>;
 }
 
-export interface AnalyticsResetterOptions {
-  /** `ANALYTICS_DATABASE_URL`; `undefined` fails the truncate when it runs. */
-  analyticsDatabaseUrl: string | undefined;
+export interface ClickHouseAnalyticsResetterOptions {
+  /** `CLICKHOUSE_URL`/database/user/password; `url: undefined` fails when it runs. */
+  settings: ClickHouseSettings;
+  /** Test seam: a scripted executor; defaults to a live client on `settings`. */
+  executor?: ClickHouseQueryExecutor;
 }
 
-const FEATURE_ROWS_SQL = `SELECT count(*)::int AS "featureRows" FROM "PolicyFeatureRow"`;
+/** `0`/the count of feature rows the store holds, deduplicated by `FINAL`. */
+export function selectFeatureRowCountSql(database: string): string {
+  return `SELECT count() AS feature_rows FROM ${qualifiedFeatureTable(database)} FINAL`;
+}
 
-const INGEST_STATE_SQL = `
-  SELECT COALESCE("processedEventCount", 0)::int AS "processedEvents"
-    FROM "IngestState"
-   WHERE "id" = 'current'
+/** The processed-event counter of the truncated watermark. */
+export function selectProcessedEventsSql(database: string): string {
+  return `
+SELECT processed_event_count
+  FROM ${qualifiedIngestStateTable(database)} FINAL
+ WHERE id = {id:String}
 `;
+}
 
-/** Every analytics table, in one statement: no `CASCADE`, no other store. */
-export const ANALYTICS_TRUNCATE_SQL = 'TRUNCATE TABLE "PolicyFeatureRow", "IngestState", "FeatureMeta"';
+/** The truncate statements: one per table, no `CASCADE`, no other store. */
+export function truncateStatements(database: string): string[] {
+  return [
+    `TRUNCATE TABLE IF EXISTS ${qualifiedFeatureTable(database)}`,
+    `TRUNCATE TABLE IF EXISTS ${qualifiedIngestStateTable(database)}`,
+  ];
+}
+
+interface CountRow {
+  feature_rows: number | string;
+}
+
+interface ProcessedRow {
+  processed_event_count: number | string;
+}
 
 /**
  * Create the analytics resetter.
  *
- * The pool is created on first use, so a service with a missing analytics URL
+ * The client is created on first use, so a service with a missing ClickHouse URL
  * still boots; the truncate fails when it runs, and the reset reports a 500
  * instead of claiming a clean store.
  */
-export function createAnalyticsResetter(options: AnalyticsResetterOptions): AnalyticsResetter {
-  const pool: LazyPool = createLazyPool(
-    "analytics",
-    "ANALYTICS_DATABASE_URL",
-    options.analyticsDatabaseUrl,
-    { max: RESET_POOL_SIZE, queryTimeoutMs: RESET_QUERY_TIMEOUT_MS },
-  );
+export function createClickHouseAnalyticsResetter(
+  options: ClickHouseAnalyticsResetterOptions,
+): AnalyticsResetter {
+  const { settings } = options;
+  const connection = options.executor === undefined
+    ? createClickHouseConnection(settings, { application: "spendlab-simopt-reset" })
+    : undefined;
+  const target: ClickHouseAnalyticsTarget = {
+    database: settings.database,
+    executor:
+      options.executor ?? createLazyClickHouseExecutor(() => connection!.get()),
+  };
 
   async function truncate(): Promise<AnalyticsCleared> {
-    const client = pool.get();
-    const [rows, ingest] = await Promise.all([
-      client.query<{ featureRows: number }>(FEATURE_ROWS_SQL),
-      client.query<{ processedEvents: number }>(INGEST_STATE_SQL),
+    const [counts, processed] = await Promise.all([
+      target.executor.query<CountRow>(selectFeatureRowCountSql(target.database)),
+      target.executor.query<ProcessedRow>(selectProcessedEventsSql(target.database), {
+        id: INGEST_STATE_ROW_ID,
+      }),
     ]);
 
     const cleared: AnalyticsCleared = {
-      featureRows: rows.rows[0]?.featureRows ?? 0,
-      processedEvents: ingest.rows[0]?.processedEvents ?? 0,
+      featureRows: Number(counts[0]?.feature_rows ?? 0),
+      processedEvents: Number(processed[0]?.processed_event_count ?? 0),
     };
 
-    await client.query(ANALYTICS_TRUNCATE_SQL);
+    for (const statement of truncateStatements(target.database)) {
+      await target.executor.command(statement);
+    }
     return cleared;
   }
 
   return {
     truncate,
-    close: () => pool.close(),
+    close: () => connection?.close() ?? Promise.resolve(),
   };
 }
+
+/** The environment variable the reset names when ClickHouse is unset. */
+export const ANALYTICS_RESET_ENV_VAR = CLICKHOUSE_URL_VAR;

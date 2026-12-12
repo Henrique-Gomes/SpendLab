@@ -129,7 +129,7 @@ function stores(
 ): Store[] {
   return [
     fakeStore(CONTROL_STORE_NAME, "CONTROL_DATABASE_URL", overrides.control),
-    fakeStore("analytics", "ANALYTICS_DATABASE_URL", overrides.analytics),
+    fakeStore("analytics", "CLICKHOUSE_URL", overrides.analytics),
     fakeStore(QUEUE_STORE_NAME, "QUEUE_DATABASE_URL", overrides.queue),
   ];
 }
@@ -139,7 +139,6 @@ const apps: FastifyInstance[] = [];
 function buildApp(
   options: {
     stores?: Store[];
-    clickhouse?: Store;
     stats?: FakeStats;
     ledger?: ReturnType<typeof fakeLedger>;
   } = {},
@@ -149,7 +148,6 @@ function buildApp(
     service: "simopt",
     version: "0.1.0",
     stores: options.stores ?? stores(),
-    ...(options.clickhouse === undefined ? {} : { clickhouse: options.clickhouse }),
     stats: (options.stats ?? fakeStats()).reader,
     ledger: (options.ledger ?? fakeLedger()).ledger,
   });
@@ -292,49 +290,56 @@ describe("GET /health", () => {
     expect(body.lag).toBe(30_010);
   });
 
-  it("reports the ClickHouse probe without changing the required-store contract", async () => {
-    const app = buildApp({ clickhouse: fakeStore("clickhouse", "CLICKHOUSE_URL") });
+  it("reports the ClickHouse probe as the analytics store detail", async () => {
+    const app = buildApp();
 
     const response = await app.inject({ method: "GET", url: "/health" });
 
     expect(response.statusCode).toBe(200);
     const body = response.json() as HealthBody;
     expect(body.ok).toBe(true);
-    expect(body.clickhouse).toEqual({
-      name: "clickhouse",
+    // The analytics store is ClickHouse: the same probe is reported under both
+    // keys, so an operator sees which backend answered.
+    expect(body.clickhouse).toMatchObject({
+      name: "analytics",
       envVar: "CLICKHOUSE_URL",
       ok: true,
-      latencyMs: 2,
     });
-    // ClickHouse is not part of the three required-store details.
     expect(body.stores.map((store) => store.name)).toEqual(["control", "analytics", "queue"]);
   });
 
-  it("reports a down ClickHouse probe without failing health while db-analytics is authoritative", async () => {
+  it("returns 503 when the ClickHouse analytics store is unreachable", async () => {
+    const stats = fakeStats();
+    const ledger = fakeLedger();
     const app = buildApp({
-      clickhouse: fakeStore("clickhouse", "CLICKHOUSE_URL", {
-        ok: false,
-        error: "connect ECONNREFUSED 127.0.0.1:8123",
+      stores: stores({
+        analytics: { ok: false, error: "connect ECONNREFUSED 127.0.0.1:8123" },
       }),
+      stats,
+      ledger,
     });
 
     const response = await app.inject({ method: "GET", url: "/health" });
 
-    // Phase 1 keeps the Postgres analytics store authoritative, so a ClickHouse
-    // outage is visible but must not turn the service unhealthy.
-    expect(response.statusCode).toBe(200);
+    // ClickHouse is a required store since task 2.3: an outage is a 503, not an
+    // advisory note.
+    expect(response.statusCode).toBe(503);
     const body = response.json() as HealthBody;
-    expect(body.ok).toBe(true);
+    expect(body.ok).toBe(false);
+    expect(body.analytics).toBe("down");
     expect(body.clickhouse?.ok).toBe(false);
-    expect(body.clickhouse?.error).toContain("ECONNREFUSED");
+    expect(body.error).toContain("analytics store unavailable: connect ECONNREFUSED");
+    expect(stats.reads).toBe(0);
+    expect(ledger.reads).toBe(0);
   });
 
-  it("omits the ClickHouse block when the store is not configured", async () => {
+  it("keeps the ClickHouse detail on a 200", async () => {
     const app = buildApp();
 
     const body = (await app.inject({ method: "GET", url: "/health" })).json() as HealthBody;
 
-    expect(body.clickhouse).toBeUndefined();
+    expect(body.clickhouse).toBeDefined();
+    expect(body.clickhouse?.envVar).toBe("CLICKHOUSE_URL");
   });
 
   it("reports every store down with 503 when no URL is configured", async () => {
@@ -342,7 +347,7 @@ describe("GET /health", () => {
     const app = buildApp({
       stores: [
         createPostgresStore(CONTROL_STORE_NAME, "CONTROL_DATABASE_URL", undefined),
-        createPostgresStore("analytics", "ANALYTICS_DATABASE_URL", undefined),
+        createPostgresStore("analytics", "CLICKHOUSE_URL", undefined),
         createPostgresStore(QUEUE_STORE_NAME, "QUEUE_DATABASE_URL", undefined),
       ],
     });
