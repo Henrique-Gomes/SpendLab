@@ -15,7 +15,7 @@
  * - **transaction ingest watermark** — the singleton `ingest_state` row the
  *   transaction consumer writes last, read with `FINAL` so the newest write wins;
  * - **outcome replica row count** — `transaction_outcomes FINAL`, the logical
- *   outcome rows the read path joins in phase 3;
+ *   outcome rows the read path derives labels from;
  * - **outcome ingest watermark** — the singleton `outcome_ingest_state` row the
  *   outcome consumer writes last, independent of the transaction watermark.
  *

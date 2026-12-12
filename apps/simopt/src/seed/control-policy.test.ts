@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import { hashConfig } from "@spendlab/domain/hash";
 import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import { makeFeatureMeta, makeFeatureRow, makePolicyVersion } from "../test-fixtures.js";
-import type { AnalyticsReader } from "../sim/types.js";
+import type { AnalyticsReader, OutcomeRow } from "../sim/types.js";
 import type { BaselineSeedInput, ControlStore } from "../policies/store.js";
 import type { PolicyRecord } from "../policies/types.js";
 import {
@@ -22,6 +22,22 @@ import {
   BASELINE_VERSION_NUMBER,
   seedBaselinePolicy,
 } from "./control-policy.js";
+
+/**
+ * The replica the metrics derive from: `txn_bad` carries a chargeback at its
+ * maturity; `txn_clean` has no observation and is assumed clean.
+ */
+const OUTCOMES: OutcomeRow[] = [
+  {
+    outcomeId: "oe_txn_bad",
+    transactionId: "txn_bad",
+    source: "chargeback",
+    outcome: "bad",
+    riskType: "velocity",
+    observedAt: new Date("2025-06-01T12:00:00.000Z"),
+    amountCents: 1_000,
+  },
+];
 
 function makeAnalytics(rows = [makeFeatureRow({ transactionId: "txn_1" })]): AnalyticsReader {
   const meta = makeFeatureMeta({ rowCount: rows.length });
@@ -39,6 +55,12 @@ function makeAnalytics(rows = [makeFeatureRow({ transactionId: "txn_1" })]): Ana
     },
     async findFeatureRow() {
       return rows[0] ?? null;
+    },
+    async loadOutcomeRows() {
+      return OUTCOMES;
+    },
+    async findOutcomeRows(transactionId) {
+      return OUTCOMES.filter((outcome) => outcome.transactionId === transactionId);
     },
     async close() {},
   };
@@ -134,13 +156,14 @@ describe("seedBaselinePolicy", () => {
       config: defaultPolicyConfig,
       configHash: hashConfig(defaultPolicyConfig),
     });
-    // Temporary phase 2: no stored labels, so both rows are unknown.
+    // Both rows are matured at the label date; `txn_bad` is bad because of its
+    // replica observation, `txn_clean` is assumed clean.
     expect(writes[0]?.metrics).toMatchObject({
       total: 2,
       allow: 2,
-      badApprovals: 0,
-      labeled: 0,
-      unknown: 2,
+      badApprovals: 1,
+      labeled: 2,
+      unknown: 0,
     });
 
     expect(summary).toMatchObject({
@@ -163,9 +186,9 @@ describe("seedBaselinePolicy", () => {
         featureVersion: "features-v1",
         rowCount: 2,
         labelAsOf: "2026-02-28T23:59:59.999Z",
-        labeledRows: 0,
-        unknownRows: 2,
-        coverage: 0,
+        labeledRows: 2,
+        unknownRows: 0,
+        coverage: 1,
       },
     });
   });

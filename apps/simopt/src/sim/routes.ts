@@ -87,10 +87,18 @@ export const OPTIMIZE_PATH = "/api/optimize";
 
 /** The pipeline state the split adds to the simulation/optimization dataset block. */
 export interface PipelineReport {
-  /** `IngestState` watermark and counters. */
+  /** Transaction `ingest_state` watermark and counters. */
   ingest: IngestWatermark;
-  /** Undrained events; `null` when the ledger is unknown. */
+  /** Undrained transaction events; `null` when the ledger is unknown. */
   lag: number | null;
+  /**
+   * Outcome `outcome_ingest_state` watermark and counters: the replica the label
+   * view was derived from, reported so a lagging replica is visible on the
+   * result itself and not only on health/summary.
+   */
+  outcomeIngest: IngestWatermark;
+  /** Unreplicated outcome observations; `null` when the ledger is unknown. */
+  outcomeLag: number | null;
 }
 
 /** `POST /api/simulate` response. */
@@ -185,11 +193,16 @@ function failed(reply: FastifyReply, code: string, error: unknown) {
   return reply.code(500).send(errorBody(code, describeError(error)));
 }
 
-/** Read the analytics watermark and lag the response reports. */
+/** Read both watermarks and lags the response reports. */
 async function pipelineReport(deps: SimRouteDeps): Promise<PipelineReport> {
   const [stats, ledger] = await Promise.all([deps.stats.read(), deps.ledger.read()]);
   const state = pipelineState(stats, ledger);
-  return { ingest: state.ingest, lag: state.lag };
+  return {
+    ingest: state.ingest,
+    lag: state.lag,
+    outcomeIngest: state.outcomeIngest,
+    outcomeLag: state.outcomeLag,
+  };
 }
 
 /** Register simulation, evaluation, and optimization. */

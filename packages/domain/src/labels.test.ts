@@ -110,6 +110,61 @@ describe("deriveLabels", () => {
     expect(label.riskOutcome).toBe("clean");
     expect(label.outcomeSource).toBe("assumed_clean");
   });
+
+  it("names the latest observation of the deciding severity", () => {
+    const earlier = event({
+      source: "chargeback",
+      riskType: "velocity",
+      observedAt: new Date(occurredAt.getTime() + DAY),
+    });
+    const later = event({
+      source: "audit_finding",
+      riskType: "high_amount",
+      observedAt: new Date(occurredAt.getTime() + 2 * DAY),
+    });
+
+    // Latest wins within the same severity, whichever order the rows arrive in.
+    for (const events of [[earlier, later], [later, earlier]]) {
+      const [label] = deriveLabels([row], events, maturedAt);
+      expect(label.riskOutcome).toBe("bad");
+      expect(label.outcomeSource).toBe("audit_finding");
+      expect(label.riskType).toBe("high_amount");
+    }
+  });
+
+  it("keeps severity above recency: a later clean observation cannot clear a bad one", () => {
+    const bad = event({ source: "chargeback", observedAt: maturedAt });
+    const laterClean = event({
+      source: "manager_override",
+      outcome: "clean",
+      riskType: "none",
+      observedAt: new Date(maturedAt.getTime() + DAY),
+    });
+
+    const [label] = deriveLabels([row], [bad, laterClean], new Date(maturedAt.getTime() + 2 * DAY));
+    expect(label.riskOutcome).toBe("bad");
+    expect(label.outcomeSource).toBe("chargeback");
+  });
+
+  it("names the latest clean observation when no bad one exists", () => {
+    const earlier = event({
+      source: "manager_override",
+      outcome: "clean",
+      riskType: "none",
+      observedAt: new Date(occurredAt.getTime() + DAY),
+    });
+    const later = event({
+      source: "manager_override",
+      outcome: "clean",
+      riskType: "manager_cleared",
+      observedAt: new Date(occurredAt.getTime() + 2 * DAY),
+    });
+
+    const [label] = deriveLabels([row], [earlier, later], maturedAt);
+    expect(label.riskOutcome).toBe("clean");
+    expect(label.outcomeSource).toBe("manager_override");
+    expect(label.riskType).toBe("manager_cleared");
+  });
 });
 
 describe("label summary", () => {

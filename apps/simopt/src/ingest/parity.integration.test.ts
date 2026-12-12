@@ -6,8 +6,8 @@
  * 1. the ledger seed is run exactly as an operator runs it
  *    (`apps/ledger/src/seed/main.ts` through `npm run db:seed:ledger`'s code
  *    path) against a disposable `db-ledger` and `db-queue`, which loads the
- *    documented 30,010 transactions and publishes one `TransactionCreated` v1
- *    event per transaction;
+ *    documented 30,010 transactions, appends the 20,472 deterministic outcome
+ *    observations, and publishes one event per row of each stream;
  * 2. the real ingestion consumer drains `db-queue` into a disposable ClickHouse
  *    database (bootstrapped by the suite), so every feature row is produced by
  *    the pipeline under test — nothing is seeded into the analytics store;
@@ -15,17 +15,17 @@
  *    reference dataset the ledger seed generated in memory, in the reference
  *    order (`occurredAt`, then `transactionId`). `created_at` is the only column
  *    skipped: it is a storage timestamp with no reference counterpart. The rows
- *    are feature-only: `transaction-outcomes` phase 2 removed the outcome-label
- *    columns, and the reference rows no longer carry them;
- * 4. the outcome replica is compared with the ledger's `transaction_outcomes`
- *    source (both empty in phase 2: the seeded outcomes are phase 3), and a
- *    duplicate `OutcomeObserved` delivery is proven to collapse under `FINAL`;
+ *    are feature-only: the outcome labels are a read-time view, and the reference
+ *    rows do not carry them;
+ * 4. the outcome replica is compared row for row with the ledger's
+ *    `transaction_outcomes` source (20,472 observations), and a duplicate
+ *    `OutcomeObserved` delivery is proven to collapse under `FINAL`;
  * 5. the documented count (30,010), fingerprint
- *    (`63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`), and
- *    the label-independent demo metrics (57.9% review / 6.1% deny / $212,072)
- *    are asserted from the same `FINAL` rows. The 11.8% bad-approval number is
- *    **not** asserted until phase 3 seeds outcomes and the read-time label view
- *    exists: phase 2 reports every label as unknown.
+ *    (`63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`), the
+ *    reference label distribution (5,400 bad / 24,610 clean at the dataset label
+ *    date, derived from the replica by the service's own read path), and the demo
+ *    metrics (57.9% review / 11.8% bad approvals / 6.1% deny / $212,072) are
+ *    asserted from the same `FINAL` rows.
  *
  * The test fails on any field mismatch, on a missing or extra row, and on the
  * dataset metadata (fingerprint, row count, label as-of) derived from ClickHouse.
@@ -63,11 +63,16 @@ import {
 import { computeMetrics, type ScoredRow } from "@spendlab/domain/metrics";
 import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import {
+  EXPECTED_BAD_LABELS,
+  EXPECTED_CLEAN_LABELS,
+  EXPECTED_OUTCOME_OBSERVATIONS,
   EXPECTED_TOTAL_AMOUNT_CENTS,
   EXPECTED_TRANSACTIONS,
   generateDataset,
   toIngestRequests,
 } from "../../../ledger/src/seed/dataset.js";
+import { createClickHouseAnalyticsReader } from "../sim/clickhouse-analytics.js";
+import { loadLabeledRows } from "../sim/labels.js";
 import { createClickHouseAnalyticsStatsStore } from "../analytics/stats.js";
 import {
   datasetMetadataFrom,
@@ -125,8 +130,11 @@ const describeWithStores = configured ? describe : describe.skip;
 /** The ledger seed publishes in 16 batches of 2,000; the drain mirrors that. */
 const DRAIN_BATCH_SIZE = 2_000;
 
-/** Bounds the drain loop; the seed publishes exactly 30,010 events. */
-const MAX_POLLS = 100;
+/** Bounds the drain loop; the seed publishes 30,010 + 20,472 events. */
+const MAX_POLLS = 200;
+
+/** `to_char` format for a naive `TIMESTAMP(3)` column read as UTC. */
+const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
 
 /** Budget for the ledger seed subprocess (generation, 30k inserts, 30k events). */
 const SEED_TIMEOUT_MS = 300_000;
@@ -280,8 +288,8 @@ function referenceRows(): ComparableRow[] {
       isNewMerchant: row.isNewMerchant,
       countryMismatch: row.countryMismatch,
       isStory: row.isStory,
-      // Feature-only: phase 2 removed the stored outcome labels. The risk-engine
-      // fields still travel in the event and are persisted verbatim.
+      // Feature-only: the stored outcome labels are gone. The risk-engine fields
+      // still travel in the event and are persisted verbatim.
       riskScore: event.riskScore ?? null,
       riskEngineVersion: event.riskEngineVersion ?? null,
       riskScoreAsOf: event.riskScoreAsOf ?? null,
@@ -408,6 +416,8 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
       fingerprint?: string;
       eventsPublished?: number;
       transactions?: number;
+      outcomes?: number;
+      outcomeEventsPublished?: number;
     };
     seedSummary = { fingerprint: parsed.fingerprint, eventsPublished: parsed.eventsPublished };
 
@@ -422,19 +432,37 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
     if (parsed.eventsPublished !== EXPECTED_TRANSACTIONS) {
       throw new Error(`ledger seed published ${String(parsed.eventsPublished)} events`);
     }
+    if (parsed.outcomes !== EXPECTED_OUTCOME_OBSERVATIONS) {
+      throw new Error(`ledger seed committed ${String(parsed.outcomes)} outcome observations`);
+    }
+    if (parsed.outcomeEventsPublished !== EXPECTED_OUTCOME_OBSERVATIONS) {
+      throw new Error(
+        `ledger seed published ${String(parsed.outcomeEventsPublished)} outcome events`,
+      );
+    }
   }
 
-  /** Drain until the queue reports nothing, in occurrence-ordered micro-batches. */
-  async function drain(): Promise<{ processed: number; dropped: number; polls: number }> {
+  /** Drain until both queues report nothing, in occurrence-ordered micro-batches. */
+  async function drain(): Promise<{
+    processed: number;
+    dropped: number;
+    outcomeProcessed: number;
+    outcomeDropped: number;
+    polls: number;
+  }> {
     let processed = 0;
     let dropped = 0;
+    let outcomeProcessed = 0;
+    let outcomeDropped = 0;
     for (let poll = 0; poll < MAX_POLLS; poll++) {
       const outcome = await consumer.pollOnce(DRAIN_BATCH_SIZE);
       if (outcome.received === 0 && outcome.outcomeReceived === 0) {
-        return { processed, dropped, polls: poll };
+        return { processed, dropped, outcomeProcessed, outcomeDropped, polls: poll };
       }
       processed += outcome.processed;
       dropped += outcome.dropped;
+      outcomeProcessed += outcome.outcomeProcessed;
+      outcomeDropped += outcome.outcomeDropped;
     }
     throw new Error(`the drain did not finish within ${MAX_POLLS} polls`);
   }
@@ -448,7 +476,15 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
     return rows.map(toComparable);
   }
 
-  /** One outcome row, in the shape both the source and the replica can express. */
+  /**
+   * One outcome row, in the shape both the source and the replica can express.
+   *
+   * `observedAt` is `TIMESTAMP(3)` (no zone), so it is read as UTC text with
+   * `to_char` instead of a `Date`: the ledger's Prisma client reads the column as
+   * UTC (that is what the seed wrote and what the event carries), while a raw
+   * node-postgres read would interpret the naive value in the host's time zone
+   * and shift it.
+   */
   async function sourceOutcomes(): Promise<ComparableOutcome[]> {
     const { rows } = await ledger.query<{
       outcomeId: string;
@@ -456,7 +492,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
       source: string;
       outcome: string;
       riskType: string;
-      observedAt: Date;
+      observedAt: string;
       amountCents: number | null;
     }>(
       `SELECT "id" AS "outcomeId",
@@ -464,7 +500,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
               "source",
               "outcome",
               "riskType",
-              "observedAt",
+              to_char("observedAt", ${ISO_UTC}) AS "observedAt",
               "amountCents"
          FROM "transaction_outcomes"
         ORDER BY "id"`,
@@ -475,7 +511,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
       source: row.source,
       outcome: row.outcome,
       riskType: row.riskType,
-      observedAt: row.observedAt.toISOString(),
+      observedAt: row.observedAt,
       amountCents: row.amountCents,
     }));
   }
@@ -562,10 +598,13 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
     async () => {
       const outcome = await drain();
 
-      // The ledger published one event per transaction and every event was
-      // applied; a dropped event would leave a permanent gap.
+      // The ledger published one event per transaction and one per outcome
+      // observation, and every event was applied; a dropped event would leave a
+      // permanent gap.
       expect(outcome.processed).toBe(EXPECTED_TRANSACTIONS);
       expect(outcome.dropped).toBe(0);
+      expect(outcome.outcomeProcessed).toBe(EXPECTED_OUTCOME_OBSERVATIONS);
+      expect(outcome.outcomeDropped).toBe(0);
       expect(seedSummary?.eventsPublished).toBe(EXPECTED_TRANSACTIONS);
 
       // The writer appends the whole recomputed set per micro-batch, so the
@@ -687,25 +726,48 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
       }
 
       // The documented demo metrics, recomputed from the ClickHouse rows with the
-      // default policy: a feature drift that kept the row count intact would
+      // default policy and the labels the service itself derives from the
+      // replica: a feature or outcome drift that kept the row count intact would
       // still move these.
-      // Temporary phase 2: the stored labels are gone, so every row is unknown
-      // and the label-dependent rates are zero. The label-independent documented
-      // numbers (review, deny, review cost) are still pinned; phase 3's outcomes
-      // and read-time view restore the 11.8% bad-approval assertion.
-      const scored = received.map((row) => ({
-        row: { ...row, riskScore: row.riskScore ?? 0, riskOutcome: "unknown" } as unknown as ScoredRow,
-        decision: evaluatePolicy(row as unknown as PolicyContext, defaultPolicyConfig),
-      }));
-      const metrics = computeMetrics(scored);
-      expect(metrics.total).toBe(EXPECTED_TRANSACTIONS);
-      expect(metrics.labeled).toBe(0);
-      expect(metrics.unknown).toBe(EXPECTED_TRANSACTIONS);
-      expect(metrics.badApprovals).toBe(0);
-      expect(metrics.falseRejections).toBe(0);
-      expect(Math.round(metrics.reviewRate * 1000) / 10).toBe(57.9);
-      expect(Math.round(metrics.denyRate * 1000) / 10).toBe(6.1);
-      expect(metrics.reviewCostCents).toBe(21_207_200);
+      const reader = createClickHouseAnalyticsReader({ settings: testClickHouseSettings() });
+      try {
+        const labeled = await loadLabeledRows(reader);
+        expect(labeled.labelSummary).toEqual({
+          total: EXPECTED_TRANSACTIONS,
+          labeled: EXPECTED_TRANSACTIONS,
+          unknown: 0,
+          coverage: 1,
+        });
+        const labelDistribution = { bad: 0, clean: 0 };
+        for (const label of labeled.labels.values()) {
+          if (label.riskOutcome === "bad") labelDistribution.bad += 1;
+          if (label.riskOutcome === "clean") labelDistribution.clean += 1;
+        }
+        expect(labelDistribution).toEqual({
+          bad: EXPECTED_BAD_LABELS,
+          clean: EXPECTED_CLEAN_LABELS,
+        });
+
+        const scored = labeled.rows.map((row) => ({
+          row: {
+            ...row,
+            riskScore: row.riskScore ?? 0,
+            riskOutcome: labeled.labels.get(row.transactionId)!.riskOutcome,
+          } as unknown as ScoredRow,
+          decision: evaluatePolicy(row as unknown as PolicyContext, defaultPolicyConfig),
+        }));
+        const metrics = computeMetrics(scored);
+        expect(metrics.total).toBe(EXPECTED_TRANSACTIONS);
+        expect(metrics.labeled).toBe(EXPECTED_TRANSACTIONS);
+        expect(metrics.unknown).toBe(0);
+        expect(metrics.badApprovals).toBe(1_276);
+        expect(Math.round(metrics.reviewRate * 1000) / 10).toBe(57.9);
+        expect(Math.round(metrics.badApprovalRate * 1000) / 10).toBe(11.8);
+        expect(Math.round(metrics.denyRate * 1000) / 10).toBe(6.1);
+        expect(metrics.reviewCostCents).toBe(21_207_200);
+      } finally {
+        await reader.close();
+      }
 
       // A second drain has nothing left to do: the queue is empty, so the
       // pipeline cannot rewrite a settled store.
@@ -726,31 +788,43 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
   );
 
   it(
-    "matches the outcome replica to the source: both empty until phase 3 seeds outcomes",
+    "matches the outcome replica to the source row for row",
     async () => {
-      // Phase 2 does not invent outcomes: the seeded source has none, so the
-      // replica must have none. Phase 3's seed turns this into a real
-      // row-for-row comparison.
+      // Both sides express the same observation the same way; the replica is
+      // what the read path derives labels from, so a drift here changes every
+      // label-dependent number.
       const [source, replica] = await Promise.all([sourceOutcomes(), replicaOutcomes()]);
-      expect(source).toEqual([]);
-      expect(replica).toEqual([]);
-      expect(await outcomeCounts()).toEqual({ raw: 0, final: 0 });
+      expect(source).toHaveLength(EXPECTED_OUTCOME_OBSERVATIONS);
+      expect(replica).toEqual(source);
+      expect(await outcomeCounts()).toEqual({
+        raw: EXPECTED_OUTCOME_OBSERVATIONS,
+        final: EXPECTED_OUTCOME_OBSERVATIONS,
+      });
+
+      // The seeded source and replica carry the reference source mix.
+      const bySource = new Map<string, number>();
+      for (const row of source) bySource.set(row.source, (bySource.get(row.source) ?? 0) + 1);
+      expect([...bySource.entries()].sort()).toEqual([
+        ["audit_finding", 1_960],
+        ["chargeback", 3_440],
+        ["manager_override", 15_072],
+      ]);
 
       const state = await readIngestWatermark({
         executor: ch.executor,
         database: ch.settings.database,
       });
-      // The transaction watermark is caught up; the outcome watermark has never
-      // moved because no outcome event was published.
       expect(state.processedEventCount).toBe(EXPECTED_TRANSACTIONS);
       const outcomeState = await readOutcomeWatermark({
         executor: ch.executor,
         database: ch.settings.database,
       });
-      expect(outcomeState.processedEventCount).toBe(0);
+      // One applied event per published observation.
+      expect(outcomeState.processedEventCount).toBe(EXPECTED_OUTCOME_OBSERVATIONS);
+      expect(outcomeState.lastEventId).not.toBeNull();
       await expect(
         readOutcomeRowCount({ executor: ch.executor, database: ch.settings.database }),
-      ).resolves.toBe(0);
+      ).resolves.toBe(EXPECTED_OUTCOME_OBSERVATIONS);
     },
     PARITY_TIMEOUT_MS,
   );
@@ -778,17 +852,21 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
       };
 
       // The same observation delivered twice: both jobs are applied (the counter
-      // counts events), but the replica holds one logical row.
+      // counts events), but the replica gains one logical row.
       await producerPublish(queueUrl, [envelope, { ...envelope, eventId: "event-outcome-second" }], OUTCOME_OBSERVED_QUEUE);
       const outcome = await drain();
       expect(outcome.processed).toBe(0);
       expect(outcome.dropped).toBe(0);
+      expect(outcome.outcomeProcessed).toBe(2);
+      expect(outcome.outcomeDropped).toBe(0);
 
       const counts = await outcomeCounts();
-      expect(counts.raw).toBeGreaterThanOrEqual(1);
-      expect(counts.final).toBe(1);
+      expect(counts.raw).toBeGreaterThanOrEqual(EXPECTED_OUTCOME_OBSERVATIONS + 1);
+      expect(counts.final).toBe(EXPECTED_OUTCOME_OBSERVATIONS + 1);
 
-      const replica = await replicaOutcomes();
+      const replica = (await replicaOutcomes()).filter(
+        (row) => row.outcomeId === "outcome_parity_duplicate",
+      );
       expect(replica).toEqual([
         {
           outcomeId: "outcome_parity_duplicate",
@@ -801,12 +879,15 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
         },
       ]);
 
+      // The watermark is monotonic by publication time, and the redelivery is
+      // older than the seeded stream: the counter adds both jobs, the watermark
+      // and its event id stay on the newest event.
       const outcomeState = await readOutcomeWatermark({
         executor: ch.executor,
         database: ch.settings.database,
       });
-      expect(outcomeState.processedEventCount).toBe(2);
-      expect(outcomeState.lastEventId).toBe("event-outcome-second");
+      expect(outcomeState.processedEventCount).toBe(EXPECTED_OUTCOME_OBSERVATIONS + 2);
+      expect(outcomeState.lastEventId).not.toBe("event-outcome-second");
     },
     PARITY_TIMEOUT_MS,
   );

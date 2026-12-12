@@ -10,9 +10,9 @@
  *   none) but the response contract has always had a number; an absent score is
  *   reported as `0`, which is the report-only "no signal" value and never feeds a
  *   rule.
- * - the label fields come from the shared label view (`src/sim/labels.ts`),
- *   which is the temporary `unknown`/`pending` view until phase 3 derives labels
- *   from the `transaction_outcomes` replica. These builders only serialize it.
+ * - the label fields come from the shared label view (`src/sim/labels.ts`), which
+ *   derives them at read time from the `transaction_outcomes` replica and the
+ *   row's occurrence time. These builders only serialize that view.
  *
  * The label fields are attached here and nowhere else: the evaluator receives a
  * `PolicyContext` built from the row, never from a `RowLabel`.

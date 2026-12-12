@@ -5,11 +5,13 @@
  *
  * 1. the **real ledger seed** (`apps/ledger/src/seed/main.ts`, run the way
  *    `npm run db:seed:ledger` runs it) loads the 30,010-transaction dataset into a
- *    disposable `db-ledger` and publishes one `TransactionCreated` event each into
- *    a disposable `db-queue`;
- * 2. the **real simopt ingestion consumer** drains that queue into a disposable
- *    ClickHouse database, so every feature row and label is produced by the
- *    pipeline and read with `FINAL`;
+ *    disposable `db-ledger`, appends the 20,472 deterministic outcome
+ *    observations, and publishes one `TransactionCreated` and one
+ *    `OutcomeObserved` event each into a disposable `db-queue`;
+ * 2. the **real simopt ingestion consumer** drains both queues into a disposable
+ *    ClickHouse database, so every feature row and every replica observation is
+ *    produced by the pipeline and read with `FINAL`; labels are then derived at
+ *    read time by the service under test;
  * 3. the **real baseline seed command** (`npm run db:seed:simopt`, run as a
  *    subprocess) creates `pol_corp_spend` / `pv_baseline` in a disposable
  *    `db-control` with metrics computed from the drained rows;
@@ -58,7 +60,11 @@ import { defaultPolicyConfig, type PolicyConfig } from "@spendlab/domain/policy"
 import { hashConfig } from "@spendlab/domain/hash";
 import { REFERENCE_FINGERPRINT, timeFeatures } from "@spendlab/domain/features";
 import { STORY_ROW_LIMIT } from "./analytics/stats.js";
-import { datasetMetadataFrom, readDatasetAggregate } from "./analytics/dataset.js";
+import {
+  datasetMetadataFrom,
+  readDatasetAggregate,
+  readOutcomeWatermark,
+} from "./analytics/dataset.js";
 import {
   openTestClickHouse,
   testClickHouseSettings,
@@ -96,6 +102,11 @@ const describeWithStores = missingStores ? describe.skip : describe;
 const SEEDED_TRANSACTIONS = 30_010;
 const TOTAL_AMOUNT_CENTS = 464_058_200;
 const STORY_TRANSACTIONS = 10;
+/** The deterministic outcome observations the ledger seed appends. */
+const SEEDED_OUTCOMES = 20_472;
+/** The derived label distribution at the dataset label date (90-day maturity). */
+const BAD_LABELS = 5_400;
+const CLEAN_LABELS = 24_610;
 
 /** The documented demo rates (rounded to one decimal for assertions). */
 const BASELINE_REVIEW_RATE = 57.9;
@@ -130,6 +141,7 @@ interface ApiResponse<T> {
 
 interface LedgerDataset {
   transactions: number;
+  outcomes: number;
   employees: number;
   merchants: number;
   departments: number;
@@ -234,6 +246,8 @@ describeWithStores("simopt API against disposable stores", () => {
       fingerprint?: string;
       transactions?: number;
       eventsPublished?: number;
+      outcomes?: number;
+      outcomeEventsPublished?: number;
     };
     if (parsed.fingerprint !== REFERENCE_FINGERPRINT) {
       throw new Error(`ledger seed fingerprint ${String(parsed.fingerprint)} is not the reference`);
@@ -244,24 +258,41 @@ describeWithStores("simopt API against disposable stores", () => {
     if (parsed.eventsPublished !== SEEDED_TRANSACTIONS) {
       throw new Error(`ledger seed published ${String(parsed.eventsPublished)} events`);
     }
+    if (parsed.outcomes !== SEEDED_OUTCOMES) {
+      throw new Error(`ledger seed committed ${String(parsed.outcomes)} outcome observations`);
+    }
+    if (parsed.outcomeEventsPublished !== SEEDED_OUTCOMES) {
+      throw new Error(
+        `ledger seed published ${String(parsed.outcomeEventsPublished)} outcome events`,
+      );
+    }
   }
 
-  /** Drain the queue the way the golden path does: poll until it is empty. */
-  async function drain(): Promise<{ processed: number; batches: number }> {
+  /** Drain both queues the way the golden path does: poll until both are empty. */
+  async function drain(): Promise<{
+    processed: number;
+    outcomeProcessed: number;
+    batches: number;
+  }> {
     let processed = 0;
+    let outcomeProcessed = 0;
     let batches = 0;
-    for (let poll = 0; poll < 64; poll += 1) {
+    for (let poll = 0; poll < 128; poll += 1) {
       const outcome = await service.ingestion.pollOnce(2_000);
-      if (outcome.received === 0) {
-        return { processed, batches };
+      if (outcome.received === 0 && outcome.outcomeReceived === 0) {
+        return { processed, outcomeProcessed, batches };
       }
       batches += 1;
       processed += outcome.processed;
+      outcomeProcessed += outcome.outcomeProcessed;
       if (outcome.dropped > 0) {
-        throw new Error(`the drain dropped ${outcome.dropped} event(s)`);
+        throw new Error(`the drain dropped ${outcome.dropped} transaction event(s)`);
+      }
+      if (outcome.outcomeDropped > 0) {
+        throw new Error(`the drain dropped ${outcome.outcomeDropped} outcome event(s)`);
       }
     }
-    throw new Error("the drain did not finish within 64 polls");
+    throw new Error("the drain did not finish within 128 polls");
   }
 
   /** Run `npm run db:seed:simopt` as a subprocess and read its JSON summary. */
@@ -298,7 +329,7 @@ describeWithStores("simopt API against disposable stores", () => {
 
   /** The ledger totals the mock peer serves: read from the ledger store in the test. */
   async function ledgerDataset(): Promise<LedgerDataset> {
-    const [tx, employees, merchants, departments, meta] = await Promise.all([
+    const [tx, outcomes, employees, merchants, departments, meta] = await Promise.all([
       ledger.query<{
         transactions: number;
         totalAmountCents: string;
@@ -309,6 +340,7 @@ describeWithStores("simopt API against disposable stores", () => {
                 to_char(max("occurredAt"), ${ISO_UTC}) AS "lastTransactionAt"
            FROM "Transaction"`,
       ),
+      ledger.query<{ value: number }>('SELECT count(*)::int AS value FROM "transaction_outcomes"'),
       ledger.query<{ value: number }>('SELECT count(*)::int AS value FROM "Employee"'),
       ledger.query<{ value: number }>('SELECT count(*)::int AS value FROM "Merchant"'),
       ledger.query<{ value: number }>('SELECT count(*)::int AS value FROM "Department"'),
@@ -328,6 +360,7 @@ describeWithStores("simopt API against disposable stores", () => {
     const record = meta.rows[0];
     return {
       transactions: tx.rows[0]?.transactions ?? 0,
+      outcomes: outcomes.rows[0]?.value ?? 0,
       employees: employees.rows[0]?.value ?? 0,
       merchants: merchants.rows[0]?.value ?? 0,
       departments: departments.rows[0]?.value ?? 0,
@@ -409,6 +442,11 @@ describeWithStores("simopt API against disposable stores", () => {
     if (drained.processed !== SEEDED_TRANSACTIONS) {
       throw new Error(`drain applied ${drained.processed} of ${SEEDED_TRANSACTIONS} events`);
     }
+    if (drained.outcomeProcessed !== SEEDED_OUTCOMES) {
+      throw new Error(
+        `drain applied ${drained.outcomeProcessed} of ${SEEDED_OUTCOMES} outcome events`,
+      );
+    }
 
     // The baseline seed command computes the version metrics from analytics.
     const seeded = await seedBaselineCommand();
@@ -482,7 +520,9 @@ describeWithStores("simopt API against disposable stores", () => {
       analytics: "up",
       queue: "up",
       featureRows: SEEDED_TRANSACTIONS,
+      outcomeRows: SEEDED_OUTCOMES,
       lag: 0,
+      outcomeLag: 0,
     });
     expect(health.body.dataset).toMatchObject({
       featureVersion: "features-v1",
@@ -491,6 +531,7 @@ describeWithStores("simopt API against disposable stores", () => {
       labelAsOf: "2026-02-28T23:59:59.999Z",
     });
     expect(health.body.ingest?.processedEventCount).toBe(SEEDED_TRANSACTIONS);
+    expect(health.body.outcomeIngest?.processedEventCount).toBe(SEEDED_OUTCOMES);
 
     const summary = await api<DataSummaryBody>("GET", "/api/data/summary");
     expect(summary.status).toBe(200);
@@ -500,7 +541,11 @@ describeWithStores("simopt API against disposable stores", () => {
       stories: STORY_TRANSACTIONS,
     });
     expect(summary.body.featureRows).toBe(SEEDED_TRANSACTIONS);
+    expect(summary.body.outcomeRows).toBe(SEEDED_OUTCOMES);
     expect(summary.body.lag).toBe(0);
+    expect(summary.body.outcomeLag).toBe(0);
+    expect(summary.body.outcomeIngest.processedEventCount).toBe(SEEDED_OUTCOMES);
+    expect(summary.body.ledger.outcomes).toBe(SEEDED_OUTCOMES);
     expect(summary.body.ledger.status).toBe("up");
     expect(summary.body.policy).toMatchObject({
       id: POLICY_ID,
@@ -518,27 +563,37 @@ describeWithStores("simopt API against disposable stores", () => {
       BASELINE_REVIEW_RATE,
     );
 
-    // The label coverage the dashboard and the data screen render. Temporary
-    // phase 2: the stored labels are gone and the outcome-derived view is phase
-    // 3, so every row is unknown and coverage is zero.
+    // The label coverage the dashboard and the data screen render: every seeded
+    // row is matured at the dataset label date, so the read-time derivation over
+    // the replica decides all of them.
     expect(summary.body.labels).toMatchObject({
       labelAsOf: "2026-02-28T23:59:59.999Z",
-      labeledRows: 0,
-      unknownRows: SEEDED_TRANSACTIONS,
-      coverage: 0,
+      labeledRows: SEEDED_TRANSACTIONS,
+      unknownRows: 0,
+      coverage: 1,
     });
-    // The story sample: capped at seven, newest occurrence first, with the
-    // temporary unknown label view and the report-only score.
+    // The story sample: capped at seven, newest occurrence first, each with the
+    // label derived from its own observations and the report-only score.
     expect(summary.body.stories).toHaveLength(Math.min(STORY_TRANSACTIONS, STORY_ROW_LIMIT));
     const storyOccurrences = summary.body.stories.map((row) => row.occurredAt);
     expect([...storyOccurrences].sort().reverse()).toEqual(storyOccurrences);
     for (const row of summary.body.stories) {
-      expect(row.riskOutcome).toBe("unknown");
-      expect(row.riskType).toBe("none");
-      expect(row.outcomeSource).toBe("pending");
+      expect(["bad", "clean"]).toContain(row.riskOutcome);
+      expect(["chargeback", "audit_finding", "manager_override", "assumed_clean"]).toContain(
+        row.outcomeSource,
+      );
+      expect(row.labelMaturedAt).toBe(
+        new Date(new Date(row.occurredAt).getTime() + 90 * 86_400_000).toISOString(),
+      );
       expect(row.amountCents).toBeGreaterThan(0);
       expect(row.riskScore).toBeGreaterThanOrEqual(0);
     }
+    // The story cases the seed makes risky are bad, the cleared one is clean.
+    const storyByTransaction = new Map(
+      summary.body.stories.map((row) => [row.transactionId, row]),
+    );
+    expect(storyByTransaction.get("txn_story_gambling")?.riskOutcome).toBe("bad");
+    expect(storyByTransaction.get("txn_story_vendor")?.riskOutcome).toBe("clean");
   });
 
   it("lists and reads the seeded policy", async () => {
@@ -854,6 +909,9 @@ describeWithStores("simopt API against disposable stores", () => {
       });
       expect(simulation.body.dataset.ingest.processedEventCount).toBe(SEEDED_TRANSACTIONS);
       expect(simulation.body.dataset.lag).toBe(0);
+      // The label view was derived from a caught-up replica, and the response says so.
+      expect(simulation.body.dataset.outcomeIngest.processedEventCount).toBe(SEEDED_OUTCOMES);
+      expect(simulation.body.dataset.outcomeLag).toBe(0);
       expect(simulation.body.flips.total).toBe(0);
 
       // A compact decision carries the identity, action, label, and score fields.
@@ -868,6 +926,18 @@ describeWithStores("simopt API against disposable stores", () => {
         riskOutcome: expect.stringMatching(/^(bad|clean|unknown)$/),
         riskScore: expect.any(Number),
       });
+
+      // The reference label distribution, derived at read time from the replica:
+      // 5,400 bad rows and 24,610 assumed/observed clean ones, no unknowns.
+      const labels = { bad: 0, clean: 0, unknown: 0 };
+      for (const row of simulation.body.decisions) labels[row.riskOutcome] += 1;
+      expect(labels).toEqual({ bad: BAD_LABELS, clean: CLEAN_LABELS, unknown: 0 });
+      const badSources = new Set(
+        simulation.body.decisions
+          .filter((row) => row.riskOutcome === "bad")
+          .map((row) => row.outcomeSource),
+      );
+      expect([...badSources].sort()).toEqual(["audit_finding", "chargeback"]);
     },
     SIMULATION_TIMEOUT_MS,
   );
@@ -1156,6 +1226,8 @@ describeWithStores("simopt API against disposable stores", () => {
       });
       expect(first.body.dataset.ingest.processedEventCount).toBe(SEEDED_TRANSACTIONS);
       expect(first.body.dataset.lag).toBe(0);
+      expect(first.body.dataset.outcomeIngest.processedEventCount).toBe(SEEDED_OUTCOMES);
+      expect(first.body.dataset.outcomeLag).toBe(0);
 
       const second = await api<OptimizationBody>("POST", "/api/optimize", {
         baselineVersionId: BASELINE_VERSION_ID,
@@ -1262,6 +1334,20 @@ describeWithStores("simopt API against disposable stores", () => {
       rowCount: SEEDED_TRANSACTIONS,
       labelAsOf: DEFAULT_LABEL_AS_OF.toISOString(),
     });
+
+    // The outcome replica the label view derives from: one logical row per
+    // source observation, and a caught-up outcome watermark.
+    const [outcomes] = await ch.executor.query<{ rows: number | string; distinct: number | string }>(
+      `SELECT count() AS rows, uniqExact(outcome_id) AS distinct
+         FROM ${ch.settings.database}.transaction_outcomes FINAL`,
+    );
+    expect(Number(outcomes?.rows)).toBe(SEEDED_OUTCOMES);
+    expect(Number(outcomes?.distinct)).toBe(SEEDED_OUTCOMES);
+    const outcomeWatermark = await readOutcomeWatermark({
+      executor: ch.executor,
+      database: ch.settings.database,
+    });
+    expect(outcomeWatermark.processedEventCount).toBe(SEEDED_OUTCOMES);
 
     // The stored baseline metrics are the ones the simulation recomputed.
     const { rows: seeded } = await control.query<{ metrics: { reviewRate: number } }>(

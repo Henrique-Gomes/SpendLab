@@ -1,7 +1,7 @@
 /**
  * Read-only analytics state for `GET /health` and `GET /api/data/summary`
- * (task 2.3; label coverage and the story sample from task 5.2a; outcome state
- * from `transaction-outcomes` phase 2).
+ * (task 2.3; derived label coverage and the story sample from
+ * `transaction-outcomes` phase 3).
  *
  * Both endpoints answer the same questions about the pipeline, so both read them
  * here instead of through the write path. Since the ClickHouse swap there is no
@@ -17,26 +17,34 @@
  *   the **outcome ingest watermark** the singleton `outcome_ingest_state` row,
  *   both read with `FINAL` and both independent;
  * - the **outcome replica row count** is `transaction_outcomes FINAL`;
- * - the **label coverage** and the **story sample** the dashboard and the data
- *   screen render are `FINAL` reads filtered by the dataset's feature version.
- *
- * Label coverage is temporarily zero: phase 2 removed the stored label columns
- * and the outcome-derived label view is phase 3. The story sample still renders
- * its rows, with the same temporary `unknown`/`pending` label view (see
- * `src/sim/labels.ts`). Both are documented as phase-2 behavior, not a contract
- * change.
+ * - the **label coverage** and the **story sample** are derived at read time from
+ *   the replica: the coverage is the label view of every dataset row at the
+ *   dataset label date (`deriveLabels`, so row maturity decides it), and each
+ *   story row reports the label of its own observations (see
+ *   `src/sim/labels.ts`).
  *
  * `FINAL` is mandatory: the consumer appends a feature version repeatedly (one
  * insert per batch, and a redelivery inserts again), so a read without it would
- * count duplicates until a background merge collapses them.
+ * count duplicates until a background merge collapses them. The same holds for
+ * the outcome replica.
+ *
+ * The coverage read pulls the dataset's `(transactionId, occurredAt)` pairs only —
+ * 30,010 rows of two small columns — because the derivation needs nothing else
+ * from a feature row; the full rows are read by simulation and optimization.
  *
  * The reader takes a `ClickHouseAnalyticsTarget` (executor + validated database)
  * so the service can share one client and the tests can hand it a scripted fake.
  * Nothing here imports a Prisma client.
  */
 
-import { DEFAULT_LABEL_AS_OF, labelSummary, maturityCutoff } from "@spendlab/domain/labels";
-import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
+import {
+  DEFAULT_LABEL_AS_OF,
+  deriveLabels,
+  labelSummary,
+  maturityCutoff,
+  summarizeLabels,
+} from "@spendlab/domain/labels";
+import type { LabelRowInput, OutcomeSource, RiskOutcome, RowLabel } from "@spendlab/domain/labels";
 import { createClickHouseConnection } from "../clickhouse/client.js";
 import { qualifiedFeatureTable } from "../clickhouse/ddl.js";
 import {
@@ -55,7 +63,13 @@ import {
   type DatasetMetadata,
   type IngestWatermark,
 } from "./dataset.js";
-import { derivedRowLabel } from "../sim/labels.js";
+import {
+  outcomesByTransaction,
+  readLabelInputs,
+  readReplicaOutcomes,
+  type ReplicaOutcome,
+} from "./outcomes.js";
+import { derivedRowLabel, toOutcomeEvents } from "../sim/labels.js";
 
 /** Health/summary key for the analytics store (now ClickHouse). */
 export const ANALYTICS_STORE_NAME = "analytics";
@@ -97,7 +111,7 @@ export interface AnalyticsStats {
 }
 
 /**
- * Label coverage at the dataset label date (task 5.2a).
+ * Label coverage at the dataset label date (task 5.2a, derived label view).
  *
  * These are the numbers the pre-split `apps/web/src/lib/dataset.ts`
  * (`loadDatasetMetadata`) computed for the dashboard and the data screen: rows
@@ -105,9 +119,9 @@ export interface AnalyticsStats {
  * (`bad`/`clean`), out of the dataset's row count. Rows still inside their
  * maturity window are reported as unknown and are never counted as clean.
  *
- * **Temporary (phase 2):** the decided labels came from the feature-row columns
- * that phase 2 removed, so coverage is zero until phase 3 derives labels from
- * the `transaction_outcomes` replica. The shape of this block is unchanged.
+ * The numbers come from the same derivation the metrics and the optimizer use
+ * (`deriveLabels` over the replica plus each row's occurrence time), so the
+ * dashboard cannot report coverage that disagrees with a simulation.
  */
 export interface LabelCoverage {
   /** ISO 8601 label date the 90-day maturity gate used. */
@@ -121,13 +135,12 @@ export interface LabelCoverage {
 }
 
 /**
- * One dashboard "policy case": a story transaction with its label view.
+ * One dashboard "policy case": a story transaction with its derived label view.
  *
- * `riskOutcome`/`outcomeSource`/`labelMaturedAt` come from the shared label view
- * (`src/sim/labels.ts`), which is the temporary `unknown`/`pending` view with the
- * row's maturity date until phase 3 derives labels from outcomes. `riskScore` is
- * report-only and reported as `0` when the payload carried none, like the
- * simulation responses.
+ * `riskOutcome`/`riskType`/`outcomeSource`/`labelMaturedAt` come from the shared
+ * read-time derivation over the story row's own observations
+ * (`src/sim/labels.ts`). `riskScore` is report-only and reported as `0` when the
+ * payload carried none, like the simulation responses.
  */
 export interface StoryRow {
   transactionId: string;
@@ -213,11 +226,16 @@ export interface StoryRowSource {
 }
 
 /** Project one stored story row into the response row through the label view. */
-export function storyRow(source: StoryRowSource, labelAsOf: Date): StoryRow {
+export function storyRow(
+  source: StoryRowSource,
+  labelAsOf: Date,
+  outcomes: readonly ReplicaOutcome[] = [],
+): StoryRow {
   const occurredAt = new Date(source.occurredAt);
   const label = derivedRowLabel(
     { transactionId: source.transactionId, occurredAt },
     labelAsOf,
+    outcomes,
   );
 
   return {
@@ -233,6 +251,21 @@ export function storyRow(source: StoryRowSource, labelAsOf: Date): StoryRow {
     labelMaturedAt: label.labelMaturedAt.toISOString(),
     riskScore: source.riskScore ?? 0,
   };
+}
+
+/**
+ * The label view of a whole dataset: one label per `(transactionId, occurredAt)`
+ * pair, derived exactly as the metrics and the optimizer derive it.
+ *
+ * Used by the data summary's coverage block, which must agree with a simulation
+ * over the same dataset and label date.
+ */
+export function datasetLabels(
+  inputs: readonly LabelRowInput[],
+  outcomes: readonly ReplicaOutcome[],
+  labelAsOf: Date,
+): RowLabel[] {
+  return deriveLabels(inputs, toOutcomeEvents(outcomes), labelAsOf);
 }
 
 /** The read seam the routes depend on. */
@@ -330,20 +363,39 @@ export function createClickHouseAnalyticsStatsStore(
   }
 
   async function readExtras(): Promise<DatasetExtras> {
-    // The aggregate names the dataset; the story sample is independent.
-    const [aggregate, stories] = await Promise.all([
-      readDatasetAggregate(target),
+    // The aggregate names the dataset (feature version and row count) before the
+    // label reads can be scoped to it.
+    const aggregate = await readDatasetAggregate(target);
+    const featureVersion = aggregate.featureVersion;
+
+    const [stories, labelInputs, outcomes] = await Promise.all([
       target.executor.query<StoryDbRow>(selectStoryRowsSql(target.database), {
         limit: STORY_ROW_LIMIT,
       }),
+      featureVersion === null
+        ? Promise.resolve<LabelRowInput[]>([])
+        : readLabelInputs(target, featureVersion),
+      readReplicaOutcomes(target),
     ]);
 
     const window = labelCoverageWindow(DEFAULT_LABEL_AS_OF.toISOString());
-    const projected = stories.map((story) =>
-      storyRow(
+    const byTransaction = outcomesByTransaction(outcomes);
+
+    const labels =
+      featureVersion !== null && aggregate.rowCount > 0
+        ? labelCoverage(
+            window,
+            aggregate.rowCount,
+            summarizeLabels(datasetLabels(labelInputs, outcomes, window.labelAsOf)).labeled,
+          )
+        : null;
+
+    const projected = stories.map((story) => {
+      const occurredAt = parseClickHouseDateTime(story.occurred_at).toISOString();
+      return storyRow(
         {
           transactionId: story.transaction_id,
-          occurredAt: parseClickHouseDateTime(story.occurred_at).toISOString(),
+          occurredAt,
           employeeName: story.employee_name,
           merchantName: story.merchant_name,
           merchantCategory: story.merchant_category,
@@ -351,15 +403,9 @@ export function createClickHouseAnalyticsStatsStore(
           riskScore: story.risk_score,
         },
         window.labelAsOf,
-      ),
-    );
-
-    // Temporary (phase 2): no stored labels and no outcome-derived view yet, so
-    // every row is unknown. Phase 3 replaces the zero with the derivation.
-    const labels =
-      aggregate.featureVersion !== null && aggregate.rowCount > 0
-        ? labelCoverage(window, aggregate.rowCount, 0)
-        : null;
+        byTransaction.get(story.transaction_id) ?? [],
+      );
+    });
 
     return { labels, stories: projected };
   }

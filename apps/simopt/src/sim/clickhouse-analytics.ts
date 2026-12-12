@@ -1,5 +1,6 @@
 /**
- * ClickHouse reads for simulation, evaluation, and optimization (task 2.2).
+ * ClickHouse reads for simulation, evaluation, and optimization (task 2.2;
+ * outcome replica reads in `transaction-outcomes` phase 3).
  *
  * The reader selects feature rows by the dataset's `featureVersion` and an
  * `occurredAt` window, exactly as the Postgres adapter did:
@@ -17,11 +18,18 @@
  * would see duplicate deliveries until a background merge collapsed them. The
  * deduplicated view is the analytics state decisions are made from.
  *
+ * The same holds for the `transaction_outcomes` replica, which
+ * {@link AnalyticsReader.loadOutcomeRows}/{@link AnalyticsReader.findOutcomeRows}
+ * read with `FINAL` and hand to the label view. One read per request is enough:
+ * the replica is bounded by the dataset (~20k observations for 30k transactions),
+ * and the join by transaction id happens in memory in `src/sim/labels.ts`.
+ *
  * The dataset metadata is derived from the rows themselves
  * (`src/analytics/dataset.ts`): there is no `FeatureMeta` table any more.
  */
 
 import { DEFAULT_LABEL_AS_OF } from "@spendlab/domain/labels";
+import { readReplicaOutcomes } from "../analytics/outcomes.js";
 import { createClickHouseConnection } from "../clickhouse/client.js";
 import { FEATURE_ROW_COLUMNS, qualifiedFeatureTable } from "../clickhouse/ddl.js";
 import {
@@ -46,6 +54,7 @@ import type {
   FeatureRow,
   FeatureRowQuery,
   FeatureRowsResult,
+  OutcomeRow,
 } from "./types.js";
 
 /** Minimal logger seam; `app.log` satisfies it. */
@@ -210,6 +219,14 @@ export function createClickHouseAnalyticsReader(
     return row === undefined ? null : toFeatureRow(row);
   }
 
+  async function loadOutcomeRows(): Promise<OutcomeRow[]> {
+    return readReplicaOutcomes(target);
+  }
+
+  async function findOutcomeRows(transactionId: string): Promise<OutcomeRow[]> {
+    return readReplicaOutcomes(target, { transactionIds: [transactionId] });
+  }
+
   async function close(): Promise<void> {
     await connection?.close().catch((error: unknown) => {
       logger?.error({ err: describeError(error) }, "analytics read client could not be closed");
@@ -225,6 +242,8 @@ export function createClickHouseAnalyticsReader(
     findFeatureMeta,
     loadFeatureRows,
     findFeatureRow,
+    loadOutcomeRows,
+    findOutcomeRows,
     close,
   };
 }

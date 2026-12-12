@@ -12,6 +12,11 @@ import { FEATURE_VERSION } from "@spendlab/domain/features";
 import { createFakeClickHouse, type FakeFeatureRow } from "../clickhouse/testing.js";
 import type { ClickHouseStoredFeatureRow } from "../clickhouse/mapper.js";
 import {
+  selectLabelInputsSql,
+  selectReplicaOutcomesForSql,
+  selectReplicaOutcomesSql,
+} from "../analytics/outcomes.js";
+import {
   createClickHouseAnalyticsReader,
   orderFeatureRows,
   selectFeatureRowSql,
@@ -191,6 +196,73 @@ describe("createClickHouseAnalyticsReader", () => {
       transactionId: "txn_b",
     });
     await expect(analytics.findFeatureRow("txn_missing")).resolves.toBeNull();
+  });
+
+  it("reads the outcome replica for the label view (whole and by transaction)", async () => {
+    const { fake, reader: analytics } = reader();
+    await fake.executor.insert("spendlab.transaction_outcomes", [
+      {
+        outcome_id: "oe_txn_a",
+        transaction_id: "txn_a",
+        source: "chargeback",
+        outcome: "bad",
+        risk_type: "velocity",
+        observed_at: "2025-05-02 10:00:00.000",
+        amount_cents: 4_200,
+      },
+      {
+        outcome_id: "oe_txn_b",
+        transaction_id: "txn_b",
+        source: "manager_override",
+        outcome: "clean",
+        risk_type: "none",
+        observed_at: "2025-02-02 10:00:00.000",
+        amount_cents: null,
+      },
+    ]);
+
+    const all = await analytics.loadOutcomeRows();
+    expect(all.map((outcome) => outcome.outcomeId)).toEqual(["oe_txn_a", "oe_txn_b"]);
+    expect(all[0]).toEqual({
+      outcomeId: "oe_txn_a",
+      transactionId: "txn_a",
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "velocity",
+      observedAt: new Date("2025-05-02T10:00:00.000Z"),
+      amountCents: 4_200,
+    });
+
+    await expect(analytics.findOutcomeRows("txn_b")).resolves.toEqual([
+      {
+        outcomeId: "oe_txn_b",
+        transactionId: "txn_b",
+        source: "manager_override",
+        outcome: "clean",
+        riskType: "none",
+        observedAt: new Date("2025-02-02T10:00:00.000Z"),
+        amountCents: null,
+      },
+    ]);
+    await expect(analytics.findOutcomeRows("txn_missing")).resolves.toEqual([]);
+  });
+
+  it("reports an empty replica instead of failing: no observation is a valid state", async () => {
+    const { reader: analytics } = reader();
+
+    await expect(analytics.loadOutcomeRows()).resolves.toEqual([]);
+    await expect(analytics.findOutcomeRows("txn_a")).resolves.toEqual([]);
+  });
+
+  it("uses FINAL for the outcome and label-input reads", () => {
+    for (const statement of [selectReplicaOutcomesSql("spendlab"), selectReplicaOutcomesForSql("spendlab")]) {
+      expect(statement).toContain("FINAL");
+      expect(statement).toContain("spendlab.transaction_outcomes");
+    }
+    const inputs = selectLabelInputsSql("spendlab");
+    expect(inputs).toContain("FINAL");
+    expect(inputs).toContain("spendlab.policy_feature_rows");
+    expect(inputs).toContain("WHERE feature_version = {featureVersion:String}");
   });
 
   it("maps a stored row including createdAt", () => {

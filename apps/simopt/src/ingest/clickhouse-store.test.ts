@@ -107,7 +107,7 @@ describe("createClickHouseFeatureStore", () => {
       is_new_merchant: true,
       hour_of_day: 10,
       // The event's report-only risk-engine field, verbatim. Labels are not on
-      // the row: the outcome replica feeds the read-time view in phase 3.
+      // the row: the outcome replica feeds the read-time label view.
       risk_score: 78,
     });
   });

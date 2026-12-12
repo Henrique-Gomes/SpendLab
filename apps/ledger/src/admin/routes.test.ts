@@ -12,7 +12,7 @@ const SUMMARY: ResetSummary = {
     featureVersion: "features-v1",
     fingerprint: FINGERPRINT,
     transactions: 30_010,
-    outcomes: 5_400,
+    outcomes: 20_472,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -20,7 +20,14 @@ const SUMMARY: ResetSummary = {
     seededAt: "2026-01-02T03:04:05.000Z",
     lastTransactionAt: "2025-11-30T23:56:00.000Z",
   },
-  events: { purged: 30_010, outcomesPurged: 5_400, published: 30_010, failed: 0 },
+  events: {
+    purged: 30_010,
+    outcomesPurged: 20_472,
+    published: 30_010,
+    failed: 0,
+    outcomesPublished: 20_472,
+    outcomesFailed: 0,
+  },
   durationMs: 15_000,
 };
 

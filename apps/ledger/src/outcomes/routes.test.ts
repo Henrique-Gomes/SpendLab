@@ -46,6 +46,19 @@ function fakeOutcome(
         calls.push({ transactionId, observation });
         return result;
       },
+      async appendMany(observations) {
+        calls.push({
+          transactionId: observations[0]?.transactionId ?? "",
+          observation: {
+            source: observations[0]?.source ?? "chargeback",
+            outcome: observations[0]?.outcome ?? "bad",
+            riskType: observations[0]?.riskType ?? "none",
+            observedAt: observations[0]?.observedAt ?? new Date(0),
+            amountCents: observations[0]?.amountCents ?? null,
+          },
+        });
+        return { created: [committed], missing: [], published: { enqueued: 1, failed: 0, errors: [] } };
+      },
     },
   };
 }
@@ -53,6 +66,9 @@ function fakeOutcome(
 function failingOutcome(error: Error): OutcomeService {
   return {
     async append() {
+      throw error;
+    },
+    async appendMany() {
       throw error;
     },
   };

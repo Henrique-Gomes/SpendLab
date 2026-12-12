@@ -16,7 +16,7 @@
  *   - feature inputs and the report-only risk-engine fields only. The outcome
  *     labels (`risk_outcome`, `risk_type`, `outcome_source`,
  *     `label_matured_at`) were removed by `transaction-outcomes` phase 2 and are
- *     derived at read time from `transaction_outcomes` in phase 3;
+ *     derived at read time from `transaction_outcomes`;
  * - `transaction_outcomes` — the append-only replica of the ledger's
  *   `transaction_outcomes` source table:
  *   - `ReplacingMergeTree(received_at)`, ordered by

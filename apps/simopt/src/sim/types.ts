@@ -1,10 +1,11 @@
 /**
  * Analytics-store read types for simulation, evaluation, and optimization.
  *
- * The service reads `PolicyFeatureRow` from ClickHouse and nothing else:
- * policies come from `db-control` (`src/policies/`), the ledger is a peer read
- * over HTTP for lag, and no reader here joins a ledger table. That is why these
- * types are self-contained instead of reusing a generated client model in public
+ * The service reads `PolicyFeatureRow` from ClickHouse plus the observation rows
+ * of the `transaction_outcomes` replica, and nothing else: policies come from
+ * `db-control` (`src/policies/`), the ledger is a peer read over HTTP for lag,
+ * and no reader here joins a ledger table. That is why these types are
+ * self-contained instead of reusing a generated client model in public
  * signatures: the routes and the pure helpers must be testable without a
  * generated Prisma client or a database.
  *
@@ -13,10 +14,24 @@
  * row. The response builders preserve the pre-split JSON shape by falling back
  * as documented in `src/sim/view.ts`.
  *
- * Outcome labels are **not** on this row. `transaction-outcomes` phase 2 removed
- * the stored label columns; `src/sim/labels.ts` carries the temporary read-time
- * default until phase 3 derives labels from the `transaction_outcomes` replica.
+ * Outcome labels are **not** on this row. `transaction-outcomes` removed the
+ * stored label columns; `src/sim/labels.ts` derives `riskOutcome`, `riskType`,
+ * `outcomeSource`, and `labelMaturedAt` at read time from the outcome replica
+ * and the row's `occurredAt`.
  */
+
+/** One observation of the `transaction_outcomes` replica (`FINAL`-deduped). */
+export interface OutcomeRow {
+  outcomeId: string;
+  transactionId: string;
+  /** Provenance: `chargeback`, `audit_finding`, or `manager_override`. */
+  source: string;
+  /** Observed classification: `bad` or `clean`. */
+  outcome: string;
+  riskType: string;
+  observedAt: Date;
+  amountCents: number | null;
+}
 
 /** One live `PolicyFeatureRow` (the analytics store's own copy of a transaction). */
 export interface FeatureRow {
@@ -99,6 +114,11 @@ export interface FeatureRowQuery {
  * the analytics store holds no feature rows, exactly as the pre-split
  * `lib/sim/simulate.ts` did; the routes map that to `422 DATASET_NOT_SEEDED`.
  * Every implementation reads ClickHouse with `FINAL`.
+ *
+ * `loadOutcomeRows` and `findOutcomeRows` read the outcome replica (also
+ * `FINAL`). They never reject for an empty replica: no observations is a valid
+ * state (every matured row is then clean by assumption, and an immature row is
+ * unknown), which is what makes the label view a pure function of the two reads.
  */
 export interface AnalyticsReader {
   /** False when `CLICKHOUSE_URL` is unset; routes answer 503. */
@@ -113,5 +133,9 @@ export interface AnalyticsReader {
   loadFeatureRows(options?: FeatureRowQuery): Promise<FeatureRowsResult>;
   /** One feature row by transaction id (the single-transaction view). */
   findFeatureRow(transactionId: string): Promise<FeatureRow | null>;
+  /** Every observation of the `transaction_outcomes` replica, `FINAL`-deduped. */
+  loadOutcomeRows(): Promise<OutcomeRow[]>;
+  /** The observations of one transaction, `FINAL`-deduped. */
+  findOutcomeRows(transactionId: string): Promise<OutcomeRow[]>;
   close(): Promise<void>;
 }

@@ -1,11 +1,18 @@
 /**
  * Prisma-backed append for transaction outcomes.
  *
- * One interactive transaction checks that the transaction exists and inserts
- * the observation. The check and the insert commit together, so the endpoint
- * can distinguish "unknown transaction" (404, nothing written) from a stored
- * observation without a race. Nothing is updated: outcomes are append-only, and
- * the source row is never rewritten.
+ * One interactive transaction checks which transactions exist and inserts the
+ * observations. The check and the insert commit together, so the endpoint can
+ * distinguish "unknown transaction" (404, nothing written) from stored
+ * observations without a race, and the deterministic seed can append its 20,472
+ * observations a batch at a time instead of one round trip each.
+ *
+ * The single-row {@link OutcomeWriter.append} is the batch path with one
+ * element: there is exactly one write implementation, so the seed and
+ * `POST /transactions/:id/outcomes` cannot drift.
+ *
+ * Nothing is updated: outcomes are append-only, and a source row is never
+ * rewritten.
  *
  * The Prisma client is created lazily so the service still boots (and `/health`
  * reports the store down) without `LEDGER_DATABASE_URL`, and tests can point it
@@ -14,7 +21,19 @@
 
 import { Prisma, PrismaClient } from "#prisma";
 import { StoreUnavailableError } from "../transactions/errors.js";
-import type { NewTransactionOutcome, TransactionOutcomeRecord } from "./contract.js";
+import type {
+  AppendableOutcome,
+  NewTransactionOutcome,
+  TransactionOutcomeRecord,
+} from "./contract.js";
+
+/** What one batch append committed. */
+export interface AppendedOutcomes {
+  /** The committed rows, in input order. */
+  created: TransactionOutcomeRecord[];
+  /** Input transaction ids that do not exist; nothing was written for them. */
+  missing: string[];
+}
 
 /** Persistence seam for the outcome service. */
 export interface OutcomeWriter {
@@ -25,6 +44,13 @@ export interface OutcomeWriter {
    * resolves the committed row otherwise. Resolves only after the commit.
    */
   append(outcome: NewTransactionOutcome): Promise<TransactionOutcomeRecord | null>;
+  /**
+   * Append many observations in one transaction.
+   *
+   * Unknown transaction ids are reported in `missing` and are not written; every
+   * other observation is committed atomically. Resolves only after the commit.
+   */
+  appendMany(outcomes: readonly AppendableOutcome[]): Promise<AppendedOutcomes>;
   close(): Promise<void>;
 }
 
@@ -75,43 +101,74 @@ export function createPrismaOutcomeWriter(databaseUrl: string | undefined): Outc
     return client;
   }
 
-  return {
-    async append(outcome: NewTransactionOutcome): Promise<TransactionOutcomeRecord | null> {
-      const prisma = getClient();
+  /**
+   * Append observations in one transaction, reporting unknown transactions.
+   *
+   * Resolves only after the commit; a store failure is reported as
+   * `StoreUnavailableError`, exactly like intake.
+   */
+  async function appendMany(outcomes: readonly AppendableOutcome[]): Promise<AppendedOutcomes> {
+    if (outcomes.length === 0) {
+      return { created: [], missing: [] };
+    }
+    const prisma = getClient();
 
-      try {
-        return await prisma.$transaction(async (tx) => {
-          const transaction = await tx.transaction.findUnique({
-            where: { id: outcome.transactionId },
-            select: { id: true },
-          });
-          if (transaction === null) {
-            return null;
-          }
-
-          const data: Prisma.TransactionOutcomeUncheckedCreateInput = {
-            id: outcome.id,
-            transactionId: outcome.transactionId,
-            source: outcome.source,
-            outcome: outcome.outcome,
-            riskType: outcome.riskType,
-            observedAt: outcome.observedAt,
-            amountCents: outcome.amountCents,
-          };
-          return toRecord(await tx.transactionOutcome.create({ data }));
+    try {
+      return await prisma.$transaction(async (tx) => {
+        // One existence check for the whole batch: the seed appends against
+        // transactions it just committed, and the endpoint appends against one.
+        const ids = [...new Set(outcomes.map((outcome) => outcome.transactionId))];
+        const existing = await tx.transaction.findMany({
+          where: { id: { in: ids } },
+          select: { id: true },
         });
-      } catch (error) {
-        if (error instanceof StoreUnavailableError) {
-          throw error;
+        const known = new Set(existing.map((row) => row.id));
+
+        const missing = ids.filter((id) => !known.has(id));
+        const accepted = outcomes.filter((outcome) => known.has(outcome.transactionId));
+        if (accepted.length === 0) {
+          return { created: [], missing };
         }
-        if (isUnavailable(error)) {
-          throw new StoreUnavailableError(
-            `ledger store unavailable: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
+
+        const data: Prisma.TransactionOutcomeCreateManyInput[] = accepted.map((outcome) => ({
+          id: outcome.id,
+          transactionId: outcome.transactionId,
+          source: outcome.source,
+          outcome: outcome.outcome,
+          riskType: outcome.riskType,
+          observedAt: outcome.observedAt,
+          amountCents: outcome.amountCents,
+        }));
+        const rows = await tx.transactionOutcome.createManyAndReturn({ data });
+
+        // `createManyAndReturn` does not promise the input order; the
+        // observation ids make it deterministic again.
+        const byId = new Map(rows.map((row) => [row.id, toRecord(row)]));
+        const created = accepted
+          .map((outcome) => byId.get(outcome.id))
+          .filter((row): row is TransactionOutcomeRecord => row !== undefined);
+        return { created, missing };
+      });
+    } catch (error) {
+      if (error instanceof StoreUnavailableError) {
         throw error;
       }
+      if (isUnavailable(error)) {
+        throw new StoreUnavailableError(
+          `ledger store unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  return {
+    async append(outcome: NewTransactionOutcome): Promise<TransactionOutcomeRecord | null> {
+      const { created } = await appendMany([outcome]);
+      return created[0] ?? null;
     },
+
+    appendMany,
 
     async close(): Promise<void> {
       const active = client;

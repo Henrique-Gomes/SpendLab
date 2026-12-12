@@ -2,10 +2,11 @@
  * Analytics stats: totals, watermarks, outcome replica state, label coverage,
  * and the story sample.
  *
- * `transaction-outcomes` phase 2 removed the stored label columns, so label
- * coverage is temporarily zero and the story sample renders the shared
- * `unknown`/`pending` label view. The outcome replica count and its independent
- * watermark are part of the same read model as the transaction watermark.
+ * `transaction-outcomes` derives labels at read time, so the coverage block and
+ * the story sample are the same `deriveLabels` view the metrics and the
+ * optimizer use, computed from the replica and each row's occurrence time. The
+ * outcome replica count and its independent watermark are part of the same read
+ * model as the transaction watermark.
  */
 
 import { describe, expect, it } from "vitest";
@@ -15,11 +16,13 @@ import { createFakeClickHouse } from "../clickhouse/testing.js";
 import { EMPTY_WATERMARK } from "./dataset.js";
 import {
   createClickHouseAnalyticsStatsStore,
+  datasetLabels,
   labelCoverage,
   labelCoverageWindow,
   storyRow,
   type StoryRowSource,
 } from "./stats.js";
+import type { ReplicaOutcome } from "./outcomes.js";
 
 /** The seeded dataset's label date, as `FeatureMeta.labelAsOf` reports it. */
 const SEED_LABEL_AS_OF = "2026-02-28T23:59:59.999Z";
@@ -99,29 +102,105 @@ describe("labelCoverage", () => {
 });
 
 describe("storyRow", () => {
-  it("renders the temporary unknown label with the row's maturity date", () => {
+  const outcome = (overrides: Partial<ReplicaOutcome> = {}): ReplicaOutcome => ({
+    outcomeId: "oe_txn_story_1",
+    transactionId: "txn_story_1",
+    source: "chargeback",
+    outcome: "bad",
+    riskType: "near_cap",
+    observedAt: new Date("2026-02-28T23:56:00.000Z"),
+    amountCents: 48_000,
+    ...overrides,
+  });
+
+  it("reports the derived bad label of a matured story row", () => {
     const window = labelCoverageWindow(SEED_LABEL_AS_OF);
 
-    expect(storyRow(story(), window.labelAsOf)).toEqual({
+    expect(storyRow(story(), window.labelAsOf, [outcome()])).toEqual({
       transactionId: "txn_story_1",
       occurredAt: LAST_TRANSACTION_AT,
       employeeName: "Ada Lovelace",
       merchantName: "Northwind Software",
       merchantCategory: "software",
       amountCents: 48_000,
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
+      riskOutcome: "bad",
+      riskType: "near_cap",
+      outcomeSource: "chargeback",
       // `occurredAt + 90 days`, the maturity the label view reports.
       labelMaturedAt: "2026-02-28T23:56:00.000Z",
       riskScore: 71,
     });
   });
 
+  it("reports a manager-override clean label", () => {
+    const window = labelCoverageWindow(SEED_LABEL_AS_OF);
+
+    const row = storyRow(story(), window.labelAsOf, [
+      outcome({
+        source: "manager_override",
+        outcome: "clean",
+        riskType: "none",
+        observedAt: new Date("2025-12-01T23:56:00.000Z"),
+      }),
+    ]);
+
+    expect(row.riskOutcome).toBe("clean");
+    expect(row.outcomeSource).toBe("manager_override");
+  });
+
+  it("reports assumed clean when the matured row has no observation", () => {
+    const window = labelCoverageWindow(SEED_LABEL_AS_OF);
+    const row = storyRow(story(), window.labelAsOf, []);
+
+    expect(row.riskOutcome).toBe("clean");
+    expect(row.outcomeSource).toBe("assumed_clean");
+  });
+
+  it("reports a row still inside its window as unknown with its maturity date", () => {
+    const window = labelCoverageWindow(SEED_LABEL_AS_OF);
+    const immature = story({ occurredAt: "2025-12-15T09:00:00.000Z" });
+
+    const row = storyRow(immature, window.labelAsOf, []);
+
+    expect(row.riskOutcome).toBe("unknown");
+    expect(row.riskType).toBe("none");
+    expect(row.outcomeSource).toBe("pending");
+    expect(row.labelMaturedAt).toBe("2026-03-15T09:00:00.000Z");
+  });
+
   it("reports an absent score as zero, never a fabricated one", () => {
     const window = labelCoverageWindow(SEED_LABEL_AS_OF);
 
     expect(storyRow(story({ riskScore: null }), window.labelAsOf).riskScore).toBe(0);
+  });
+});
+
+describe("datasetLabels", () => {
+  it("decides every row of a matured dataset and counts the unknown ones", () => {
+    const window = labelCoverageWindow(SEED_LABEL_AS_OF);
+    const inputs = [
+      { transactionId: "txn_a", occurredAt: new Date(LAST_TRANSACTION_AT) },
+      { transactionId: "txn_b", occurredAt: new Date(LAST_TRANSACTION_AT) },
+      { transactionId: "txn_immature", occurredAt: new Date("2025-12-15T09:00:00.000Z") },
+    ];
+
+    const labels = datasetLabels(inputs, [
+      {
+        outcomeId: "oe_txn_b",
+        transactionId: "txn_b",
+        source: "chargeback",
+        outcome: "bad",
+        riskType: "velocity",
+        observedAt: new Date("2026-01-01T00:00:00.000Z"),
+        amountCents: null,
+      },
+    ], window.labelAsOf);
+
+    expect(labels.map((label) => [label.transactionId, label.riskOutcome])).toEqual([
+      ["txn_a", "clean"],
+      ["txn_b", "bad"],
+      ["txn_immature", "unknown"],
+    ]);
   });
 });
 
@@ -247,7 +326,7 @@ describe("ClickHouse analytics stats", () => {
     });
   });
 
-  it("reports zero label coverage and the newest story rows with the temporary label view", async () => {
+  it("derives the label coverage and the newest story rows from the replica", async () => {
     const fake = createFakeClickHouse();
     const rows = [
       storedRow("txn_story_old", "2025-11-10 10:00:00.000", {
@@ -268,6 +347,26 @@ describe("ClickHouse analytics stats", () => {
       );
     }
     await fake.executor.insert("spendlab.policy_feature_rows", rows);
+    await fake.executor.insert("spendlab.transaction_outcomes", [
+      {
+        outcome_id: "oe_txn_story_new",
+        transaction_id: "txn_story_new",
+        source: "chargeback",
+        outcome: "bad",
+        risk_type: "velocity",
+        observed_at: "2026-02-18 10:00:00.000",
+        amount_cents: 4_200,
+      },
+      {
+        outcome_id: "oe_txn_story_old",
+        transaction_id: "txn_story_old",
+        source: "manager_override",
+        outcome: "clean",
+        risk_type: "none",
+        observed_at: "2025-11-11 10:00:00.000",
+        amount_cents: 4_200,
+      },
+    ]);
 
     const stats = createClickHouseAnalyticsStatsStore({
       settings: SETTINGS,
@@ -275,23 +374,29 @@ describe("ClickHouse analytics stats", () => {
     });
 
     const extras = await stats.readExtras();
+    // Every row of the fixture is matured at the dataset label date, so the
+    // derived view decides all of them: coverage is full.
     expect(extras.labels).toEqual({
       labelAsOf: DEFAULT_LABEL_AS_OF.toISOString(),
-      labeledRows: 0,
-      unknownRows: rows.length,
-      coverage: 0,
+      labeledRows: rows.length,
+      unknownRows: 0,
+      coverage: 1,
     });
 
-    // Newest occurrence first, capped at seven.
+    // Newest occurrence first, capped at seven, each with its own derived label.
     expect(extras.stories).toHaveLength(7);
     expect(extras.stories[0]).toMatchObject({
       transactionId: "txn_story_new",
-      riskOutcome: "unknown",
-      outcomeSource: "pending",
-      riskType: "none",
+      riskOutcome: "bad",
+      riskType: "velocity",
+      outcomeSource: "chargeback",
       riskScore: 78,
     });
-    expect(extras.stories[1]).toMatchObject({ transactionId: "txn_story_old" });
+    expect(extras.stories[1]).toMatchObject({
+      transactionId: "txn_story_old",
+      riskOutcome: "clean",
+      outcomeSource: "manager_override",
+    });
   });
 
   it("reports no label coverage before the first batch", async () => {

@@ -206,6 +206,21 @@ export function createFakeClickHouse(): FakeClickHouse {
           return [{ outcome_rows: outcomeRows.size }] as Row[];
         }
 
+        // 2b. The outcome replica read (whole replica or a transaction filter),
+        //     the read the label view derives from.
+        if (statement.includes("FROM") && statement.includes("transaction_outcomes")) {
+          const filter = params?.transactionIds;
+          const wanted = Array.isArray(filter) ? new Set(filter.map(String)) : undefined;
+          const rows = [...outcomeRows.values()]
+            .filter((row) => wanted === undefined || wanted.has(row.transaction_id))
+            .sort(
+              (left, right) =>
+                left.transaction_id.localeCompare(right.transaction_id) ||
+                left.outcome_id.localeCompare(right.outcome_id),
+            );
+          return rows as Row[];
+        }
+
         // 3. The transaction and outcome watermarks. The outcome table is
         //    checked first because its name contains `ingest_state`.
         if (statement.includes("FROM") && statement.includes("outcome_ingest_state")) {
@@ -228,6 +243,24 @@ export function createFakeClickHouse(): FakeClickHouse {
         // 5. The reset's pre-truncate counts.
         if (statement.includes("count() AS feature_rows")) {
           return [{ feature_rows: all.length }] as Row[];
+        }
+
+        // 5b. Label inputs: only the identity and occurrence time of the
+        //     version. The feature-store read also starts with the same two
+        //     columns, so the absence of `amount_cents` is the discriminator.
+        if (
+          statement.includes("SELECT transaction_id,") &&
+          statement.includes("occurred_at") &&
+          !statement.includes("amount_cents")
+        ) {
+          const featureVersion = String(params?.featureVersion ?? "");
+          return all
+            .filter((row) => row.feature_version === featureVersion)
+            .sort(compareRows)
+            .map((row) => ({
+              transaction_id: row.transaction_id,
+              occurred_at: row.occurred_at,
+            })) as Row[];
         }
 
         // 6. One feature version, in reference order, with the optional range.

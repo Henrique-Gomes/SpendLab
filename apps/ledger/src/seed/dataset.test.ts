@@ -4,11 +4,17 @@ import {
   DATASET_FEATURE_VERSION,
   DATASET_SEED,
   DEPARTMENTS,
+  EXPECTED_AUDIT_FINDINGS,
+  EXPECTED_BAD_LABELS,
   EXPECTED_BASE_TRANSACTIONS,
   EXPECTED_CATEGORIES,
+  EXPECTED_CHARGEBACKS,
+  EXPECTED_CLEAN_LABELS,
   EXPECTED_DEPARTMENTS,
   EXPECTED_EMPLOYEES,
+  EXPECTED_MANAGER_OVERRIDES,
   EXPECTED_MERCHANTS,
+  EXPECTED_OUTCOME_OBSERVATIONS,
   EXPECTED_STORY_TRANSACTIONS,
   EXPECTED_SUPPORT_TRANSACTIONS,
   EXPECTED_TOTAL_AMOUNT_CENTS,
@@ -17,8 +23,10 @@ import {
   datasetFingerprint,
   deriveDatasetLabels,
   generateDataset,
+  labelDistribution,
   ledgerFingerprint,
   toIngestRequests,
+  toSeedOutcomes,
   totalAmountCents,
 } from "./dataset.js";
 import { parseIngestRequest } from "../transactions/validate.js";
@@ -171,7 +179,7 @@ describe("deterministic seed dataset", () => {
   );
 
   it(
-    "derives the deterministic outcome labels the later outcome seed will use",
+    "derives the deterministic outcome labels the seeded observations produce",
     () => {
       expect(labels.size).toBe(EXPECTED_TRANSACTIONS);
 
@@ -205,8 +213,42 @@ describe("deterministic seed dataset", () => {
 
       // The default label date (2026-02-28) matures the whole 2025 window.
       expect(byOutcome.unknown ?? 0).toBe(0);
-      expect(byOutcome.bad).toBe(5_400);
-      expect(byOutcome.clean).toBe(24_610);
+      expect(byOutcome.bad).toBe(EXPECTED_BAD_LABELS);
+      expect(byOutcome.clean).toBe(EXPECTED_CLEAN_LABELS);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    "generates the deterministic outcome observations the seed appends",
+    () => {
+      const outcomes = toSeedOutcomes(dataset);
+      expect(outcomes).toHaveLength(EXPECTED_OUTCOME_OBSERVATIONS);
+
+      const bySource: Record<string, number> = {};
+      for (const outcome of outcomes) {
+        bySource[outcome.source] = (bySource[outcome.source] ?? 0) + 1;
+        // The id is the generator's, so a reseed writes the same source rows.
+        expect(outcome.id).toBe(`oe_${outcome.transactionId}`);
+        expect(outcome.amountCents).toBeGreaterThan(0);
+        expect(outcome.riskType.length).toBeGreaterThan(0);
+        expect(Number.isNaN(outcome.observedAt.getTime())).toBe(false);
+      }
+      expect(bySource).toEqual({
+        chargeback: EXPECTED_CHARGEBACKS,
+        audit_finding: EXPECTED_AUDIT_FINDINGS,
+        manager_override: EXPECTED_MANAGER_OVERRIDES,
+      });
+
+      // Regeneration is identical: same rows, same order, same timestamps.
+      expect(toSeedOutcomes(generateDataset())).toEqual(outcomes);
+
+      // The observations reproduce the reference label distribution.
+      expect(labelDistribution(deriveDatasetLabels(dataset.rows).values())).toEqual({
+        bad: EXPECTED_BAD_LABELS,
+        clean: EXPECTED_CLEAN_LABELS,
+        unknown: 0,
+      });
     },
     TIMEOUT_MS,
   );

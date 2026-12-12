@@ -9,9 +9,9 @@
  *   the injected `getVersion` seam;
  * - feature rows and the dataset metadata are read from ClickHouse through
  *   `AnalyticsReader` (`FINAL`, analytics store only — no ledger table, no join);
- * - labels come from the stored feature-row label fields (`src/sim/labels.ts`),
- *   because the split removed the `OutcomeEvent` table and the ledger ships the
- *   derived labels in the event payload.
+ * - labels are derived at read time (`src/sim/labels.ts`) from the
+ *   `transaction_outcomes` replica and each row's `occurredAt`, at the label
+ *   date; nothing decides a label from a stored feature column.
  *
  * Everything else is behavior-preserving:
  *
@@ -220,8 +220,9 @@ export async function simulatePolicy(
  * Evaluate one transaction under one policy version.
  *
  * Uses the dataset's label date (default `2026-02-28`) for the label view, like
- * the pre-split endpoint; a missing `FeatureMeta` falls back to the default
- * label date instead of failing, because the row is what the request names.
+ * the pre-split endpoint, and reads only that transaction's observations from the
+ * replica; a missing `FeatureMeta` falls back to the default label date instead
+ * of failing, because the row is what the request names.
  */
 export async function evaluateTransaction(
   input: EvaluateInput,
@@ -230,14 +231,15 @@ export async function evaluateTransaction(
   const version = await deps.policies.getVersion(input.policyVersionId);
   if (version === null) throw new Error("POLICY_VERSION_NOT_FOUND");
 
-  const [row, meta] = await Promise.all([
+  const [row, meta, outcomes] = await Promise.all([
     deps.analytics.findFeatureRow(input.transactionId),
     deps.analytics.findFeatureMeta(),
+    deps.analytics.findOutcomeRows(input.transactionId),
   ]);
   if (row === null) throw new Error("TRANSACTION_NOT_FOUND");
 
   const labelAsOf = meta?.labelAsOf ?? DEFAULT_LABEL_AS_OF;
-  const label = derivedRowLabel(row, labelAsOf);
+  const label = derivedRowLabel(row, labelAsOf, outcomes);
 
   return {
     row: evaluationRowView(row, label),

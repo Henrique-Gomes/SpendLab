@@ -13,7 +13,7 @@ const FINGERPRINT = "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c52
 function totals(overrides: Partial<LedgerTotals> = {}): LedgerTotals {
   return {
     transactions: 30_010,
-    outcomes: 5_400,
+    outcomes: 20_472,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -51,6 +51,11 @@ function seedResult(overrides: Partial<SeedLedgerResult> = {}): SeedLedgerResult
     rejected: 0,
     eventsPublished: 30_010,
     eventsFailed: 0,
+    outcomes: 20_472,
+    outcomeBatches: 11,
+    outcomeEventsPublished: 20_472,
+    outcomeEventsFailed: 0,
+    labelDistribution: { bad: 5_400, clean: 24_610, unknown: 0 },
     ...overrides,
   };
 }
@@ -91,7 +96,7 @@ function fakeReset(options: FakeResetOptions = {}): FakeReset {
         if (options.purgeError) throw options.purgeError;
         return {
           transactions: options.purged ?? 30_010,
-          outcomes: options.outcomesPurged ?? 5_400,
+          outcomes: options.outcomesPurged ?? 20_472,
         };
       },
     },
@@ -123,7 +128,7 @@ describe("reset service", () => {
         featureVersion: "features-v1",
         fingerprint: FINGERPRINT,
         transactions: 30_010,
-        outcomes: 5_400,
+        outcomes: 20_472,
         employees: 107,
         merchants: 207,
         departments: 8,
@@ -131,7 +136,14 @@ describe("reset service", () => {
         seededAt: "2026-01-02T03:04:05.000Z",
         lastTransactionAt: "2025-11-30T23:56:00.000Z",
       },
-      events: { purged: 30_010, outcomesPurged: 5_400, published: 30_010, failed: 0 },
+      events: {
+        purged: 30_010,
+        outcomesPurged: 20_472,
+        published: 30_010,
+        failed: 0,
+        outcomesPublished: 20_472,
+        outcomesFailed: 0,
+      },
       durationMs: 1_500,
     });
   });
@@ -149,6 +161,8 @@ describe("reset service", () => {
       outcomesPurged: 0,
       published: 30_010,
       failed: 0,
+      outcomesPublished: 20_472,
+      outcomesFailed: 0,
     });
   });
 
@@ -214,6 +228,25 @@ describe("reset service", () => {
       /1010 of 30010 TransactionCreated event\(s\) could not be published/,
     );
     expect(calls).toEqual(["truncate", "purge", "seed"]);
+  });
+
+  it("fails when the reseeded outcome events were not all published", async () => {
+    const { service, calls } = fakeReset({
+      seed: seedResult({ outcomeEventsPublished: 20_000, outcomeEventsFailed: 472 }),
+    });
+
+    await expect(service.reset()).rejects.toThrow(
+      /472 of 20472 OutcomeObserved event\(s\) could not be published/,
+    );
+    expect(calls).toEqual(["truncate", "purge", "seed"]);
+  });
+
+  it("fails when the ledger does not hold the loader's outcome observations", async () => {
+    const { service } = fakeReset({ totals: totals({ outcomes: 5_400 }) });
+
+    await expect(service.reset()).rejects.toThrow(
+      /holds 5400 outcome observation\(s\); the loader reported 20472/,
+    );
   });
 
   it("fails when the ledger does not match the loader's fingerprint", async () => {

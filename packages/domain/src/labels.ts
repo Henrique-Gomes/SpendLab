@@ -56,6 +56,25 @@ export function maturityCutoff(labelAsOf: Date): Date {
   return new Date(labelAsOf.getTime() - MATURITY_WINDOW_DAYS * DAY_MS);
 }
 
+/**
+ * Derive the as-of label view from outcome observations.
+ *
+ * The documented precedence, applied in this order:
+ *
+ * 1. **As-of.** An observation counts only when it was made at or before
+ *    `labelAsOf`; a later observation belongs to a later label date and never
+ *    rewrites this one.
+ * 2. **Most severe.** A `bad` observation decides the row over any `clean` one.
+ * 3. **Latest.** Among observations of the deciding severity, the newest one
+ *    names the label, so its `outcomeSource`/`riskType` are the provenance the
+ *    row reports.
+ *
+ * Maturity is separate from severity: a row is `unknown` while
+ * `occurredAt + 90 days` is after `labelAsOf`, even if an early observation
+ * exists (see {@link labelMaturedAt}/{@link maturityCutoff}). A matured row with
+ * no deciding observation is `clean` by the documented assumption, with
+ * `outcomeSource: "assumed_clean"`.
+ */
 export function deriveLabels(
   rows: readonly LabelRowInput[],
   events: readonly OutcomeEventLike[],
@@ -68,8 +87,10 @@ export function deriveLabels(
     if (event.observedAt.getTime() > cutoff) continue;
     const entry = observed.get(event.transactionId) ?? {};
     const current = event.outcome === "bad" ? entry.bad : entry.clean;
-    const earlier = !current || event.observedAt.getTime() < current.observedAt.getTime();
-    if (earlier) {
+    // Latest of each severity: an equal timestamp keeps the last one seen, so
+    // the input order only breaks an exact tie.
+    const later = !current || event.observedAt.getTime() >= current.observedAt.getTime();
+    if (later) {
       if (event.outcome === "bad") entry.bad = event;
       else entry.clean = event;
     }

@@ -12,13 +12,18 @@
 - [x] 2.2 Consume `OutcomeObserved` in simopt and append to the replica idempotently; record the outcome watermark/processed count; health/data summary expose outcome lag. Add tests for duplicate, invalid payload, unknown version, and lag.
 - [x] 2.3 Update reset to truncate both feature rows and outcomes; rebuild/reconcile semantics from the Postgres source; update parity to compare feature-only rows and outcome rows.
 
-> Phase 2 note: the read path temporarily returns `unknown` labels, so label-dependent metrics and the optimizer return zero/422 until phase 3. The live CH table is migrated (four label columns dropped, 30,010 rows preserved), the outcome replica is empty, and the API integration suite is expected red until phase 3 restores the derived labels.
+> Phase 2 note: the read path temporarily returned `unknown` labels, so label-dependent metrics and the optimizer returned zero/422. Phase 3A (below) restores the derived labels; the read path now derives them from the replica.
 
 ## 3. Seed, reset, and derived labels
 
-- [ ] 3.1 Update the deterministic seed to write transaction outcomes to the ledger source and publish one event per outcome; keep the reference bad/clean distribution and labels as-of. Add parity tests.
-- [ ] 3.2 Remove labels from the feature-row reference/parity; add a shared read-time label derivation from outcomes (`labelAsOf`, 90-day maturity, source/risk type/maturity) and use it in metrics/coverage.
+- [x] 3.1 Update the deterministic seed to write transaction outcomes to the ledger source and publish one event per outcome; keep the reference bad/clean distribution and labels as-of. Add parity tests.
+  - The ledger seed appends the 20,472 generator observations through the feedback path (`OutcomeService.appendMany`, deterministic `oe_<transactionId>` ids), one `OutcomeObserved` v1 event each, and fails the run when the derived distribution is not the reference 5,400 bad / 24,610 clean at `2026-02-28`.
+  - Reset truncates the ledger (outcomes included), purges both queues, reseeds both streams, and verifies the source outcome count and both event streams, so the replica is restored by the drain and compared to the source by the parity suite.
+- [x] 3.2 Remove labels from the feature-row reference/parity; add a shared read-time label derivation from outcomes (`labelAsOf`, 90-day maturity, source/risk type/maturity) and use it in metrics/coverage.
+  - `src/sim/labels.ts` derives every label from the replica plus `occurredAt` (domain `deriveLabels`: as-of, then most severe, then latest of the deciding severity); the reader joins the feature rows and the replica in one read, and the data summary's coverage and story sample use the same derivation.
 - [ ] 3.3 Update simulation/evaluation/optimization/dashboard/data summary/compact decisions to consume the derived labels and outcome watermark/lag; keep the evaluator label-blind and the demo numbers.
+  - Phase 3A done: simulation, single-transaction evaluation, optimization, the policy-version metrics, the data summary coverage/story sample, and the compact decision rows read the derived labels; the evaluator stays label-blind and the documented numbers are restored (57.9% review / 11.8% bad approvals / 6.1% deny / $212,072; 7 evaluations → 20.4% review / 5.8% bad approvals).
+  - Left for 3B: the scene-level dashboard/story/compact-decision polish that belongs with the phase-4 demo surfaces.
 
 ## 4. Demo UI
 

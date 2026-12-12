@@ -15,9 +15,8 @@ export const OCCURRED_AT = new Date("2025-03-03T12:00:00.000Z");
 /**
  * One analytics feature row.
  *
- * Feature-only since `transaction-outcomes` phase 2: the row carries no outcome
- * label fields, and the read-time label view defaults them to
- * `unknown`/`none`/`pending` until phase 3.
+ * Feature-only since `transaction-outcomes`: the row carries no outcome label
+ * fields, and the read-time label view derives them from the outcome replica.
  */
 export function makeFeatureRow(overrides: Partial<FeatureRow> = {}): FeatureRow {
   const occurredAt = overrides.occurredAt ?? OCCURRED_AT;

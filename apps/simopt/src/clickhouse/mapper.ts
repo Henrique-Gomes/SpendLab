@@ -9,9 +9,8 @@
  * every computed column, and the consumers still decide which payload becomes a
  * row.
  *
- * The feature-row mapper deliberately carries no outcome labels: phase 2 removed
- * them from the table, and labels are derived from the outcome replica at read
- * time in phase 3.
+ * The feature-row mapper deliberately carries no outcome labels: the table holds
+ * features only, and labels are derived from the outcome replica at read time.
  *
  * Timestamps are formatted as ClickHouse's canonical `YYYY-MM-DD HH:MM:SS.mmm`
  * UTC text. On the way back, a space-separated value is interpreted as UTC — the

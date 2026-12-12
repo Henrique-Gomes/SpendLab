@@ -87,7 +87,10 @@ export function buildServer(
   });
 
   // Intake and reset share one ingest service: a reset row goes through exactly
-  // the validator, atomic writer, and publisher an HTTP batch does.
+  // the validator, atomic writer, and publisher an HTTP batch does. Outcomes
+  // share the feedback service the outcome endpoint uses, so a reset observation
+  // goes through exactly the writer and publisher `POST /transactions/:id/outcomes`
+  // uses.
   const ingest = createIngestService(transactionWriter, publisher, app.log);
   const outcomes = createOutcomeService(outcomeWriter, publisher, { logger: app.log });
   const ledgerMeta = createPrismaLedgerMetaStore(config.ledgerDatabaseUrl);
@@ -120,7 +123,7 @@ export function buildServer(
     reset: createResetService({
       ledger: ledgerStore,
       queue: queuePurger,
-      seed: () => seedLedger({ ingest, meta: ledgerMeta, logger: app.log }),
+      seed: () => seedLedger({ ingest, outcomes, meta: ledgerMeta, logger: app.log }),
       logger: app.log,
     }),
   });

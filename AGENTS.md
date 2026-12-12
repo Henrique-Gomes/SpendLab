@@ -146,10 +146,11 @@ Per-store: `db:{generate,migrate}:{ledger,control}` and `db:seed:ledger`. Init o
 ## Current seed
 
 - 30,010 transactions; 107 employees; 207 merchants; 2025 window.
+- 20,472 deterministic outcome observations in `transaction_outcomes`: 3,440 chargebacks, 1,960 audit findings, 15,072 manager overrides. Derived at the `2026-02-28` label date: 5,400 bad and 24,610 clean rows, 100% coverage.
 - Total spend $4,640,582.00; review rate 57.9%; bad approvals 11.8%; review cost $212,072.
 - Fingerprint `63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`.
 - Default optimizer (manual approvals, three default knobs): 7 evaluations, ~1–2s, 20.4% review, 5.8% bad approvals, 6.1% deny.
-- The seed loads the ledger through the ingest path and publishes one event per transaction. The fingerprint is ledger-side; after a drain, analytics rows must match the reference feature rows.
+- The seed loads the ledger through the ingest path and publishes one event per transaction, then appends the outcome observations through the feedback path and publishes one `OutcomeObserved` per observation. The fingerprint is ledger-side; after a drain, analytics rows must match the reference feature rows and the replica must match the source outcomes. Labels are a read-time view: one `deriveLabels` rule (as-of, then most severe, then latest of the deciding severity; 90-day maturity) joins the replica to each row's `occurredAt`.
 
 ## Local notes
 

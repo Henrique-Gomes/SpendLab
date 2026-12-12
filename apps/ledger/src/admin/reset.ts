@@ -9,18 +9,18 @@
  * 2. **purge** the `transaction-created` and `outcome-observed` queues, so the
  *    queues hold exactly the events this reset publishes;
  * 3. **reseed** through the deterministic seed loader, which commits every row
- *    through the same validator and atomic writer `POST /transactions` uses and
- *    publishes one `TransactionCreated` v1 event per row through the same
- *    publisher;
+ *    through the same validator and atomic writer `POST /transactions` uses,
+ *    appends the deterministic observations through the feedback path, and
+ *    publishes one `TransactionCreated` and one `OutcomeObserved` event per
+ *    committed row;
  * 4. **read back** the ledger totals and assert they match what the loader
- *    reported (count and fingerprint), so a silent write difference fails the
- *    reset instead of leaving a half-restored sandbox.
+ *    reported (transaction count and fingerprint, observation count), so a
+ *    silent write difference fails the reset instead of leaving a half-restored
+ *    sandbox.
  *
  * Reset is idempotent: it starts by emptying what it is about to rewrite, so a
  * second call — or a call after a failed one — reproduces the same ledger and the
  * same event stream. The ledger and the queue are the only stores it touches.
- * The deterministic outcome seed (which would republish `OutcomeObserved`
- * events) is a later phase; this reset still truncates and purges them.
  *
  * Failure policy: any step that fails, a seed that had to reject duplicates
  * (the truncate did not empty the ledger), or events that could not be published
@@ -64,6 +64,10 @@ export interface ResetEventSummary {
   published: number;
   /** Events the reseed could not enqueue. A reset with a non-zero value fails. */
   failed: number;
+  /** `OutcomeObserved` events the reseed enqueued, one per source outcome. */
+  outcomesPublished: number;
+  /** Outcome events the reseed could not enqueue. A reset with a non-zero value fails. */
+  outcomesFailed: number;
 }
 
 /** `200` body of `POST /admin/reset`. */
@@ -148,6 +152,13 @@ export function createResetService(deps: ResetDeps): ResetService {
         );
       }
 
+      if (seeded.outcomeEventsFailed > 0) {
+        throw new ResetError(
+          `${seeded.outcomeEventsFailed} of ${seeded.outcomes} OutcomeObserved ` +
+            "event(s) could not be published; the queue does not hold the reseeded outcome stream",
+        );
+      }
+
       const totals = await step("ledger totals failed", () => deps.ledger.totals());
 
       if (totals.transactions !== seeded.transactions || totals.fingerprint !== seeded.fingerprint) {
@@ -155,6 +166,13 @@ export function createResetService(deps: ResetDeps): ResetService {
           `the reseeded ledger does not match the loader: ` +
             `ledger rows=${totals.transactions} fingerprint=${totals.fingerprint ?? "null"}, ` +
             `loader rows=${seeded.transactions} fingerprint=${seeded.fingerprint}`,
+        );
+      }
+
+      if (totals.outcomes !== seeded.outcomes) {
+        throw new ResetError(
+          `the reseeded ledger holds ${totals.outcomes} outcome observation(s); the loader ` +
+            `reported ${seeded.outcomes}; the source outcome stream was not restored`,
         );
       }
 
@@ -178,6 +196,8 @@ export function createResetService(deps: ResetDeps): ResetService {
           outcomesPurged: purged.outcomes,
           published: seeded.eventsPublished,
           failed: seeded.eventsFailed,
+          outcomesPublished: seeded.outcomeEventsPublished,
+          outcomesFailed: seeded.outcomeEventsFailed,
         },
         durationMs: now() - startedAt,
       };
@@ -185,10 +205,12 @@ export function createResetService(deps: ResetDeps): ResetService {
       deps.logger?.info(
         {
           transactions: summary.dataset.transactions,
+          outcomes: summary.dataset.outcomes,
           fingerprint: summary.dataset.fingerprint,
           eventsPurged: summary.events.purged,
           outcomesPurged: summary.events.outcomesPurged,
           eventsPublished: summary.events.published,
+          outcomeEventsPublished: summary.events.outcomesPublished,
           durationMs: summary.durationMs,
         },
         "ledger reset complete",

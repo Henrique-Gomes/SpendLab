@@ -67,6 +67,15 @@ export interface ParsedOutcomeObservation {
 /** A new observation before the store assigns its `createdAt`. */
 export type NewTransactionOutcome = Omit<TransactionOutcomeRecord, "createdAt">;
 
+/**
+ * One observation an append can take.
+ *
+ * The id is part of the observation because the deterministic seed owns it
+ * (`oe_<transactionId>`), which is what makes a reseed produce identical source
+ * rows; the feedback endpoint lets the store generate a UUID instead.
+ */
+export type AppendableOutcome = NewTransactionOutcome;
+
 /** The committed source row, as the service, writer, and event builder share it. */
 export interface TransactionOutcomeRecord {
   id: string;

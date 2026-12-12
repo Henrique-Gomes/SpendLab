@@ -23,11 +23,11 @@
  *   contract carries.
  *
  * Outcome labels are *not* transaction fields: observations live in
- * `transaction_outcomes`, and the ledger appends them through the feedback
- * path (the deterministic outcome seed is a later phase). `deriveDatasetLabels`
- * stays here because the same in-memory reference derivation is what that seed
- * will use; labels never enter `PolicyContext` or the evaluator, and nothing
- * about them is sent to the policy store.
+ * `transaction_outcomes`, and the seed appends them through the feedback path
+ * ({@link toSeedOutcomes}). `deriveDatasetLabels` stays here because the same
+ * in-memory reference derivation is what the seed verifies the outcome
+ * distribution against; labels never enter `PolicyContext` or the evaluator, and
+ * nothing about them is sent to the policy store.
  *
  * The generator logic, constants, and draw order are a verbatim port of the
  * pre-split `apps/web/src/lib/seed.ts`; do not reorder a single draw without
@@ -44,7 +44,13 @@ import {
   type ComputedFeatures,
   type DatasetFingerprintInput,
 } from "@spendlab/domain/features";
-import { DEFAULT_LABEL_AS_OF, deriveLabels, type RowLabel } from "@spendlab/domain/labels";
+import {
+  DEFAULT_LABEL_AS_OF,
+  deriveLabels,
+  type EventSource,
+  type OutcomeKind,
+  type RowLabel,
+} from "@spendlab/domain/labels";
 import { generateOutcomeEvents } from "@spendlab/domain/outcomes";
 import { BLOCKED_CATEGORIES, defaultPolicyConfig } from "@spendlab/domain/policy";
 import { RISK_ENGINE_VERSION, riskEngineScore } from "@spendlab/domain/risk-engine";
@@ -81,6 +87,24 @@ export const EXPECTED_MERCHANTS = 207;
 export const EXPECTED_DEPARTMENTS = 8;
 export const EXPECTED_CATEGORIES = 9;
 export const EXPECTED_TOTAL_AMOUNT_CENTS = 464_058_200;
+
+/**
+ * Documented outcome-observation totals of the seeded dataset.
+ *
+ * The deterministic outcome generator emits one observation per risky
+ * transaction (a chargeback for a review label, an audit finding for a deny
+ * label) plus a manager override for every allow-labeled transaction the
+ * baseline policy would review or deny. The label view at the dataset label
+ * date (`DEFAULT_LABEL_AS_OF`) therefore decides every one of the 30,010 rows:
+ * 5,400 bad and 24,610 clean, which is the reference distribution the demo
+ * numbers depend on (57.9% review, 11.8% bad approvals).
+ */
+export const EXPECTED_OUTCOME_OBSERVATIONS = 20_472;
+export const EXPECTED_CHARGEBACKS = 3_440;
+export const EXPECTED_AUDIT_FINDINGS = 1_960;
+export const EXPECTED_MANAGER_OVERRIDES = 15_072;
+export const EXPECTED_BAD_LABELS = 5_400;
+export const EXPECTED_CLEAN_LABELS = 24_610;
 
 const START = Date.UTC(2025, 0, 1);
 const DAY = 86_400_000;
@@ -611,13 +635,51 @@ export function datasetFingerprint(rows: readonly SeedFeatureRow[]): string {
 }
 
 /**
- * Derive the outcome-label fields the event contract carries.
+ * One deterministic outcome observation the seed appends to the ledger source.
  *
- * Same derivation as the pre-split seed: synthetic outcome events generated from
- * the in-memory reference rows and the default policy config, then
+ * The id is the generator's (`oe_<transactionId>`), so a reseed writes exactly
+ * the same source rows and publishes the same `OutcomeObserved` payloads. An
+ * outcome belongs to a transaction, never to a policy version.
+ */
+export type SeedOutcome = {
+  id: string;
+  transactionId: string;
+  source: EventSource;
+  outcome: OutcomeKind;
+  riskType: string;
+  observedAt: Date;
+  amountCents: number | null;
+};
+
+/**
+ * The reference outcome observations of the dataset, in generation order.
+ *
+ * This is the pre-split seed's own generator (`@spendlab/domain/outcomes`) with
+ * the default policy configuration: a chargeback 90 days after a review label, an
+ * audit finding 90 days after a deny label, and a manager override one day after
+ * an allow-labeled transaction the baseline would review or deny. No wall clock
+ * and no random input are involved, so the rows are identical on every run.
+ */
+export function toSeedOutcomes(dataset: SeedDataset): SeedOutcome[] {
+  return generateOutcomeEvents(dataset.rows, defaultPolicyConfig).map((event) => ({
+    id: event.id,
+    transactionId: event.transactionId,
+    source: event.source,
+    outcome: event.outcome,
+    riskType: event.riskType,
+    observedAt: event.observedAt,
+    amountCents: event.amountCents,
+  }));
+}
+
+/**
+ * Derive the outcome-label fields the reference dataset reports.
+ *
+ * Same derivation as the pre-split seed: the synthetic outcome observations
+ * generated from the in-memory reference rows and the default policy config, then
  * `deriveLabels` at `DEFAULT_LABEL_AS_OF`. Returns one label per row keyed by
- * transaction id. Nothing here is persisted outside the ledger transaction rows,
- * and labels never enter policy context.
+ * transaction id. Nothing here is persisted: labels are a read-time view over the
+ * seeded outcomes, and they never enter policy context.
  */
 export function deriveDatasetLabels(
   rows: readonly SeedFeatureRow[],
@@ -625,6 +687,17 @@ export function deriveDatasetLabels(
   const events = generateOutcomeEvents(rows, defaultPolicyConfig);
   const labels = deriveLabels(rows, events, DEFAULT_LABEL_AS_OF);
   return new Map(labels.map((label) => [label.transactionId, label]));
+}
+
+/** How many rows the label view decides as bad/clean/unknown at the label date. */
+export function labelDistribution(
+  labels: Iterable<RowLabel>,
+): { bad: number; clean: number; unknown: number } {
+  const distribution = { bad: 0, clean: 0, unknown: 0 };
+  for (const label of labels) {
+    distribution[label.riskOutcome] += 1;
+  }
+  return distribution;
 }
 
 /**

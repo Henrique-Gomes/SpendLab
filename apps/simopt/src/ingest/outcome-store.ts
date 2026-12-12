@@ -21,8 +21,8 @@
  *   its jobs (`retryLimit: 0`) and keeps going. Loss is accepted, and the
  *   Postgres source can rebuild the replica;
  * - no feature-row update and no label derivation. An outcome is an observation,
- *   not a policy feature: it never rewrites a feature row, and the read-time
- *   label view is phase 3;
+ *   not a policy feature: it never rewrites a feature row, and the label view is
+ *   derived at read time from the replica (`src/sim/labels.ts`);
  * - no cross-table transaction. ClickHouse has none; the replica is derived.
  */
 

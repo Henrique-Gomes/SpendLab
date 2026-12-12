@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 import { hashConfig } from "@spendlab/domain/hash";
 import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import { makeFeatureMeta, makeFeatureRow, makePolicyVersion } from "../test-fixtures.js";
-import type { AnalyticsReader } from "../sim/types.js";
+import type { AnalyticsReader, OutcomeRow } from "../sim/types.js";
 import type { ControlStore } from "./store.js";
 import {
   createPolicyService,
@@ -120,6 +120,22 @@ function makeControl(
   return { control, calls };
 }
 
+/**
+ * The replica the metrics derive from: `txn_bad` carries a chargeback at its
+ * maturity, `txn_clean` has no observation and is assumed clean.
+ */
+const OUTCOMES: OutcomeRow[] = [
+  {
+    outcomeId: "oe_txn_bad",
+    transactionId: "txn_bad",
+    source: "chargeback",
+    outcome: "bad",
+    riskType: "velocity",
+    observedAt: new Date("2025-06-01T12:00:00.000Z"),
+    amountCents: 1_000,
+  },
+];
+
 function makeAnalytics(overrides: Partial<AnalyticsReader> = {}): AnalyticsReader {
   const rows = [
     makeFeatureRow({ transactionId: "txn_bad" }),
@@ -142,6 +158,12 @@ function makeAnalytics(overrides: Partial<AnalyticsReader> = {}): AnalyticsReade
     },
     async findFeatureRow() {
       return rows[0] ?? null;
+    },
+    async loadOutcomeRows() {
+      return OUTCOMES;
+    },
+    async findOutcomeRows(transactionId) {
+      return OUTCOMES.filter((outcome) => outcome.transactionId === transactionId);
     },
     async close() {},
     ...overrides,
@@ -205,14 +227,14 @@ describe("createPolicyVersion", () => {
       configHash: hashConfig(defaultPolicyConfig),
     });
     expect(calls.created).toHaveLength(1);
-    // Temporary phase 2: the stored labels are gone, so the metrics see two
-    // unknown rows and no label-dependent bad approvals.
+    // Both rows are matured at the label date; the bad label comes from the
+    // replica observation of `txn_bad`.
     expect(version.metrics).toMatchObject({
       total: 2,
       allow: 2,
-      badApprovals: 0,
-      labeled: 0,
-      unknown: 2,
+      badApprovals: 1,
+      labeled: 2,
+      unknown: 0,
     });
   });
 
@@ -342,9 +364,9 @@ describe("createActiveVersion (Save and Activate)", () => {
     expect(created.version.metrics).toMatchObject({
       total: 2,
       allow: 2,
-      badApprovals: 0,
-      labeled: 0,
-      unknown: 2,
+      badApprovals: 1,
+      labeled: 2,
+      unknown: 0,
     });
     // The policy points at the new version; the previous active is still in the
     // history with its own data.

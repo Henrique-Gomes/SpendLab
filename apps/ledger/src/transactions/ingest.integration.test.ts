@@ -1014,14 +1014,17 @@ async function seedThroughIngest(
 ): Promise<Awaited<ReturnType<typeof seedLedger>>> {
   const publisher = createPgBossPublisher({ queueDatabaseUrl: queueUrl });
   const meta = createPrismaLedgerMetaStore(ledgerUrl);
+  const outcomeWriter = createPrismaOutcomeWriter(ledgerUrl);
   try {
     return await seedLedger({
       ingest: createIngestService(createPrismaTransactionWriter(ledgerUrl), publisher),
+      outcomes: createOutcomeService(outcomeWriter, publisher),
       meta,
       logger: { info() {}, error() {} },
     });
   } finally {
     await publisher.close();
+    await outcomeWriter.close();
     await meta.close();
   }
 }

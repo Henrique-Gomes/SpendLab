@@ -235,9 +235,8 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
         }
 
         // The outcome replica is a second, independent derived table: after the
-        // drain it must hold exactly the source rows the reseed committed. In
-        // phase 2 the seeded source has no outcomes yet, so this verifies 0 = 0;
-        // phase 3's seed makes it a real parity check.
+        // drain it must hold exactly the source rows the reseed committed — the
+        // deterministic outcome seed's 20,472 observations.
         if (drain.outcomeRows !== ledger.dataset.outcomes) {
           throw new ResetError(
             `the analytics replica holds ${drain.outcomeRows} outcome rows for the ledger's ` +

@@ -1,24 +1,22 @@
 /**
  * Outcome labels for simulation, evaluation, and optimization.
  *
- * **Temporary phase-2 behavior.** Before `transaction-outcomes`, the label for a
- * transaction was stored on its feature row (`riskOutcome`, `riskType`,
- * `outcomeSource`, `labelMaturedAt`). Phase 2 removed those columns: labels are
- * now a read-time view over the `transaction_outcomes` replica, and the shared
- * derivation (join by transaction, apply `labelAsOf` and the 90-day maturity
- * rule) is phase 3. Until it lands, every row is reported as
- * `unknown`/`none`/`pending` with its maturity date (`occurredAt + 90 days`), so:
+ * Labels are **derived at read time**, never stored. A feature row carries policy
+ * inputs and the report-only risk-engine score; the label is a view over the
+ * transaction's observations in the `transaction_outcomes` replica plus the
+ * row's own `occurredAt`:
  *
- * - the response shape is unchanged and the evaluator stays label-blind;
- * - label-dependent metrics are honestly zero (`badApprovals`,
- *   `falseRejections`, coverage), while decision-mix metrics (review/deny/cost)
- *   are unaffected;
- * - the optimizer reports insufficient labeled data instead of optimizing
- *   against fabricated labels.
+ * - `bad` when a bad observation was made at or before the label date;
+ * - `clean` when the 90-day window elapsed and no bad observation exists
+ *   (`outcomeSource: "assumed_clean"` when nothing was ever observed);
+ * - `unknown` while the window is still open.
  *
- * Phase 3 replaces {@link derivedRowLabel} with the outcome join; every caller
- * (metrics, coverage, simulation, optimization, dashboard) already goes through
- * this module, so there is exactly one place to change.
+ * The precedence between several observations is the domain's documented rule
+ * (`@spendlab/domain/labels`, `deriveLabels`): as-of, then most severe, then
+ * latest of the deciding severity. This module only joins — it narrows the
+ * replica's stored strings to the label vocabulary, hands the pairs to
+ * `deriveLabels`, and keeps the result keyed by transaction id so every caller
+ * (metrics, coverage, simulation, optimization, dashboard) reads one view.
  *
  * Labels never enter `PolicyContext` or the evaluator; `src/sim/view.ts` is the
  * only place they are attached to a response.
@@ -26,12 +24,16 @@
 
 import {
   DEFAULT_LABEL_AS_OF,
+  deriveLabels,
   labelMaturedAt,
   summarizeLabels,
+  type EventSource,
   type LabelSummary,
+  type OutcomeEventLike,
+  type OutcomeKind,
   type RowLabel,
 } from "@spendlab/domain/labels";
-import type { AnalyticsReader, FeatureMetaRow, FeatureRow } from "./types.js";
+import type { AnalyticsReader, FeatureMetaRow, FeatureRow, OutcomeRow } from "./types.js";
 
 /** Feature rows plus their label view for one label date. */
 export interface LabeledRows {
@@ -60,60 +62,112 @@ export function resolveLabelAsOf(meta: FeatureMetaRow, requested?: Date): Date {
   return requested ?? meta.labelAsOf ?? DEFAULT_LABEL_AS_OF;
 }
 
+/** The observed sources the replica can hold; `assumed_clean`/`pending` are not observations. */
+const OBSERVED_SOURCES: readonly EventSource[] = [
+  "chargeback",
+  "audit_finding",
+  "manager_override",
+];
+
+const OBSERVED_OUTCOMES: readonly OutcomeKind[] = ["bad", "clean"];
+
+function isObservedSource(value: string): value is EventSource {
+  return (OBSERVED_SOURCES as readonly string[]).includes(value);
+}
+
+function isObservedOutcome(value: string): value is OutcomeKind {
+  return (OBSERVED_OUTCOMES as readonly string[]).includes(value);
+}
+
 /**
  * The fields a label view needs from a row.
  *
- * Phase 2 needs only identity and occurrence time; phase 3 adds the outcome
- * lookup, which is keyed by the same transaction id.
+ * Identity and occurrence time only: maturity is `occurredAt + 90 days`, and the
+ * outcome lookup is keyed by the transaction id.
  */
 export type LabelableRow = Pick<FeatureRow, "transactionId" | "occurredAt">;
 
 /**
- * The label view of one row at `labelAsOf`.
+ * Narrow replica rows to label observations.
  *
- * **Temporary (phase 2):** every row is `unknown` with its maturity date, because
- * the stored labels are gone and the outcome-based derivation arrives in phase 3.
- * `labelAsOf` is part of the signature (and the contract) but cannot change the
- * outcome until that derivation exists.
+ * A replica row whose stored `source`/`outcome` is outside the observation
+ * vocabulary cannot decide a label; it is dropped instead of being guessed at.
+ * The reader still reports the row (it is in the replica), and the derivation
+ * simply never sees it.
  */
-export function derivedRowLabel(row: LabelableRow, labelAsOf: Date): RowLabel {
-  // Phase 3 will gate the outcome selection on `labelAsOf`; phase 2 accepts it to
-  // keep the call contract intact, so it is referenced rather than omitted.
-  void labelAsOf;
-  return {
-    transactionId: row.transactionId,
-    riskOutcome: "unknown",
-    riskType: "none",
-    outcomeSource: "pending",
-    labelMaturedAt: labelMaturedAt(row.occurredAt),
-  };
-}
-
-/** The label view for every row, keyed by transaction id. */
-export function labelRows(
-  rows: readonly LabelableRow[],
-  labelAsOf: Date,
-): Map<string, RowLabel> {
-  return new Map(rows.map((row) => [row.transactionId, derivedRowLabel(row, labelAsOf)]));
+export function toOutcomeEvents(outcomes: readonly OutcomeRow[]): OutcomeEventLike[] {
+  const events: OutcomeEventLike[] = [];
+  for (const outcome of outcomes) {
+    if (!isObservedSource(outcome.source) || !isObservedOutcome(outcome.outcome)) {
+      continue;
+    }
+    events.push({
+      transactionId: outcome.transactionId,
+      source: outcome.source,
+      outcome: outcome.outcome,
+      riskType: outcome.riskType,
+      observedAt: outcome.observedAt,
+    });
+  }
+  return events;
 }
 
 /**
- * Load the dataset rows and their labels for the requested cutoff and label date.
+ * The label view of a set of rows at `labelAsOf`, keyed by transaction id.
+ *
+ * Pure: the same rows, observations, and label date always produce the same
+ * labels. Observations of transactions outside `rows` are ignored by the
+ * derivation, which is why a simulation over a window never sees a label from a
+ * row it did not read.
+ */
+export function deriveLabelMap(
+  rows: readonly LabelableRow[],
+  outcomes: readonly OutcomeRow[],
+  labelAsOf: Date,
+): Map<string, RowLabel> {
+  const events = toOutcomeEvents(outcomes);
+  const labels = deriveLabels(rows, events, labelAsOf);
+  return new Map(labels.map((label) => [label.transactionId, label]));
+}
+
+/**
+ * The label view of one row at `labelAsOf`.
+ *
+ * Same derivation as {@link deriveLabelMap} for a single row; used by the
+ * single-transaction evaluation, which reads only that transaction's outcomes.
+ */
+export function derivedRowLabel(
+  row: LabelableRow,
+  labelAsOf: Date,
+  outcomes: readonly OutcomeRow[] = [],
+): RowLabel {
+  const [label] = deriveLabels([row], toOutcomeEvents(outcomes), labelAsOf);
+  return label ?? pendingLabel(row);
+}
+
+/**
+ * Load the dataset rows and their derived labels for the requested cutoff and
+ * label date.
  *
  * Rejects with `DATASET_NOT_SEEDED` (propagated from `AnalyticsReader`) exactly
  * like the pre-split helper, which the simulate and optimize routes map to 422.
+ * The feature rows and the outcome replica are read in parallel: neither depends
+ * on the other, and the join is in memory.
  */
 export async function loadLabeledRows(
   reader: AnalyticsReader,
   options: LoadLabeledRowsOptions = {},
 ): Promise<LabeledRows> {
-  const { meta, rows } = await reader.loadFeatureRows({
-    asOf: options.asOf,
-    from: options.from,
-    to: options.to,
-  });
+  const [{ meta, rows }, outcomeRows] = await Promise.all([
+    reader.loadFeatureRows({
+      asOf: options.asOf,
+      from: options.from,
+      to: options.to,
+    }),
+    reader.loadOutcomeRows(),
+  ]);
   const labelAsOf = resolveLabelAsOf(meta, options.labelAsOf);
-  const labels = labelRows(rows, labelAsOf);
+  const labels = deriveLabelMap(rows, outcomeRows, labelAsOf);
 
   return {
     meta,

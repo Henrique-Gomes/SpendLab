@@ -1,44 +1,62 @@
 /**
- * Deterministic ledger seed loader (task 3.5).
+ * Deterministic ledger seed loader (task 3.5, outcomes in `transaction-outcomes`
+ * phase 3).
  *
- * The loader generates the reference dataset, carries the risk-engine fields
- * the `TransactionCreated` v1 contract requires, and then loads the rows through
- * the ledger *ingest path* — the same pure validator and atomic writer
+ * The loader generates the reference dataset, carries the risk-engine fields the
+ * `TransactionCreated` v1 contract requires, and then loads the rows through the
+ * ledger *ingest path* — the same pure validator and atomic writer
  * `POST /transactions` uses, in process. Each committed transaction is published
  * exactly once as a `TransactionCreated` v1 event (fire-and-forget: a publish
  * failure is reported, never fatal, because the ledger commit stands and the
  * loss is accepted).
  *
+ * After the transactions are committed it appends the deterministic outcome
+ * observations through the ledger's **feedback path** — the outcome service's
+ * append-many, the same writer and publisher
+ * `POST /transactions/:id/outcomes` uses — and publishes one `OutcomeObserved` v1
+ * event per observation. The observations are the reference generator's, so the
+ * read-time label view they produce is the documented 5,400 bad / 24,610 clean
+ * distribution; both numbers are verified before anything is written.
+ *
  * What it does **not** write, by design:
  *
- * - analytics feature rows, the analytics watermark, or dataset metadata —
- *   simopt derives those from the event stream;
- * - `TransactionOutcome` rows: the deterministic outcome seed is a later phase
- *   and goes through the feedback path, not this loader;
- * - policies, policy versions, the active pointer, or `FeatureMeta` — the
- *   control and analytics stores belong to simopt.
+ * - analytics feature rows, the outcome replica, the analytics watermarks, or
+ *   dataset metadata — simopt derives those from the two event streams;
+ * - policy versions, the active pointer, or `FeatureMeta` — the control store
+ *   belongs to simopt.
  *
  * The only extra write is `LedgerMeta`: the seed identity and the ledger
  * fingerprint, computed from the committed ledger rows and asserted against the
  * documented reference fingerprint.
  */
 
+import type { AppendableOutcome, TransactionOutcomeRecord } from "../outcomes/contract.js";
 import type { IngestService } from "../transactions/service.js";
 import { parseIngestRequest } from "../transactions/validate.js";
 import type { IngestBatch, IngestTransactionRequest } from "../transactions/contract.js";
 import {
   DATASET_FEATURE_VERSION,
   DATASET_SEED,
+  EXPECTED_BAD_LABELS,
+  EXPECTED_CLEAN_LABELS,
+  EXPECTED_OUTCOME_OBSERVATIONS,
   REFERENCE_FINGERPRINT,
   datasetFingerprint,
+  deriveDatasetLabels,
   generateDataset,
+  labelDistribution,
   ledgerFingerprint,
   toIngestRequests,
+  toSeedOutcomes,
   type SeedDataset,
+  type SeedOutcome,
 } from "./dataset.js";
 
 /** Rows per ingest batch. Each batch is one atomic write and one publish call. */
 export const SEED_BATCH_SIZE = 2_000;
+
+/** Outcome observations per append batch: one commit and one publish burst each. */
+export const SEED_OUTCOME_BATCH_SIZE = 2_000;
 
 /** `LedgerMeta` row written by the seed. The id is always `current`. */
 export interface LedgerMetaRecord {
@@ -71,6 +89,22 @@ export interface LedgerMetaStore {
   close(): Promise<void>;
 }
 
+/**
+ * The seed's write path for outcome observations: the ledger outcome service,
+ * narrowed to the batch append. A reseed therefore writes exactly what
+ * `POST /transactions/:id/outcomes` writes, plus the deterministic ids the
+ * generator owns.
+ */
+export interface SeedOutcomeAppender {
+  appendMany(
+    observations: readonly AppendableOutcome[],
+  ): Promise<{
+    created: readonly TransactionOutcomeRecord[];
+    missing: readonly string[];
+    published: { enqueued: number; failed: number; errors: string[] };
+  }>;
+}
+
 /** Minimal logger seam; the CLI and `app.log` both satisfy it. */
 export interface SeedLogger {
   info(context: Record<string, unknown>, message: string): void;
@@ -78,12 +112,16 @@ export interface SeedLogger {
 }
 
 export interface SeedLedgerDeps {
-  /** Commit-then-publish ingest service: the only write path the seed uses. */
+  /** Commit-then-publish ingest service: the only transaction write path the seed uses. */
   ingest: IngestService;
+  /** Commit-then-publish outcome service: the only outcome write path the seed uses. */
+  outcomes: SeedOutcomeAppender;
   meta: LedgerMetaStore;
   logger?: SeedLogger;
-  /** Rows per batch; defaults to {@link SEED_BATCH_SIZE}. */
+  /** Rows per transaction batch; defaults to {@link SEED_BATCH_SIZE}. */
   batchSize?: number;
+  /** Observations per append batch; defaults to {@link SEED_OUTCOME_BATCH_SIZE}. */
+  outcomeBatchSize?: number;
 }
 
 /** Everything the loader reports; also the CLI's stdout payload. */
@@ -114,6 +152,17 @@ export interface SeedLedgerResult {
   rejected: number;
   eventsPublished: number;
   eventsFailed: number;
+  /** Outcome observations committed to `transaction_outcomes`. */
+  outcomes: number;
+  /** Outcome append batches and their event counts. */
+  outcomeBatches: number;
+  outcomeEventsPublished: number;
+  outcomeEventsFailed: number;
+  /**
+   * Derived-label distribution of the seeded observations at the dataset label
+   * date: the reference 5,400 bad / 24,610 clean is asserted by the loader.
+   */
+  labelDistribution: { bad: number; clean: number; unknown: number };
 }
 
 export class SeedVerificationError extends Error {
@@ -175,20 +224,38 @@ async function ingestBatch(
   };
 }
 
+/** The observation shape the feedback service appends. */
+function toAppendable(outcome: SeedOutcome): AppendableOutcome {
+  return {
+    id: outcome.id,
+    transactionId: outcome.transactionId,
+    source: outcome.source,
+    outcome: outcome.outcome,
+    riskType: outcome.riskType,
+    observedAt: outcome.observedAt,
+    amountCents: outcome.amountCents,
+  };
+}
+
 /**
  * Load the deterministic dataset into an empty (or partially seeded) ledger.
  *
  * Re-running against an already-seeded ledger is safe: committed ids come back
  * as row-level `rejected` duplicates, nothing is republished, and the ledger
- * fingerprint is unchanged. Reseeding from scratch is `POST /admin/reset`'s job
- * (`src/admin/reset.ts`): it truncates the ledger and purges the queue before
- * calling this loader.
+ * fingerprint is unchanged. Outcomes are appended after the transactions, so a
+ * second run appends a second identical batch of observations (outcomes are
+ * append-only by contract; `POST /admin/reset` is the way back to one seeded
+ * set, because it truncates the ledger — outcomes included — before reseeding).
  */
 export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult> {
-  const { ingest, meta, logger } = deps;
+  const { ingest, outcomes, meta, logger } = deps;
   const batchSize = deps.batchSize ?? SEED_BATCH_SIZE;
+  const outcomeBatchSize = deps.outcomeBatchSize ?? SEED_OUTCOME_BATCH_SIZE;
   if (!Number.isInteger(batchSize) || batchSize < 1) {
     throw new Error(`batchSize must be a positive integer, received ${batchSize}`);
+  }
+  if (!Number.isInteger(outcomeBatchSize) || outcomeBatchSize < 1) {
+    throw new Error(`outcomeBatchSize must be a positive integer, received ${outcomeBatchSize}`);
   }
 
   const dataset = generateDataset();
@@ -199,9 +266,28 @@ export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult
     );
   }
 
-  // Feature rows are derived in memory only: no feature row, outcome row, or
-  // analytics metadata is ever persisted here. Outcome observations are seeded
-  // through the feedback path in a later phase.
+  // The outcome observations are the pre-split generator's; their derived-label
+  // distribution is what the documented demo numbers depend on, so it is checked
+  // before a single row is written.
+  const seedOutcomes = toSeedOutcomes(dataset);
+  const distribution = labelDistribution(deriveDatasetLabels(dataset.rows).values());
+  if (
+    seedOutcomes.length !== EXPECTED_OUTCOME_OBSERVATIONS ||
+    distribution.bad !== EXPECTED_BAD_LABELS ||
+    distribution.clean !== EXPECTED_CLEAN_LABELS ||
+    distribution.unknown !== 0
+  ) {
+    throw new SeedVerificationError(
+      `generated outcomes do not match the reference distribution: ` +
+        `${seedOutcomes.length} observations (expected ${EXPECTED_OUTCOME_OBSERVATIONS}), ` +
+        `labels bad=${distribution.bad} clean=${distribution.clean} unknown=${distribution.unknown} ` +
+        `(expected ${EXPECTED_BAD_LABELS}/${EXPECTED_CLEAN_LABELS}/0)`,
+    );
+  }
+
+  // Feature rows are derived in memory only: no feature row or analytics
+  // metadata is ever persisted here. Outcomes are appended to the ledger source
+  // below, through the feedback path.
   const requests = toIngestRequests(dataset);
   const shape = datasetShape(dataset);
 
@@ -210,9 +296,11 @@ export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult
       seed: DATASET_SEED,
       featureVersion: DATASET_FEATURE_VERSION,
       transactions: requests.length,
+      outcomes: seedOutcomes.length,
       employees: dataset.employees.length,
       merchants: dataset.merchants.length,
       batches: Math.ceil(requests.length / batchSize),
+      outcomeBatches: Math.ceil(seedOutcomes.length / outcomeBatchSize),
     },
     "seeding the ledger from the deterministic dataset",
   );
@@ -240,6 +328,37 @@ export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult
           failed: result.failed,
         },
         "seed batch committed, but its events could not all be published; the loss is accepted",
+      );
+    }
+  }
+
+  let appendedOutcomes = 0;
+  let outcomeBatches = 0;
+  let outcomeEventsPublished = 0;
+  let outcomeEventsFailed = 0;
+
+  for (const [index, batch] of chunks(seedOutcomes, outcomeBatchSize).entries()) {
+    const result = await outcomes.appendMany(batch.map(toAppendable));
+    appendedOutcomes += result.created.length;
+    outcomeEventsPublished += result.published.enqueued;
+    outcomeEventsFailed += result.published.failed;
+    outcomeBatches += 1;
+
+    if (result.missing.length > 0) {
+      throw new SeedVerificationError(
+        `seed outcome batch ${index + 1} named ${result.missing.length} transaction(s) the ledger ` +
+          `does not hold; the transactions must be committed before their outcomes`,
+      );
+    }
+    if (result.published.failed > 0) {
+      logger?.error(
+        {
+          batch: index + 1,
+          committed: result.created.length,
+          enqueued: result.published.enqueued,
+          failed: result.published.failed,
+        },
+        "seed outcome batch committed, but its events could not all be published; the loss is accepted",
       );
     }
   }
@@ -295,5 +414,10 @@ export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult
     rejected,
     eventsPublished,
     eventsFailed,
+    outcomes: appendedOutcomes,
+    outcomeBatches,
+    outcomeEventsPublished,
+    outcomeEventsFailed,
+    labelDistribution: distribution,
   };
 }
