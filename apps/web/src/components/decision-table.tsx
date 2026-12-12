@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { CompactDecisionView, EvaluationDetailView } from "@/lib/ui-types";
 import type { Action } from "@spendlab/domain/evaluator";
 import { classNames, dateOnly, dateTime, money, number, outcomeSourceLabel } from "@/lib/format";
+import { DecisionChecks } from "@/components/decision-checks";
 import {
   ActionBadge,
   ObservedOutcome,
@@ -344,54 +345,7 @@ export function DecisionTable({
                 </div>
               ) : detail ? (
                 <>
-                  <section>
-                    <div className="flex items-end justify-between gap-3">
-                      <div>
-                        <p className={eyebrowClass}>Checks</p>
-                        <h3 className="mt-1 text-sm font-semibold text-slate-950">
-                          {detail.decision.evaluations.length} evaluated conditions
-                        </h3>
-                      </div>
-                      <span className="text-[11px] text-slate-400">Actual / threshold</span>
-                    </div>
-                    <div className="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-200">
-                      {detail.decision.evaluations.map((evaluation) => {
-                        const statusStyles =
-                          evaluation.status === "failed"
-                            ? evaluation.severity === "deny"
-                              ? "bg-rose-500"
-                              : "bg-amber-400"
-                            : evaluation.status === "suppressed"
-                              ? "bg-slate-300"
-                              : "bg-emerald-400";
-                        const statusText =
-                          evaluation.status === "failed"
-                            ? evaluation.severity === "deny"
-                              ? "Deny"
-                              : "Review"
-                            : evaluation.status === "suppressed"
-                              ? "Suppressed"
-                              : "Pass";
-                        return (
-                          <div key={evaluation.id} className="flex gap-3 px-4 py-3">
-                            <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${statusStyles}`} />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <p className="text-sm font-medium text-slate-900">{evaluation.label}</p>
-                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                                  {statusText}
-                                </span>
-                              </div>
-                              <p className="mt-1 text-xs leading-5 text-slate-500">{evaluation.message}</p>
-                              <p className="mt-1 font-mono text-[10px] text-slate-400">
-                                actual {String(evaluation.actual)} / expected {String(evaluation.threshold)}
-                              </p>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
+                  <DecisionChecks decision={detail.decision} />
 
                   <section>
                     <p className={eyebrowClass}>Features used</p>
@@ -419,19 +373,6 @@ export function DecisionTable({
                       ))}
                     </div>
                   </section>
-
-                  {detail.decision.suppressed.length > 0 ? (
-                    <section>
-                      <p className={eyebrowClass}>Suppressed by exception</p>
-                      <div className="mt-2 space-y-2">
-                        {detail.decision.suppressed.map((hit) => (
-                          <div key={hit.id} className="rounded-lg border border-slate-200 p-3 text-xs text-slate-500">
-                            <span className="font-semibold text-slate-700">{hit.label}</span> · {hit.message}
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  ) : null}
 
                   <section className="rounded-xl border border-slate-200 p-4">
                     <p className={eyebrowClass}>Snapshot</p>

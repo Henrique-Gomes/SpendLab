@@ -13,9 +13,10 @@
  * - `GET /api/data/summary` is the data screen's read model
  *   (`src/data/routes.ts`);
  * - the policy API (`src/policies/`), synchronous `POST /api/simulate`,
- *   `GET /api/evaluate`, and `POST /api/optimize` (`src/sim/`) read policies from
- *   `db-control` and feature rows from ClickHouse with `FINAL`
- *   (`src/sim/clickhouse-analytics.ts`);
+ *   `GET`/`POST /api/evaluate`, and `POST /api/optimize` (`src/sim/`) read
+ *   policies from `db-control` and feature rows from ClickHouse with `FINAL`
+ *   (`src/sim/clickhouse-analytics.ts`). The `POST` evaluation is the
+ *   hypothetical path: it reads one policy version and writes nothing;
  * - `POST /admin/drain` processes everything queued synchronously
  *   (`src/admin/drain.ts`), and `POST /admin/reset` plus `POST /api/data/reset`
  *   run the two-service reset (`src/admin/reset.ts`), which truncates the

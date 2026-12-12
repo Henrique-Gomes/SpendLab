@@ -5,7 +5,14 @@
  * | --- | --- | --- | --- |
  * | POST | `/api/simulate` | `200 SimulationBody` | `400 INVALID_PAYLOAD \| INVALID_DATE \| INVALID_RANGE`, `404 POLICY_VERSION_NOT_FOUND \| BASELINE_VERSION_NOT_FOUND`, `422 DATASET_NOT_SEEDED`, `500 SIMULATION_FAILED` |
  * | GET | `/api/evaluate` | `200 EvaluationResponse` | `400 INVALID_QUERY`, `404 POLICY_VERSION_NOT_FOUND \| TRANSACTION_NOT_FOUND`, `500 EVALUATION_FAILED` |
+ * | POST | `/api/evaluate` | `200 HypotheticalEvaluationResponse` | `400 INVALID_PAYLOAD`, `404 POLICY_VERSION_NOT_FOUND`, `500 EVALUATION_FAILED` |
  * | POST | `/api/optimize` | `200 OptimizationBody` | `400 INVALID_PAYLOAD \| INVALID_DATE \| NO_KNOBS_SELECTED`, `404 POLICY_VERSION_NOT_FOUND`, `422 DATASET_NOT_SEEDED \| INSUFFICIENT_DATA \| INSUFFICIENT_LABELED_DATA`, `500 OPTIMIZATION_FAILED` |
+ *
+ * `POST /api/evaluate` is the hypothetical path (`simulate-single-transaction`):
+ * it takes `{ policyVersionId, context }`, reads the version from `db-control`,
+ * and evaluates the context without reading the analytics store or writing
+ * anything. The `GET` stays the stored-row path: it resolves the feature row,
+ * reads its label, and returns the full check list for that row.
  *
  * Payloads, response bodies, defaults, and sentinel error codes are the pre-split
  * ones. Two things are added by the split:
@@ -49,6 +56,11 @@ import type { PolicyService } from "../policies/service.js";
 import { DEFAULT_KNOB_IDS } from "@spendlab/optimizer/knobs";
 import { runOptimizer, type OptimizerResult } from "@spendlab/optimizer/search";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
+import {
+  evaluateHypothetical,
+  hypotheticalEvaluationSchema,
+  type HypotheticalEvaluationResponse,
+} from "./hypothetical.js";
 import { loadLabeledRows } from "./labels.js";
 import {
   evaluateTransaction,
@@ -231,6 +243,31 @@ export function registerSimRoutes(app: FastifyInstance, deps: SimRouteDeps): voi
         return reply.code(404).send(errorBody(message, "Not found"));
       }
       request.log.error({ err: error }, "evaluation failed");
+      return failed(reply, EVALUATION_FAILED, error);
+    }
+  });
+
+  app.post(EVALUATE_PATH, async (request, reply) => {
+    // The hypothetical path reads only `db-control`; the analytics store is not a
+    // dependency, so a ClickHouse outage does not block a what-if decision.
+    if (!deps.policies.configured) {
+      return unavailable(reply, "control", "CONTROL_DATABASE_URL");
+    }
+
+    const parsed = hypotheticalEvaluationSchema.safeParse(request.body);
+    if (!parsed.success) return validationError(reply, parsed.error);
+
+    try {
+      const result: HypotheticalEvaluationResponse = await evaluateHypothetical(parsed.data, {
+        policies: deps.policies,
+      });
+      return reply.code(200).send(result);
+    } catch (error) {
+      const message = describeError(error);
+      if (message === POLICY_VERSION_NOT_FOUND) {
+        return reply.code(404).send(errorBody(message, "Policy version not found"));
+      }
+      request.log.error({ err: error }, "hypothetical evaluation failed");
       return failed(reply, EVALUATION_FAILED, error);
     }
   });

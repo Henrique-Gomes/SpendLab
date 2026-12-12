@@ -21,6 +21,7 @@
  *   POST   /api/data/reset                      orchestrated reset; drains synchronously
  *   GET    /api/policies                        seeded baseline policy
  *   POST   /api/simulate                        30k baseline replay
+ *   POST   /api/evaluate                        hypothetical transaction; every check, nothing persisted
  *   POST   /api/optimize                        default knobs, default budgets
  *   POST   /api/policies/:id/versions           accept the candidate as one draft
  *   GET    /api/policies/:id/compare            structural diff v1 → v2
@@ -263,6 +264,17 @@ interface OptimizationBody {
   dataset: { lag: number | null };
 }
 
+interface HypotheticalEvaluationBody {
+  policyVersion: { id: string; version: number; status: string };
+  decision: {
+    action: string;
+    reason: string;
+    matched: { id: string; label: string; severity: string; message: string }[];
+    suppressed: unknown[];
+    evaluations: unknown[];
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Steps                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -387,7 +399,75 @@ async function main() {
       `${percent(baseline.metrics.badApprovalRate)} bad approvals, $${(baseline.metrics.reviewCostCents / 100).toFixed(0)} review cost`,
   );
 
-  // 4. Optimizer with the defaults: the three documented knobs, the default
+  // 4. Hypothetical single-transaction evaluation (`simulate-single-transaction`):
+  //    a complete context is evaluated in the request and returns every check.
+  //    Nothing is persisted — the hypothetical id is still unknown to the stored
+  //    row path — and the blocked category denies regardless of the time rules.
+  const hypotheticalContext = {
+    transactionId: "hyp_e2e_0001",
+    occurredAt: "2025-03-01T23:30:00.000Z", // Saturday, after hours
+    employeeId: "emp_hyp",
+    employeeName: "Hypothetical Employee",
+    departmentId: "dep_hyp",
+    departmentName: "Hypothetical Department",
+    seniority: "senior",
+    employeeCountry: "US",
+    merchantId: "mer_hyp",
+    merchantName: "Hypothetical Merchant",
+    merchantCategory: "gambling",
+    merchantCountry: "US",
+    approvedVendor: false,
+    amountCents: 48_000,
+    currency: "USD",
+    hourOfDay: 23,
+    dayOfWeek: 6,
+    isWeekend: true,
+    employeeDailySpendCents: 48_000,
+    employeeMonthlySpendCents: 120_000,
+    departmentMonthlySpendCents: 8_400_000,
+    employeeCategoryMonthlySpendCents: 48_000,
+    employeeTxnCount24h: 1,
+    employeeTxnCount7d: 4,
+    employeeMerchantTxnCount30d: 9,
+    duplicateCount48h: 0,
+    amountZscore: 0.4,
+    isNewMerchant: false,
+    countryMismatch: false,
+    isStory: false,
+  };
+
+  const hypothetical = await request<HypotheticalEvaluationBody>("/api/evaluate", {
+    method: "POST",
+    body: JSON.stringify({
+      policyVersionId: active.id,
+      context: hypotheticalContext,
+    }),
+  });
+  assert.equal(hypothetical.policyVersion.id, active.id, "the evaluation used another policy version");
+  assert.equal(hypothetical.decision.action, "deny", "the blocked category did not deny");
+  assert.equal(hypothetical.decision.evaluations.length, 12, "the check list is incomplete");
+  assert.ok(
+    hypothetical.decision.matched.some((hit) => hit.id === "rule.blocked_category"),
+    "the blocked-category hit is missing",
+  );
+  const hypotheticalRow = await failure(
+    `/api/evaluate?policyVersionId=${active.id}&transactionId=${hypotheticalContext.transactionId}`,
+    {},
+  );
+  assert.equal(hypotheticalRow.status, 404, "the hypothetical transaction was persisted");
+  assert.equal(hypotheticalRow.code, "TRANSACTION_NOT_FOUND");
+  const unknownEvaluation = await failure("/api/evaluate", {
+    method: "POST",
+    body: JSON.stringify({ policyVersionId: "pv_missing", context: hypotheticalContext }),
+  });
+  assert.equal(unknownEvaluation.status, 404);
+  assert.equal(unknownEvaluation.code, "POLICY_VERSION_NOT_FOUND");
+  log(
+    "hypothetical evaluation",
+    `${hypothetical.decision.action}, ${hypothetical.decision.evaluations.length} checks, nothing persisted`,
+  );
+
+  // 5. Optimizer with the defaults: the three documented knobs, the default
   //    budgets, and no explicit thresholds.
   const optStartedAt = performance.now();
   const optimization = await request<OptimizationBody>("/api/optimize", {
@@ -412,7 +492,7 @@ async function main() {
       `${percent(optimization.candidate.all.badApprovalRate)} bad approvals`,
   );
 
-  // 5. Accept the candidate as a draft. It is version 2 because the reset left
+  // 6. Accept the candidate as a draft. It is version 2 because the reset left
   //    exactly one version (the baseline).
   const policyPath = `/api/policies/${BASELINE_POLICY_ID}`;
   const draft = await request<{ version: VersionRow }>(`${policyPath}/versions`, {
@@ -426,7 +506,7 @@ async function main() {
   assert.equal(draft.version.version, active.version + 1);
   log(`accepted draft v${draft.version.version}`, draft.version.id);
 
-  // 6. Structural comparison of the baseline and the draft.
+  // 7. Structural comparison of the baseline and the draft.
   const comparison = await request<{
     from: { id: string };
     to: { id: string };
@@ -437,7 +517,7 @@ async function main() {
   assert.ok(comparison.diffs.length > 0, "the draft and the baseline are structurally identical");
   log("version diff", `${comparison.diffs.length} changed parameters`);
 
-  // 7. Replay the draft against the baseline.
+  // 8. Replay the draft against the baseline.
   const draftRun = await simulate(draft.version.id, active.id);
   assert.ok(
     draftRun.metrics.reviewRate < baseline.metrics.reviewRate,
@@ -448,7 +528,7 @@ async function main() {
     `${percent(draftRun.metrics.reviewRate)} review, ${percent(draftRun.metrics.badApprovalRate)} bad approvals`,
   );
 
-  // 8. Activation contract: unknown → 404, the already-active version → 200 with
+  // 9. Activation contract: unknown → 404, the already-active version → 200 with
   //    no write, the draft → 200 (archiving the baseline), the archived version
   //    → 400.
   const activatePath = `${policyPath}/activate`;
@@ -494,7 +574,7 @@ async function main() {
   assert.equal(archived.code, "VERSION_NOT_ACTIVATABLE");
   log("activation rejects the archived baseline", "400 VERSION_NOT_ACTIVATABLE");
 
-  // 9. The policy list reports the activated draft, and the active-policy replay
+  // 10. The policy list reports the activated draft, and the active-policy replay
   //    is the draft's.
   const listed = await request<PoliciesBody>("/api/policies");
   const listedPolicy = listed.policies.find((policy) => policy.id === BASELINE_POLICY_ID);
@@ -507,7 +587,7 @@ async function main() {
   assert.ok(activeRun.metrics.reviewRate < baseline.metrics.reviewRate);
   log("active-policy simulation", `${percent(activeRun.metrics.reviewRate)} review`);
 
-  // 10. Rename contract (`edit-policy-name`): the name is policy-level
+  // 11. Rename contract (`edit-policy-name`): the name is policy-level
   //     metadata. A valid PATCH trims and stores it — creating, activating, and
   //     modifying no version — and the detail and list reads return it. The
   //     name rule is the 400 answer, an unknown policy the 404 one. The original
@@ -588,7 +668,7 @@ async function main() {
   );
   log("restored the policy name", JSON.stringify(originalName));
 
-  // 11. Final reset: the dataset **and** the baseline policy come back, so the
+  // 12. Final reset: the dataset **and** the baseline policy come back, so the
   //     activated draft must be gone and `pv_baseline` active again.
   await reset("final");
   const restored = await request<PolicyBody>(`/api/policies/${BASELINE_POLICY_ID}`);

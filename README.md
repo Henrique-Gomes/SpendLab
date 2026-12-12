@@ -123,11 +123,12 @@ npm run clickhouse:bootstrap   # safe to run any number of times
 
 1. Dashboard: baseline review rate, bad approvals, review cost, dataset and pipeline state.
 2. Simulator: run the active policy over the analytics feature rows; open any decision to see its checks.
-3. Optimizer: select knobs, run the guarded search, inspect the diff and flips.
-4. Accept the candidate as a draft from the optimizer.
-5. Re-run the simulator with the draft against v1.
-6. Activate the draft; the dashboard and simulator default to it.
-7. Reset: counts, analytics rows, the fingerprint, and the active `pv_baseline` policy return to the seeded baseline after a drain.
+3. Single-transaction builder (`/simulator/one`): fill every policy input, derive the time fields from the occurrence timestamp, and evaluate one hypothetical transaction. The action, reason, matched and suppressed hits, and every check appear in place; nothing is stored and a reload discards the result.
+4. Optimizer: select knobs, run the guarded search, inspect the diff and flips.
+5. Accept the candidate as a draft from the optimizer.
+6. Re-run the simulator with the draft against v1.
+7. Activate the draft; the dashboard and simulator default to it.
+8. Reset: counts, analytics rows, the fingerprint, and the active `pv_baseline` policy return to the seeded baseline after a drain.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
@@ -191,10 +192,26 @@ The paths and payloads of the pre-split API are unchanged; simopt serves them be
 | `POST /api/policies/:id/activate` | simopt | Activate a draft; archives the previous active |
 | `GET /api/policies/:id/compare?from=&to=` | simopt | Structural diff |
 | `POST /api/simulate` | simopt | Full replay; metrics + compact decisions + flips |
-| `GET /api/evaluate` | simopt | One transaction's full check list |
+| `GET /api/evaluate` | simopt | One stored transaction's full check list |
+| `POST /api/evaluate` | simopt | Hypothetical transaction: `{ policyVersionId, context }` → the decision and every check; nothing is stored |
 | `POST /api/optimize` | simopt | Guarded coordinate hill climb; returns a proposal |
 
 `POST /api/simulate` returns the full 30k decision list (~19 MB) for client paging. Server-side paging is the next scale step.
+
+`POST /api/evaluate` is the single-transaction builder's endpoint. The body is
+`{ policyVersionId, context }`, where `context` is a complete `PolicyContext`
+(identity, occurrence time, amount and currency, employee/department/seniority/country,
+merchant/category/country/approved-vendor, spend aggregates, velocity and duplicate
+counts, z-score, new-merchant and country-mismatch flags, story flag). The service
+reads the policy version from `db-control`, calls the pure evaluator, and returns
+`{ decision, policyVersion }` with all 12 checks. It writes no transaction, feature
+row, label, or result; the analytics store is not read. Invalid payloads answer
+`400 INVALID_PAYLOAD`, unknown versions `404 POLICY_VERSION_NOT_FOUND`. Outcome
+labels and risk-engine fields are not part of the schema: a payload that carries
+them is rejected, and the evaluator never reads them. The builder at
+`/simulator/one` derives `hourOfDay`, `dayOfWeek`, and `isWeekend` from the chosen
+timestamp in UTC and keeps the result in component state only, so a reload loses
+it.
 
 Label fields in responses:
 

@@ -114,6 +114,9 @@ export function SimulatorClient() {
         description="Every decision is a pure function of the seeded feature row and the selected policy version. Nothing is written; refreshing loses the result."
         actions={
           <>
+            <Link className={buttonSecondaryClass} href="/simulator/one">
+              Build one transaction
+            </Link>
             <Link className={buttonSecondaryClass} href="/optimizer">
               Optimize instead
             </Link>

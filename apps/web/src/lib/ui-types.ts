@@ -140,3 +140,9 @@ export type EvaluationDetailView = {
   decision: Decision;
   policyVersion: { id: string; version: number; status: string };
 };
+
+/** Mirrors `HypotheticalEvaluationResponse` in the simopt service (`apps/simopt/src/sim/hypothetical.ts`). */
+export type HypotheticalEvaluationView = {
+  decision: Decision;
+  policyVersion: { id: string; version: number; status: string };
+};

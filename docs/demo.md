@@ -18,7 +18,7 @@ Open `http://localhost:3000`. The data screen should show 30,010 transactions, $
 | --- | --- |
 | 0:00 | **Dashboard.** 30,010 transactions; 57.9% baseline review rate; 11.8% bad approvals; 6.1% deny; $212,072 review cost; 2025 window. |
 | 0:15 | **Active policy.** Version 1 is active. Show the four limits, near-cap band, rule toggles, blocked categories, and approved-vendor bypass. The editor is a fixed form, not a rule builder. |
-| 0:30 | **Simulator.** Run version 1. The request is synchronous; the result is the response body. Show the decision mix and the 57.9% review rate. |
+| 0:30 | **Simulator.** Run version 1. The request is synchronous; the result is the response body. Show the decision mix and the 57.9% review rate. Use **Build one transaction** for a what-if: change the amount or the occurrence time, evaluate, and show the in-memory action, reason, and checks. Nothing is stored; a reload discards it. |
 | 0:50 | **Explanation.** Open the near-cap story (`$480` software renewal). Show the per-transaction limit check, its actual and threshold values, and the review verdict. Open one after-hours or blocked-category row for contrast. |
 | 1:10 | **Optimizer.** Keep the default three knobs: after-hours, weekend, new merchant. Keep the default thresholds: target 30% fewer reviews, minimum 20%, bad approvals at most +5% relative, false rejections +1pp, deny rate +1pp. Run it. |
 | 1:35 | **Result.** The search uses 7 evaluations and returns in about 1–2 seconds. Candidate: 20.4% review, 5.8% bad approvals, 6.1% deny. Show train and validation metrics, three policy diffs, and 11,246 flips to allow. |

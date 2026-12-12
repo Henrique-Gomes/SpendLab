@@ -56,7 +56,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_LABEL_AS_OF } from "@spendlab/domain/labels";
 import { defaultPolicyConfig, type PolicyConfig } from "@spendlab/domain/policy";
 import { hashConfig } from "@spendlab/domain/hash";
-import { REFERENCE_FINGERPRINT } from "@spendlab/domain/features";
+import { REFERENCE_FINGERPRINT, timeFeatures } from "@spendlab/domain/features";
 import { STORY_ROW_LIMIT } from "./analytics/stats.js";
 import { datasetMetadataFrom, readDatasetAggregate } from "./analytics/dataset.js";
 import {
@@ -972,6 +972,88 @@ describeWithStores("simopt API against disposable stores", () => {
     );
     expect(unknownVersion.status).toBe(404);
     expect(unknownVersion.body.error.code).toBe("POLICY_VERSION_NOT_FOUND");
+  });
+
+  it("evaluates a hypothetical transaction without persisting a feature row", async () => {
+    const countRows = async (): Promise<number> => {
+      const [row] = await ch.executor.query<{ rows: number | string }>(
+        `SELECT count() AS rows FROM ${ch.settings.database}.policy_feature_rows FINAL`,
+      );
+      return Number(row?.rows);
+    };
+
+    const occurredAt = new Date("2025-03-01T23:30:00.000Z"); // Saturday, after hours
+    const hypotheticalContext = {
+      transactionId: "hyp_integration_1",
+      occurredAt: occurredAt.toISOString(),
+      employeeId: "emp_hyp",
+      employeeName: "Hypothetical Employee",
+      departmentId: "dep_hyp",
+      departmentName: "Hypothetical Department",
+      seniority: "senior",
+      employeeCountry: "US",
+      merchantId: "mer_hyp",
+      merchantName: "Hypothetical Merchant",
+      merchantCategory: "gambling",
+      merchantCountry: "US",
+      approvedVendor: false,
+      amountCents: 48_000,
+      currency: "USD",
+      ...timeFeatures(occurredAt),
+      employeeDailySpendCents: 48_000,
+      employeeMonthlySpendCents: 120_000,
+      departmentMonthlySpendCents: 8_400_000,
+      employeeCategoryMonthlySpendCents: 48_000,
+      employeeTxnCount24h: 1,
+      employeeTxnCount7d: 4,
+      employeeMerchantTxnCount30d: 9,
+      duplicateCount48h: 0,
+      amountZscore: 0.4,
+      isNewMerchant: false,
+      countryMismatch: false,
+      isStory: false,
+    };
+
+    const before = await countRows();
+    const evaluated = await api<{
+      decision: { action: string; evaluations: unknown[]; matched: { id: string }[] };
+      policyVersion: { id: string; version: number; status: string };
+    }>("POST", "/api/evaluate", {
+      policyVersionId: BASELINE_VERSION_ID,
+      context: hypotheticalContext,
+    });
+
+    expect(evaluated.status).toBe(200);
+    expect(evaluated.body.policyVersion.id).toBe(BASELINE_VERSION_ID);
+    // The blocked category wins over the near-cap and after-hours reviews.
+    expect(evaluated.body.decision.action).toBe("deny");
+    expect(evaluated.body.decision.evaluations).toHaveLength(12);
+    expect(evaluated.body.decision.matched.map((hit) => hit.id)).toContain("rule.blocked_category");
+
+    // Nothing was written: the analytics row count is unchanged and the
+    // hypothetical transaction id is still unknown to the stored-row path.
+    expect(await countRows()).toBe(before);
+    const missing = await api<ErrorEnvelope>(
+      "GET",
+      `/api/evaluate?policyVersionId=${BASELINE_VERSION_ID}&transactionId=${hypotheticalContext.transactionId}`,
+    );
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("TRANSACTION_NOT_FOUND");
+
+    // Labels are not accepted, and an unknown version is the 404.
+    const labelled = await api<ErrorEnvelope>("POST", "/api/evaluate", {
+      policyVersionId: BASELINE_VERSION_ID,
+      context: { ...hypotheticalContext, riskOutcome: "bad" },
+    });
+    expect(labelled.status).toBe(400);
+    expect(labelled.body.error.code).toBe("INVALID_PAYLOAD");
+
+    const unknown = await api<ErrorEnvelope>("POST", "/api/evaluate", {
+      policyVersionId: "pv_missing",
+      context: hypotheticalContext,
+    });
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error.code).toBe("POLICY_VERSION_NOT_FOUND");
   });
 
   it(

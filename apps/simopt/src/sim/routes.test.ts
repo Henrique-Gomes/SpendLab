@@ -9,6 +9,7 @@
 
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
+import { timeFeatures } from "@spendlab/domain/features";
 import { defaultPolicyConfig, type PolicyConfig } from "@spendlab/domain/policy";
 import type { AnalyticsStats } from "../analytics/stats.js";
 import {
@@ -18,6 +19,7 @@ import {
 import type { LedgerRead } from "../ledger/client.js";
 import type { PolicyVersionRow } from "../policies/types.js";
 import { makeFeatureMeta, makeFeatureRow } from "../test-fixtures.js";
+import type { HypotheticalEvaluationResponse } from "./hypothetical.js";
 import type { AnalyticsReader, FeatureMetaRow, FeatureRow } from "./types.js";
 import {
   EVALUATE_PATH,
@@ -470,6 +472,206 @@ describe("GET /api/evaluate", () => {
     expect(response.json()).toEqual({
       error: { code: "EVALUATION_FAILED", message: "boom" },
     } satisfies ErrorEnvelope);
+  });
+});
+
+/** An analytics reader that fails the route if the hypothetical path reads it. */
+function makeUntouchableAnalytics(): AnalyticsReader {
+  const forbidden = (): never => {
+    throw new Error("the hypothetical evaluation must not read the analytics store");
+  };
+  return {
+    configured: true,
+    envVar: "CLICKHOUSE_URL",
+    async getFeatureMeta() {
+      return forbidden();
+    },
+    async findFeatureMeta() {
+      return forbidden();
+    },
+    async loadFeatureRows() {
+      return forbidden();
+    },
+    async findFeatureRow() {
+      return forbidden();
+    },
+    async close() {},
+  };
+}
+
+/** Saturday 2025-03-01, 23:30 UTC: after hours and on a weekend. */
+const HYPOTHETICAL_OCCURRED_AT = new Date("2025-03-01T23:30:00.000Z");
+
+/** A complete wire context: every `PolicyContext` input, ISO occurrence time. */
+const HYPOTHETICAL_CONTEXT = {
+  transactionId: "hyp_1",
+  occurredAt: HYPOTHETICAL_OCCURRED_AT.toISOString(),
+  employeeId: "emp_1",
+  employeeName: "Hypothetical Employee",
+  departmentId: "dep_1",
+  departmentName: "Hypothetical Department",
+  seniority: "senior",
+  employeeCountry: "US",
+  merchantId: "mer_1",
+  merchantName: "Hypothetical Merchant",
+  merchantCategory: "software",
+  merchantCountry: "US",
+  approvedVendor: false,
+  amountCents: 48_000,
+  currency: "USD",
+  ...timeFeatures(HYPOTHETICAL_OCCURRED_AT),
+  employeeDailySpendCents: 48_000,
+  employeeMonthlySpendCents: 120_000,
+  departmentMonthlySpendCents: 8_400_000,
+  employeeCategoryMonthlySpendCents: 48_000,
+  employeeTxnCount24h: 1,
+  employeeTxnCount7d: 4,
+  employeeMerchantTxnCount30d: 9,
+  duplicateCount48h: 0,
+  amountZscore: 0.4,
+  isNewMerchant: false,
+  countryMismatch: false,
+  isStory: false,
+} as const;
+
+describe("POST /api/evaluate", () => {
+  it("returns the full decision for a complete context and writes nothing", async () => {
+    const policies = makePolicies();
+
+    const response = await buildApp({
+      policies,
+      analytics: makeUntouchableAnalytics(),
+    }).inject({
+      method: "POST",
+      url: EVALUATE_PATH,
+      payload: { policyVersionId: "pv_baseline", context: HYPOTHETICAL_CONTEXT },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as HypotheticalEvaluationResponse & Record<string, unknown>;
+    expect(body.policyVersion).toEqual({ id: "pv_baseline", version: 1, status: "active" });
+    expect(body.decision).toMatchObject({
+      action: "review",
+      reviewTier: "manager",
+      reason: "Per-transaction cap near cap: $480 of $500",
+    });
+    expect(body.decision.evaluations).toHaveLength(12);
+    expect(body.decision.matched.map((hit) => hit.id)).toEqual([
+      "limit.per_transaction",
+      "rule.after_hours",
+      "rule.weekend",
+    ]);
+    // The hypothetical response carries no row: there is nothing to persist or
+    // echo, and the analytics store was never called (its reader throws).
+    expect("row" in body).toBe(false);
+  });
+
+  it("does not require the analytics store to be configured", async () => {
+    const analytics = makeUntouchableAnalytics();
+    const response = await buildApp({
+      analytics: { ...analytics, configured: false },
+    }).inject({
+      method: "POST",
+      url: EVALUATE_PATH,
+      payload: { policyVersionId: "pv_baseline", context: HYPOTHETICAL_CONTEXT },
+    });
+
+    expect(response.statusCode).toBe(200);
+  });
+
+  it.each([
+    { payload: {}, why: "an empty body" },
+    { payload: { policyVersionId: "pv_baseline" }, why: "no context" },
+    {
+      payload: {
+        policyVersionId: "pv_baseline",
+        context: { ...HYPOTHETICAL_CONTEXT, employeeName: "" },
+      },
+      why: "an empty attribute",
+    },
+    {
+      payload: {
+        policyVersionId: "pv_baseline",
+        context: { ...HYPOTHETICAL_CONTEXT, hourOfDay: 24 },
+      },
+      why: "an impossible hour",
+    },
+    {
+      payload: {
+        policyVersionId: "pv_baseline",
+        context: { ...HYPOTHETICAL_CONTEXT, occurredAt: "2025-03-01" },
+      },
+      why: "a non-ISO occurrence time",
+    },
+    {
+      payload: { policyVersionId: "pv_baseline", context: { ...HYPOTHETICAL_CONTEXT, riskScore: 91 } },
+      why: "a nested risk score",
+    },
+    {
+      payload: { policyVersionId: "pv_baseline", context: HYPOTHETICAL_CONTEXT, riskOutcome: "bad" },
+      why: "a top-level label",
+    },
+  ])("returns 400 INVALID_PAYLOAD for $why", async ({ payload }) => {
+    const response = await buildApp().inject({
+      method: "POST",
+      url: EVALUATE_PATH,
+      payload,
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as ErrorEnvelope;
+    expect(body.error.code).toBe("INVALID_PAYLOAD");
+    expect(body.error.message).toBe("Request validation failed");
+    expect(Array.isArray(body.error.details)).toBe(true);
+  });
+
+  it("returns 404 POLICY_VERSION_NOT_FOUND for an unknown policy version", async () => {
+    const response = await buildApp().inject({
+      method: "POST",
+      url: EVALUATE_PATH,
+      payload: { policyVersionId: "pv_missing", context: HYPOTHETICAL_CONTEXT },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toEqual({
+      error: {
+        code: "POLICY_VERSION_NOT_FOUND",
+        message: "Policy version not found",
+      },
+    } satisfies ErrorEnvelope);
+  });
+
+  it("returns 500 EVALUATION_FAILED for an unexpected failure", async () => {
+    const policies = {
+      configured: true,
+      async getVersion(): Promise<PolicyVersionRow | null> {
+        throw new Error("control read failed");
+      },
+    };
+
+    const response = await buildApp({ policies }).inject({
+      method: "POST",
+      url: EVALUATE_PATH,
+      payload: { policyVersionId: "pv_baseline", context: HYPOTHETICAL_CONTEXT },
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({
+      error: { code: "EVALUATION_FAILED", message: "control read failed" },
+    } satisfies ErrorEnvelope);
+  });
+
+  it("returns 503 when the control store is unconfigured", async () => {
+    const response = await buildApp({
+      policies: makePolicies({ pv_baseline: BASELINE }, { configured: false }),
+    }).inject({
+      method: "POST",
+      url: EVALUATE_PATH,
+      payload: { policyVersionId: "pv_baseline", context: HYPOTHETICAL_CONTEXT },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect((response.json() as ErrorEnvelope).error.message).toContain("CONTROL_DATABASE_URL");
   });
 });
 
