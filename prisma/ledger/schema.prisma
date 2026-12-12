@@ -8,10 +8,11 @@
 //
 // `Transaction` carries the fields the `TransactionCreated` v1 event needs:
 // identity, occurrence time, amount and currency, description, story flag, and
-// the outcome-label/risk-engine score fields that travel in the payload for
-// metrics only. Derived feature columns (time features, spend aggregates,
-// velocity and duplicate counts, z-score, new-merchant and country-mismatch
-// flags) are analytics-only and are computed by simopt, so they are absent here.
+// the report-only risk-engine score fields. Outcome labels are not transaction
+// columns: they are append-only observations in `TransactionOutcome`. Derived
+// feature columns (time features, spend aggregates, velocity and duplicate
+// counts, z-score, new-merchant and country-mismatch flags) are analytics-only
+// and are computed by simopt, so they are absent here.
 
 generator client {
   provider = "prisma-client-js"
@@ -66,13 +67,7 @@ model Transaction {
   occurredAt  DateTime
   description String
   isStory     Boolean  @default(false)
-
-  // Outcome labels: carried in the event payload for metrics only. They never
-  // enter PolicyContext or the evaluator.
-  riskOutcome    String    @default("unknown")
-  riskType       String    @default("none")
-  outcomeSource  String    @default("pending")
-  labelMaturedAt DateTime?
+  outcomes    TransactionOutcome[]
 
   // Decision-time risk-engine score: report-only, never read by a policy rule.
   riskScore         Int?
@@ -84,6 +79,32 @@ model Transaction {
   @@index([occurredAt])
   @@index([employeeId, occurredAt])
   @@index([merchantId])
+}
+
+// Authoritative, append-only outcome observations for existing transactions.
+//
+// One row per observation: a transaction may receive several over time, and a
+// later observation changes only the read-time label view, never an earlier
+// row. `source` is the observation provenance (`chargeback`, `audit_finding`,
+// `manager_override`), `outcome` is the observed classification (`bad` or
+// `clean`), and `riskType` names the risk reason the observation is about.
+// `amountCents` is optional provenance (usually the observed transaction
+// amount). The ClickHouse replica is derived from `OutcomeObserved` events and
+// is not modelled here.
+model TransactionOutcome {
+  id            String      @id
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id])
+  source        String
+  outcome       String
+  riskType      String
+  observedAt    DateTime
+  amountCents   Int?
+  createdAt     DateTime    @default(now())
+
+  @@index([transactionId, observedAt])
+  @@index([observedAt])
+  @@map("transaction_outcomes")
 }
 
 // Deterministic seed metadata for the ledger. The fingerprint is computed from

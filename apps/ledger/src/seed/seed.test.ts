@@ -142,16 +142,21 @@ describe("deterministic ledger seed loader", () => {
       // Commits follow occurred-time order, starting at the first row of the window.
       expect(ledger.batches[0]?.firstId).toBe("txn_011923");
 
-      // The committed rows carry the labels the event payload needs, and nothing
-      // analytics-only ever reaches the ledger.
+      // The committed rows carry the report-only risk-engine fields the event
+      // payload needs, no outcome labels, and nothing analytics-only.
       const committed = [...ledger.rows.values()];
-      expect(committed.every((row) => row.riskOutcome === "bad" || row.riskOutcome === "clean")).toBe(
-        true,
-      );
       expect(committed.every((row) => Number.isInteger(row.riskScore ?? Number.NaN))).toBe(true);
-      expect(committed.every((row) => row.labelMaturedAt instanceof Date)).toBe(true);
       expect(committed.every((row) => row.riskEngineVersion === "risk-engine-sim@1")).toBe(true);
-      for (const key of ["expectedAction", "amountZscore", "employeeTxnCount24h", "featureVersion"]) {
+      for (const key of [
+        "riskOutcome",
+        "riskType",
+        "outcomeSource",
+        "labelMaturedAt",
+        "expectedAction",
+        "amountZscore",
+        "employeeTxnCount24h",
+        "featureVersion",
+      ]) {
         expect(Object.keys(committed[0] ?? {})).not.toContain(key);
       }
     },

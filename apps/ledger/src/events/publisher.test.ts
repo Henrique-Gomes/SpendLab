@@ -1,5 +1,6 @@
 import type { JobInsert, Queue } from "pg-boss";
 import { describe, expect, it } from "vitest";
+import type { TransactionOutcomeRecord } from "../outcomes/contract.js";
 import type { IngestTransaction } from "../transactions/contract.js";
 import { parseIngestRequest } from "../transactions/validate.js";
 import {
@@ -9,6 +10,10 @@ import {
   type PublisherLogger,
   type QueueClient,
 } from "./publisher.js";
+import {
+  OUTCOME_OBSERVED_QUEUE,
+  type OutcomeObservedEventV1,
+} from "./outcome-observed.js";
 import {
   TRANSACTION_CREATED_QUEUE,
   type TransactionCreatedEventV1,
@@ -126,6 +131,20 @@ function eventsOf(call: InsertCall): TransactionCreatedEventV1[] {
   return call.jobs.map((job) => job.data as TransactionCreatedEventV1);
 }
 
+/** A committed outcome fixture; the publisher only serializes it. */
+function outcome(id = "out_0001"): TransactionOutcomeRecord {
+  return {
+    id,
+    transactionId: "txn_000001",
+    source: "chargeback",
+    outcome: "bad",
+    riskType: "velocity",
+    observedAt: new Date("2025-04-14T10:32:00.000Z"),
+    amountCents: 4_200,
+    createdAt: new Date("2025-04-14T10:33:00.000Z"),
+  };
+}
+
 describe("createPgBossPublisher", () => {
   it("connects lazily and creates the ingestion queue with retries and DLQ disabled", async () => {
     const client = fakeClient();
@@ -146,8 +165,10 @@ describe("createPgBossPublisher", () => {
     expect(client.state.started).toBe(1);
     expect(client.state.createdQueues).toEqual([
       { name: TRANSACTION_CREATED_QUEUE, options: TRANSACTION_QUEUE_OPTIONS },
+      { name: OUTCOME_OBSERVED_QUEUE, options: TRANSACTION_QUEUE_OPTIONS },
     ]);
     expect(TRANSACTION_CREATED_QUEUE).toBe("transaction-created");
+    expect(OUTCOME_OBSERVED_QUEUE).toBe("outcome-observed");
     expect(TRANSACTION_QUEUE_OPTIONS).toEqual({
       retryLimit: 0,
       retryDelay: 0,
@@ -171,7 +192,7 @@ describe("createPgBossPublisher", () => {
 
     expect(factoryCalls).toBe(1);
     expect(client.state.started).toBe(1);
-    expect(client.state.createdQueues).toHaveLength(1);
+    expect(client.state.createdQueues).toHaveLength(2);
     expect(client.state.inserts).toHaveLength(2);
   });
 
@@ -318,6 +339,74 @@ describe("createPgBossPublisher", () => {
 
     expect(logs).toHaveLength(1);
     expect(logs[0].context.err).toBe("listener dropped");
+  });
+
+  it("enqueues one OutcomeObserved v1 event per committed outcome on its own queue", async () => {
+    const client = fakeClient();
+    const publisher = publisherWith(client);
+
+    const result = await publisher.publishOutcomes([outcome("out_0001"), outcome("out_0002")]);
+
+    expect(result).toEqual({ enqueued: 2, failed: 0, errors: [] });
+    expect(client.state.inserts).toHaveLength(1);
+    const [call] = client.state.inserts;
+    expect(call.name).toBe(OUTCOME_OBSERVED_QUEUE);
+    expect(call.returnId).toBe(true);
+    expect(call.jobs.map((job) => job.retryLimit)).toEqual([0, 0]);
+
+    const events = call.jobs.map((job) => job.data as OutcomeObservedEventV1);
+    expect(events.map((event) => event.outcome.id)).toEqual(["out_0001", "out_0002"]);
+    for (const event of events) {
+      expect(event.schemaVersion).toBe(1);
+      expect(event.eventType).toBe("OutcomeObserved");
+      expect(event.eventId).toBe("evt_fixed");
+      expect(event.publishedAt).toBe("2025-01-14T10:32:00.120Z");
+      expect(event.outcome).toMatchObject({
+        transactionId: "txn_000001",
+        source: "chargeback",
+        outcome: "bad",
+        riskType: "velocity",
+        observedAt: "2025-04-14T10:32:00.000Z",
+        amountCents: 4_200,
+      });
+    }
+  });
+
+  it("does nothing for an empty outcome batch and never opens a connection", async () => {
+    const client = fakeClient();
+    let factoryCalls = 0;
+    const publisher = publisherWith(client, {
+      createClient: () => {
+        factoryCalls += 1;
+        return client;
+      },
+    });
+
+    await expect(publisher.publishOutcomes([])).resolves.toEqual({
+      enqueued: 0,
+      failed: 0,
+      errors: [],
+    });
+    expect(factoryCalls).toBe(0);
+  });
+
+  it("reports a missing QUEUE_DATABASE_URL for outcomes as accepted loss", async () => {
+    const publisher = createPgBossPublisher({ queueDatabaseUrl: undefined });
+
+    const result = await publisher.publishOutcomes([outcome()]);
+
+    expect(result.enqueued).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.errors[0]).toContain("QUEUE_DATABASE_URL");
+  });
+
+  it("reports a total outcome insert failure without throwing", async () => {
+    const client = fakeClient({ failInsert: new Error("db-queue went away") });
+    const publisher = publisherWith(client);
+
+    const result = await publisher.publishOutcomes([outcome()]);
+
+    expect(result).toEqual({ enqueued: 0, failed: 1, errors: ["db-queue went away"] });
   });
 
   it("stops a started client on close, once", async () => {

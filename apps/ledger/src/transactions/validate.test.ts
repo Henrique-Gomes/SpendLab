@@ -65,10 +65,6 @@ describe("parseIngestRequest", () => {
     expect(first.currency).toBe("USD");
     expect(first.description).toBe("Team lunch");
     expect(first.isStory).toBe(false);
-    expect(first.riskOutcome).toBe("unknown");
-    expect(first.riskType).toBe("none");
-    expect(first.outcomeSource).toBe("pending");
-    expect(first.labelMaturedAt).toBeNull();
     expect(first.riskScore).toBeNull();
     expect(first.riskEngineVersion).toBeNull();
     expect(first.riskScoreAsOf).toBeNull();
@@ -95,14 +91,10 @@ describe("parseIngestRequest", () => {
     expect(result.batch.merchants.map((entry) => entry.id)).toEqual(["mer_001", "mer_002"]);
   });
 
-  it("normalizes label and risk-engine fields", () => {
+  it("normalizes the report-only risk-engine fields", () => {
     const result = parseIngestRequest({
       transactions: [
         row({
-          riskOutcome: "bad",
-          riskType: "duplicate",
-          outcomeSource: "chargeback",
-          labelMaturedAt: "2026-02-28T23:59:59.999Z",
           riskScore: 64,
           riskEngineVersion: "risk-engine-sim@1",
           riskScoreAsOf: "2025-01-14T10:32:00.000Z",
@@ -113,12 +105,6 @@ describe("parseIngestRequest", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
-    expect(result.batch.transactions[0].riskOutcome).toBe("bad");
-    expect(result.batch.transactions[0].riskType).toBe("duplicate");
-    expect(result.batch.transactions[0].outcomeSource).toBe("chargeback");
-    expect(result.batch.transactions[0].labelMaturedAt).toEqual(
-      new Date("2026-02-28T23:59:59.999Z"),
-    );
     expect(result.batch.transactions[0].riskScore).toBe(64);
     expect(result.batch.transactions[0].riskEngineVersion).toBe("risk-engine-sim@1");
     expect(result.batch.transactions[0].riskScoreAsOf).toEqual(
@@ -254,34 +240,24 @@ describe("parseIngestRequest", () => {
     ]);
   });
 
-  it("rejects a matured label without a source or label date", () => {
-    const badPending = expectInvalid({
-      transactions: [row({ riskOutcome: "bad", outcomeSource: "pending", labelMaturedAt: "2025-04-14T10:32:00.000Z" })],
-    });
-    expect(badPending.map((issue) => issue.field)).toEqual(["outcomeSource"]);
-
-    const badWithoutDate = expectInvalid({
-      transactions: [row({ riskOutcome: "bad", outcomeSource: "chargeback" })],
-    });
-    expect(badWithoutDate.map((issue) => issue.field)).toEqual(["labelMaturedAt"]);
-
-    const cleanWrongSource = expectInvalid({
+  it("rejects the retired outcome-label fields as unknown row fields", () => {
+    const issues = expectInvalid({
       transactions: [
         row({
-          riskOutcome: "clean",
+          riskOutcome: "bad",
+          riskType: "velocity",
           outcomeSource: "chargeback",
           labelMaturedAt: "2025-04-14T10:32:00.000Z",
-        }),
+        } as unknown as Partial<IngestTransactionRequest>),
       ],
     });
-    expect(cleanWrongSource.map((issue) => issue.field)).toEqual(["outcomeSource"]);
-  });
 
-  it("rejects an unknown label that carries a matured outcome source", () => {
-    const issues = expectInvalid({ transactions: [row({ outcomeSource: "chargeback" })] });
-
-    expect(issues[0].field).toBe("outcomeSource");
-    expect(issues[0].message).toContain('"pending"');
+    expect(issues.map((issue) => issue.field)).toEqual([
+      "riskOutcome",
+      "riskType",
+      "outcomeSource",
+      "labelMaturedAt",
+    ]);
   });
 
   it("rejects a partial risk-score trio and an out-of-range score", () => {
@@ -302,13 +278,10 @@ describe("parseIngestRequest", () => {
     expect(outOfRange[0].message).toContain("between 0 and 100");
   });
 
-  it("accepts explicit null label and risk fields", () => {
+  it("accepts explicit null risk-engine fields", () => {
     const result = parseIngestRequest({
       transactions: [
         row({
-          riskOutcome: "unknown",
-          outcomeSource: "pending",
-          labelMaturedAt: null,
           riskScore: null,
           riskEngineVersion: null,
           riskScoreAsOf: null,

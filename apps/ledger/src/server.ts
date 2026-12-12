@@ -5,6 +5,8 @@
  *
  * - `POST /transactions` validates and persists batches atomically, then
  *   publishes one `TransactionCreated` v1 event per committed row;
+ * - `POST /transactions/:id/outcomes` appends one outcome observation for an
+ *   existing transaction and publishes one `OutcomeObserved` v1 event;
  * - `GET /master-data` is the read-only master-data listing the data screen's
  *   transaction builder selects from (`manual-transaction`);
  * - `GET /health` probes `db-ledger` and `db-queue` and reports the seeded
@@ -34,6 +36,9 @@ import { LEDGER_STORE_NAME, QUEUE_STORE_NAME, registerHealthRoutes } from "./hea
 import { createLedgerStore } from "./ledger-store.js";
 import { registerMasterDataRoutes } from "./master-data/routes.js";
 import { createPrismaMasterDataStore } from "./master-data/store.js";
+import { createPrismaOutcomeWriter } from "./outcomes/prisma-writer.js";
+import { registerOutcomeRoutes } from "./outcomes/routes.js";
+import { createOutcomeService } from "./outcomes/service.js";
 import { createPrismaLedgerMetaStore } from "./seed/ledger-meta.js";
 import { seedLedger } from "./seed/seed.js";
 import { createPostgresStore, type Store } from "./stores.js";
@@ -71,6 +76,7 @@ export function buildServer(
   // is a third, read-only one for the transaction builder.
   const ledgerStore = createLedgerStore(config.ledgerDatabaseUrl);
   const transactionWriter = createPrismaTransactionWriter(config.ledgerDatabaseUrl);
+  const outcomeWriter = createPrismaOutcomeWriter(config.ledgerDatabaseUrl);
   const masterData = createPrismaMasterDataStore(config.ledgerDatabaseUrl);
 
   // The publisher is created eagerly but connects lazily on the first publish, so
@@ -83,6 +89,7 @@ export function buildServer(
   // Intake and reset share one ingest service: a reset row goes through exactly
   // the validator, atomic writer, and publisher an HTTP batch does.
   const ingest = createIngestService(transactionWriter, publisher, app.log);
+  const outcomes = createOutcomeService(outcomeWriter, publisher, { logger: app.log });
   const ledgerMeta = createPrismaLedgerMetaStore(config.ledgerDatabaseUrl);
   const queuePurger = createPgBossQueuePurger({
     queueDatabaseUrl: config.queueDatabaseUrl,
@@ -94,6 +101,7 @@ export function buildServer(
       ...stores.map((store) => store.close()),
       ledgerStore.close(),
       transactionWriter.close(),
+      outcomeWriter.close(),
       masterData.close(),
       publisher.close(),
       ledgerMeta.close(),
@@ -118,6 +126,7 @@ export function buildServer(
   });
 
   registerTransactionRoutes(app, { ingest });
+  registerOutcomeRoutes(app, { outcomes });
   registerMasterDataRoutes(app, { store: masterData });
 
   return app;

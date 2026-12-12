@@ -59,7 +59,6 @@ import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import {
   EXPECTED_TOTAL_AMOUNT_CENTS,
   EXPECTED_TRANSACTIONS,
-  deriveDatasetLabels,
   generateDataset,
   toIngestRequests,
 } from "../../../ledger/src/seed/dataset.js";
@@ -222,8 +221,7 @@ function compareByOccurrence(left: ComparableRow, right: ComparableRow): number 
 /** The reference rows, built exactly as the ledger seed builds them. */
 function referenceRows(): ComparableRow[] {
   const dataset = generateDataset();
-  const labels = deriveDatasetLabels(dataset.rows);
-  const requests = toIngestRequests(dataset, labels);
+  const requests = toIngestRequests(dataset);
 
   return dataset.rows.map((row, index) => {
     const event = requests[index];
@@ -262,14 +260,14 @@ function referenceRows(): ComparableRow[] {
       isNewMerchant: row.isNewMerchant,
       countryMismatch: row.countryMismatch,
       isStory: row.isStory,
-      // The label and risk-engine fields travel in the event payload; the store
-      // must persist them verbatim and never re-derive a policy label. The
-      // fallbacks are the ledger's documented defaults for an absent optional
-      // field (the seed always sets them).
-      riskOutcome: event.riskOutcome ?? "unknown",
-      riskType: event.riskType ?? "none",
-      outcomeSource: event.outcomeSource ?? "pending",
-      labelMaturedAt: event.labelMaturedAt ?? null,
+      // Phase 1 removed the outcome labels from `TransactionCreated`: the
+      // consumer applies its documented compatibility defaults until the
+      // ClickHouse replica/read-time label phase replaces these columns. The
+      // risk-engine fields still travel in the event and are persisted verbatim.
+      riskOutcome: "unknown",
+      riskType: "none",
+      outcomeSource: "pending",
+      labelMaturedAt: null,
       riskScore: event.riskScore ?? null,
       riskEngineVersion: event.riskEngineVersion ?? null,
       riskScoreAsOf: event.riskScoreAsOf ?? null,

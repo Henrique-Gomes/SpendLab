@@ -1,9 +1,11 @@
 /**
- * Queue admin for `db-queue`: purge every `transaction-created` event.
+ * Queue admin for `db-queue`: purge every ingestion event.
  *
- * `POST /admin/reset` calls this before it reseeds, so the queue holds exactly
+ * Both ledger queues are emptied: `transaction-created` (one event per committed
+ * transaction) and `outcome-observed` (one event per committed outcome).
+ * `POST /admin/reset` calls this before it reseeds, so the queues hold exactly
  * the events the reseed publishes afterwards. It is the only place the ledger
- * deletes queue state; ingestion only ever inserts.
+ * deletes queue state; ingestion and feedback only ever insert.
  *
  * The delete goes through pg-boss (`deleteAllJobs`) instead of a hand-written
  * `DELETE`: pg-boss owns the `pgboss` schema and its cached queue counters, and
@@ -25,6 +27,7 @@ import {
   TRANSACTION_QUEUE_OPTIONS,
   type PublisherLogger,
 } from "../events/publisher.js";
+import { OUTCOME_OBSERVED_QUEUE } from "../events/outcome-observed.js";
 import { TRANSACTION_CREATED_QUEUE } from "../events/transaction-created.js";
 
 /** Application name reported by the count connection. */
@@ -39,9 +42,17 @@ export interface QueueAdminClient {
   on(event: "error", handler: (error: unknown) => void): unknown;
 }
 
-/** Purge seam: empty the ingestion queue and report how many events it held. */
+/** What a purge removed from each ledger queue. */
+export interface PurgedQueues {
+  /** `transaction-created` jobs removed. */
+  transactions: number;
+  /** `outcome-observed` jobs removed. */
+  outcomes: number;
+}
+
+/** Purge seam: empty both ingestion queues and report how many events they held. */
 export interface QueuePurger {
-  purge(): Promise<number>;
+  purge(): Promise<PurgedQueues>;
   close(): Promise<void>;
 }
 
@@ -53,7 +64,7 @@ export interface PgBossQueuePurgerOptions {
   /** Test seam: replace the pg-boss client factory. */
   createClient?: (connectionString: string) => QueueAdminClient;
   /** Test seam: replace the "how many jobs are queued" read. */
-  countJobs?: (connectionString: string) => Promise<number>;
+  countJobs?: (connectionString: string, queueName: string) => Promise<number>;
 }
 
 function describeError(error: unknown): string {
@@ -61,12 +72,12 @@ function describeError(error: unknown): string {
 }
 
 /**
- * Count the queued `transaction-created` jobs.
+ * Count the queued jobs of one ledger queue.
  *
  * One short-lived connection per purge: reset is a rare operator action, so a
  * pool that lives for the process lifetime would be idle capacity.
  */
-async function countQueuedJobs(connectionString: string): Promise<number> {
+async function countQueuedJobs(connectionString: string, queueName: string): Promise<number> {
   const pool = new Pool({
     connectionString,
     application_name: QUEUE_ADMIN_APPLICATION_NAME,
@@ -78,7 +89,7 @@ async function countQueuedJobs(connectionString: string): Promise<number> {
   try {
     const { rows } = await pool.query<{ queued: number }>(
       `SELECT count(*)::int AS queued FROM ${QUEUE_SCHEMA}.job WHERE name = $1`,
-      [TRANSACTION_CREATED_QUEUE],
+      [queueName],
     );
     return rows[0]?.queued ?? 0;
   } finally {
@@ -161,9 +172,10 @@ export function createPgBossQueuePurger(options: PgBossQueuePurgerOptions): Queu
 
     const ready = (async () => {
       await client.start();
-      // Idempotent in pg-boss. It also guarantees the queue exists, because
+      // Idempotent in pg-boss. It also guarantees both queues exist, because
       // `deleteAllJobs` throws for an unknown queue.
       await client.createQueue(TRANSACTION_CREATED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
+      await client.createQueue(OUTCOME_OBSERVED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
       return client;
     })();
 
@@ -183,13 +195,15 @@ export function createPgBossQueuePurger(options: PgBossQueuePurgerOptions): Queu
   }
 
   return {
-    async purge(): Promise<number> {
+    async purge(): Promise<PurgedQueues> {
       const url = requireUrl();
       const client = await connect(url);
       // Count first: pg-boss reports no count for a partitioned queue.
-      const purged = await countJobs(url);
+      const transactions = await countJobs(url, TRANSACTION_CREATED_QUEUE);
+      const outcomes = await countJobs(url, OUTCOME_OBSERVED_QUEUE);
       await client.deleteAllJobs(TRANSACTION_CREATED_QUEUE);
-      return purged;
+      await client.deleteAllJobs(OUTCOME_OBSERVED_QUEUE);
+      return { transactions, outcomes };
     },
 
     async close(): Promise<void> {

@@ -91,10 +91,6 @@ describe("buildTransactionCreatedEvent", () => {
           country: "DE",
           approvedVendor: true,
         },
-        riskOutcome: "bad",
-        riskType: "velocity",
-        outcomeSource: "chargeback",
-        labelMaturedAt: "2025-04-24T18:05:00.000Z",
         riskScore: 78,
         riskEngineVersion: "risk-engine-sim@1",
         riskScoreAsOf: "2025-02-03T18:05:00.000Z",
@@ -124,23 +120,33 @@ describe("buildTransactionCreatedEvent", () => {
         country: "DE",
         approvedVendor: true,
       },
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
-      labelMaturedAt: "2025-04-24T18:05:00.000Z",
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
       riskScoreAsOf: "2025-02-03T18:05:00.000Z",
     });
   });
 
-  it("keeps null label and risk-engine fields null", () => {
-    const event = buildTransactionCreatedEvent(committed(), { eventId: "evt_0003", publishedAt });
+  it("does not carry outcome labels; only the report-only risk-engine fields", () => {
+    const event = buildTransactionCreatedEvent(
+      committed({
+        riskScore: 12,
+        riskEngineVersion: "risk-engine-sim@1",
+        riskScoreAsOf: "2025-01-14T10:32:00.000Z",
+      }),
+      { eventId: "evt_0003", publishedAt },
+    );
 
-    expect(event.transaction.riskOutcome).toBe("unknown");
-    expect(event.transaction.riskType).toBe("none");
-    expect(event.transaction.outcomeSource).toBe("pending");
-    expect(event.transaction.labelMaturedAt).toBeNull();
+    expect(event.transaction).not.toHaveProperty("riskOutcome");
+    expect(event.transaction).not.toHaveProperty("riskType");
+    expect(event.transaction).not.toHaveProperty("outcomeSource");
+    expect(event.transaction).not.toHaveProperty("labelMaturedAt");
+    expect(event.transaction.riskScore).toBe(12);
+    expect(event.transaction.riskEngineVersion).toBe("risk-engine-sim@1");
+  });
+
+  it("keeps null risk-engine fields null", () => {
+    const event = buildTransactionCreatedEvent(committed(), { eventId: "evt_0004", publishedAt });
+
     expect(event.transaction.riskScore).toBeNull();
     expect(event.transaction.riskEngineVersion).toBeNull();
     expect(event.transaction.riskScoreAsOf).toBeNull();
@@ -149,36 +155,32 @@ describe("buildTransactionCreatedEvent", () => {
   it("serializes timestamps as strings so the payload survives the queue", () => {
     const event = buildTransactionCreatedEvent(
       committed({
-        riskOutcome: "clean",
-        outcomeSource: "assumed_clean",
-        labelMaturedAt: "2025-04-24T18:05:00.000Z",
         riskScore: 12,
         riskEngineVersion: "risk-engine-sim@1",
         riskScoreAsOf: "2025-01-14T10:32:00.000Z",
       }),
-      { eventId: "evt_0004", publishedAt },
+      { eventId: "evt_0005", publishedAt },
     );
 
     const roundTripped = JSON.parse(JSON.stringify(event)) as typeof event;
 
     expect(roundTripped).toEqual(event);
     expect(typeof roundTripped.transaction.occurredAt).toBe("string");
-    expect(typeof roundTripped.transaction.labelMaturedAt).toBe("string");
     expect(typeof roundTripped.transaction.riskScoreAsOf).toBe("string");
   });
 
   it("does not mutate the committed row it is given", () => {
     const transaction = committed({
-      riskOutcome: "bad",
-      outcomeSource: "chargeback",
-      labelMaturedAt: "2025-04-24T18:05:00.000Z",
+      riskScore: 12,
+      riskEngineVersion: "risk-engine-sim@1",
+      riskScoreAsOf: "2025-01-14T10:32:00.000Z",
     });
     const snapshot = structuredClone(transaction);
 
-    buildTransactionCreatedEvent(transaction, { eventId: "evt_0005", publishedAt });
+    buildTransactionCreatedEvent(transaction, { eventId: "evt_0006", publishedAt });
 
     expect(transaction).toEqual(snapshot);
     expect(transaction.occurredAt).toBeInstanceOf(Date);
-    expect(transaction.labelMaturedAt).toBeInstanceOf(Date);
+    expect(transaction.riskScoreAsOf).toBeInstanceOf(Date);
   });
 });

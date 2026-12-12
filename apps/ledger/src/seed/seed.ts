@@ -1,20 +1,22 @@
 /**
  * Deterministic ledger seed loader (task 3.5).
  *
- * The loader generates the reference dataset, derives the label and
- * risk-engine fields the `TransactionCreated` v1 contract requires, and then
- * loads the rows through the ledger *ingest path* — the same pure validator and
- * atomic writer `POST /transactions` uses, in process. Each committed
- * transaction is published exactly once as a `TransactionCreated` v1 event
- * (fire-and-forget: a publish failure is reported, never fatal, because the
- * ledger commit stands and the loss is accepted).
+ * The loader generates the reference dataset, carries the risk-engine fields
+ * the `TransactionCreated` v1 contract requires, and then loads the rows through
+ * the ledger *ingest path* — the same pure validator and atomic writer
+ * `POST /transactions` uses, in process. Each committed transaction is published
+ * exactly once as a `TransactionCreated` v1 event (fire-and-forget: a publish
+ * failure is reported, never fatal, because the ledger commit stands and the
+ * loss is accepted).
  *
  * What it does **not** write, by design:
  *
  * - analytics feature rows, the analytics watermark, or dataset metadata —
  *   simopt derives those from the event stream;
- * - `OutcomeEvent` rows, policies, policy versions, the active pointer, or
- *   `FeatureMeta` — the control and analytics stores belong to simopt.
+ * - `TransactionOutcome` rows: the deterministic outcome seed is a later phase
+ *   and goes through the feedback path, not this loader;
+ * - policies, policy versions, the active pointer, or `FeatureMeta` — the
+ *   control and analytics stores belong to simopt.
  *
  * The only extra write is `LedgerMeta`: the seed identity and the ledger
  * fingerprint, computed from the committed ledger rows and asserted against the
@@ -29,7 +31,6 @@ import {
   DATASET_SEED,
   REFERENCE_FINGERPRINT,
   datasetFingerprint,
-  deriveDatasetLabels,
   generateDataset,
   ledgerFingerprint,
   toIngestRequests,
@@ -198,10 +199,10 @@ export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult
     );
   }
 
-  // Feature rows are derived in memory only: labels travel in the events, and
-  // no feature row, outcome event, or analytics metadata is ever persisted here.
-  const labels = deriveDatasetLabels(dataset.rows);
-  const requests = toIngestRequests(dataset, labels);
+  // Feature rows are derived in memory only: no feature row, outcome row, or
+  // analytics metadata is ever persisted here. Outcome observations are seeded
+  // through the feedback path in a later phase.
+  const requests = toIngestRequests(dataset);
   const shape = datasetShape(dataset);
 
   logger?.info(

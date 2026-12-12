@@ -171,7 +171,7 @@ describe("deterministic seed dataset", () => {
   );
 
   it(
-    "carries the label and risk-engine fields the event contract requires",
+    "derives the deterministic outcome labels the later outcome seed will use",
     () => {
       expect(labels.size).toBe(EXPECTED_TRANSACTIONS);
 
@@ -214,7 +214,7 @@ describe("deterministic seed dataset", () => {
   it(
     "builds ingest rows the ledger contract accepts, batch after batch",
     () => {
-      const requests = toIngestRequests(dataset, labels);
+      const requests = toIngestRequests(dataset);
       expect(requests.length).toBe(EXPECTED_TRANSACTIONS);
       expect(requests[0]?.id).toBe(dataset.rows[0]?.transactionId);
       expect(requests.at(-1)?.id).toBe(dataset.rows.at(-1)?.transactionId);
@@ -225,14 +225,15 @@ describe("deterministic seed dataset", () => {
       }
 
       const request = requests[0];
-      expect(request?.riskOutcome).toBe("clean");
-      expect(request?.outcomeSource).toBe("manager_override");
-      expect(request?.labelMaturedAt).toBe("2025-04-01T00:27:00.000Z");
       expect(request?.riskEngineVersion).toBe("risk-engine-sim@1");
       expect(request?.riskScoreAsOf).toBe("2025-01-01T00:27:00.000Z");
       expect(request?.currency).toBe("USD");
 
-      // Labels travel in the payload only: no analytics-only field leaks in here.
+      // Labels are observations now: the transaction event carries none of them,
+      // and no analytics-only field leaks in here.
+      for (const field of ["riskOutcome", "riskType", "outcomeSource", "labelMaturedAt"]) {
+        expect(Object.keys(request ?? {})).not.toContain(field);
+      }
       expect(Object.keys(request ?? {})).not.toContain("amountZscore");
       expect(Object.keys(request ?? {})).not.toContain("expectedAction");
       expect(Object.keys(request ?? {})).not.toContain("employeeTxnCount24h");

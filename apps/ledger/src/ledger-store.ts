@@ -21,9 +21,11 @@ import { StoreUnavailableError } from "./transactions/errors.js";
 
 /**
  * Ledger tables in foreign-key-safe order: children before parents
- * (`Transaction` → `Employee`/`Merchant` → `Department`), then the metadata row.
+ * (`transaction_outcomes` → `Transaction` → `Employee`/`Merchant` →
+ * `Department`), then the metadata row.
  */
 export const LEDGER_TABLES = [
+  "transaction_outcomes",
   "Transaction",
   "Employee",
   "Merchant",
@@ -35,9 +37,9 @@ export const LEDGER_TABLES = [
  * One `TRUNCATE` over every ledger table.
  *
  * Postgres requires that a table with foreign-key references is truncated
- * together with everything that references it; naming all five tables satisfies
- * that, so `CASCADE` — which would silently truncate *any* table that happens to
- * reference these — is never used.
+ * together with everything that references it; naming every ledger table
+ * satisfies that, so `CASCADE` — which would silently truncate *any* table that
+ * happens to reference these — is never used.
  */
 export const TRUNCATE_LEDGER_SQL = `TRUNCATE TABLE ${LEDGER_TABLES.map(
   (table) => `"${table}"`,
@@ -47,6 +49,8 @@ export const TRUNCATE_LEDGER_SQL = `TRUNCATE TABLE ${LEDGER_TABLES.map(
 export interface LedgerTotals {
   /** Committed transactions. */
   transactions: number;
+  /** Append-only outcome observations. */
+  outcomes: number;
   /** Employee master rows. */
   employees: number;
   /** Merchant master rows. */
@@ -100,17 +104,20 @@ export function createLedgerStore(databaseUrl: string | undefined): LedgerStore 
     async totals(): Promise<LedgerTotals> {
       const prisma = getClient();
 
-      const [transactions, employees, merchants, departments, amounts, meta] = await Promise.all([
-        prisma.transaction.count(),
-        prisma.employee.count(),
-        prisma.merchant.count(),
-        prisma.department.count(),
-        prisma.transaction.aggregate({ _sum: { amountCents: true } }),
-        prisma.ledgerMeta.findUnique({ where: { id: LEDGER_META_ID } }),
-      ]);
+      const [transactions, outcomes, employees, merchants, departments, amounts, meta] =
+        await Promise.all([
+          prisma.transaction.count(),
+          prisma.transactionOutcome.count(),
+          prisma.employee.count(),
+          prisma.merchant.count(),
+          prisma.department.count(),
+          prisma.transaction.aggregate({ _sum: { amountCents: true } }),
+          prisma.ledgerMeta.findUnique({ where: { id: LEDGER_META_ID } }),
+        ]);
 
       return {
         transactions,
+        outcomes,
         employees,
         merchants,
         departments,

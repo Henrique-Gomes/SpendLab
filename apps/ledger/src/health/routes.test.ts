@@ -13,6 +13,7 @@ const FINGERPRINT = "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c52
 
 const SEEDED_TOTALS: LedgerTotals = {
   transactions: 30_010,
+  outcomes: 5_400,
   employees: 107,
   merchants: 207,
   departments: 8,
@@ -27,6 +28,7 @@ const SEEDED_TOTALS: LedgerTotals = {
 
 const EMPTY_TOTALS: LedgerTotals = {
   transactions: 0,
+  outcomes: 0,
   employees: 0,
   merchants: 0,
   departments: 0,
@@ -126,6 +128,7 @@ describe("GET /health", () => {
       queue: "up",
       dataset: {
         transactions: 30_010,
+        outcomes: 5_400,
         employees: 107,
         merchants: 207,
         departments: 8,
@@ -153,6 +156,7 @@ describe("GET /health", () => {
     expect(body.ok).toBe(true);
     expect(body.dataset).toEqual({
       transactions: 0,
+      outcomes: 0,
       employees: 0,
       merchants: 0,
       departments: 0,

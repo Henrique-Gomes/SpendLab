@@ -71,7 +71,7 @@ Alternatives: derive labels inside ClickHouse SQL (less testable and duplicates 
 - **Two-store consistency** → the Postgres source is authoritative; the ClickHouse replica is derived and can lag. Health/summary expose outcome lag; the source can rebuild it.
 - **Read cost** → one join/aggregation per read over outcomes; 30k is trivial. At large scale, materialize the label view or a dictionary.
 - **Outcome precedence** → multiple outcomes require a deterministic rule (latest/most severe, source precedence); tests must pin it.
-- **Feature-row migration** → remove label columns from ClickHouse and the rollback Postgres analytics schema; reference rows/parity and the e2e must be updated. The seed baseline must produce the same derived labels.
+- **Feature-row migration** → remove label columns from ClickHouse; reference rows/parity and the e2e must be updated. The retired rollback path is out of scope.
 - **Event loss** → outcome events are fire-and-forget; the source row survives, but the replica may need reconciliation. This matches the accepted ingestion loss semantics.
 - **Label as-of and late outcomes** → an append-only log preserves as-of labels; the current snapshot-less dataset contract remains (feature/analytics state + cutoffs).
 

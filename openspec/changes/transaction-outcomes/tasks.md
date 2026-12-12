@@ -2,9 +2,9 @@
 
 ## 1. Ledger source and feedback
 
-- [ ] 1.1 Add `TransactionOutcome`/`transaction_outcomes` to the ledger schema and migration (id, transactionId FK, source, outcome, riskType, observedAt, amountCents?, createdAt; indexes). Remove the transaction label columns. Regenerate the ledger client.
-- [ ] 1.2 Add `POST /transactions/:id/outcomes` with validation, 201/400/404, and the append-only source write; publish `OutcomeObserved` v1 after commit, with publish failure accepted. Add tests.
-- [ ] 1.3 Remove outcome labels from `TransactionCreated` v1; update the event builder/seed and tests. Keep the report-only risk-engine fields.
+- [x] 1.1 Add `TransactionOutcome`/`transaction_outcomes` to the ledger schema and migration (id, transactionId FK, source, outcome, riskType, observedAt, amountCents?, createdAt; indexes). Remove the transaction label columns. Regenerate the ledger client.
+- [x] 1.2 Add `POST /transactions/:id/outcomes` with validation, 201/400/404, and the append-only source write; publish `OutcomeObserved` v1 after commit, with publish failure accepted. Add tests.
+- [x] 1.3 Remove outcome labels from `TransactionCreated` v1; update the event builder/seed and tests. Keep the report-only risk-engine fields.
 
 ## 2. ClickHouse replica
 
@@ -17,7 +17,6 @@
 - [ ] 3.1 Update the deterministic seed to write transaction outcomes to the ledger source and publish one event per outcome; keep the reference bad/clean distribution and labels as-of. Add parity tests.
 - [ ] 3.2 Remove labels from the feature-row reference/parity; add a shared read-time label derivation from outcomes (`labelAsOf`, 90-day maturity, source/risk type/maturity) and use it in metrics/coverage.
 - [ ] 3.3 Update simulation/evaluation/optimization/dashboard/data summary/compact decisions to consume the derived labels and outcome watermark/lag; keep the evaluator label-blind and the demo numbers.
-- [ ] 3.4 Update the rollback-only Postgres analytics schema/adapter for the new feature/label layout; document rollback implications.
 
 ## 4. Demo UI
 

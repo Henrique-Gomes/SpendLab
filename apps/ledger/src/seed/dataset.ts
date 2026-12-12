@@ -16,19 +16,18 @@
  * country-mismatch flags) belong to simopt and are never written to db-ledger.
  * The computation of those columns lives in `@spendlab/domain/features`, shared
  * with the simopt feature pipeline so the reference and the derived store are
- * the same algorithm. Two things are lifted out of the feature rows:
+ * the same algorithm. One thing is lifted out of the feature rows:
  *
- * - the outcome-label fields (`riskOutcome`, `riskType`, `outcomeSource`,
- *   `labelMaturedAt`), derived exactly as the pre-split seed derived them:
- *   in-memory feature rows -> synthetic outcome events -> `deriveLabels` at
- *   `DEFAULT_LABEL_AS_OF`;
  * - the risk-engine score fields (`riskScore`, `riskEngineVersion`,
  *   `riskScoreAsOf`), the decision-time score the `TransactionCreated` v1
  *   contract carries.
  *
- * Labels travel in the event payload for metrics only; they never enter
- * `PolicyContext` or the evaluator, and nothing about them is sent to the
- * policy store.
+ * Outcome labels are *not* transaction fields: observations live in
+ * `transaction_outcomes`, and the ledger appends them through the feedback
+ * path (the deterministic outcome seed is a later phase). `deriveDatasetLabels`
+ * stays here because the same in-memory reference derivation is what that seed
+ * will use; labels never enter `PolicyContext` or the evaluator, and nothing
+ * about them is sent to the policy store.
  *
  * The generator logic, constants, and draw order are a verbatim port of the
  * pre-split `apps/web/src/lib/seed.ts`; do not reorder a single draw without
@@ -631,21 +630,15 @@ export function deriveDatasetLabels(
 /**
  * Build the `POST /transactions` rows for the dataset, in occurred-time order.
  *
- * Every row carries the label and risk-engine fields the `TransactionCreated` v1
- * event requires, so a single ingest call publishes exactly one event per
- * committed transaction with those fields attached.
+ * Every row carries the risk-engine fields the `TransactionCreated` v1 contract
+ * requires, so a single ingest call publishes exactly one event per committed
+ * transaction. Outcome labels are not carried: the observations are appended to
+ * `transaction_outcomes` by the later outcome-seed phase.
  */
-export function toIngestRequests(
-  dataset: SeedDataset,
-  labels: ReadonlyMap<string, RowLabel>,
-): IngestTransactionRequest[] {
+export function toIngestRequests(dataset: SeedDataset): IngestTransactionRequest[] {
   const descriptionById = new Map(dataset.transactions.map((tx) => [tx.id, tx.description]));
 
   return dataset.rows.map((row) => {
-    const label = labels.get(row.transactionId);
-    if (label === undefined) {
-      throw new Error(`Missing label for transaction ${row.transactionId}`);
-    }
     const description = descriptionById.get(row.transactionId);
     if (description === undefined) {
       throw new Error(`Missing description for transaction ${row.transactionId}`);
@@ -673,10 +666,6 @@ export function toIngestRequests(
         country: row.merchantCountry,
         approvedVendor: row.approvedVendor,
       },
-      riskOutcome: label.riskOutcome,
-      riskType: label.riskType,
-      outcomeSource: label.outcomeSource,
-      labelMaturedAt: label.labelMaturedAt.toISOString(),
       riskScore: row.riskScore,
       riskEngineVersion: row.riskEngineVersion,
       riskScoreAsOf: row.riskScoreAsOf.toISOString(),

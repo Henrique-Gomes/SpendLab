@@ -35,6 +35,8 @@ export const QUEUE_STORE_NAME = "queue";
 /** Seeded ledger totals as reported by health. */
 export interface HealthDataset {
   transactions: number;
+  /** Append-only outcome observations in `transaction_outcomes`. */
+  outcomes: number;
   employees: number;
   merchants: number;
   departments: number;
@@ -92,6 +94,7 @@ function storeStatus(statuses: readonly StoreStatus[], name: string): "up" | "do
 function datasetBody(totals: LedgerTotals): HealthDataset {
   return {
     transactions: totals.transactions,
+    outcomes: totals.outcomes,
     employees: totals.employees,
     merchants: totals.merchants,
     departments: totals.departments,

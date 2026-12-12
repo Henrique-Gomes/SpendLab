@@ -25,6 +25,12 @@ import {
   type TransactionPublisher,
 } from "../events/publisher.js";
 import {
+  OUTCOME_OBSERVED_EVENT_TYPE,
+  OUTCOME_OBSERVED_QUEUE,
+  OUTCOME_OBSERVED_SCHEMA_VERSION,
+  type OutcomeObservedEventV1,
+} from "../events/outcome-observed.js";
+import {
   TRANSACTION_CREATED_EVENT_TYPE,
   TRANSACTION_CREATED_QUEUE,
   TRANSACTION_CREATED_SCHEMA_VERSION,
@@ -38,6 +44,9 @@ import {
   EXPECTED_TRANSACTIONS,
   REFERENCE_FINGERPRINT,
 } from "../seed/dataset.js";
+import { createPrismaOutcomeWriter } from "../outcomes/prisma-writer.js";
+import { registerOutcomeRoutes } from "../outcomes/routes.js";
+import { createOutcomeService } from "../outcomes/service.js";
 import { createPrismaLedgerMetaStore } from "../seed/ledger-meta.js";
 import { seedLedger } from "../seed/seed.js";
 import { buildServer } from "../server.js";
@@ -159,6 +168,55 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
     await prisma?.$disconnect();
   });
 
+  it("stores outcome labels only in transaction_outcomes, not on transactions", async () => {
+    const rows = await prisma.$queryRawUnsafe<{ table_name: string; column_name: string }[]>(
+      `SELECT table_name, column_name
+         FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name IN ('Transaction', 'transaction_outcomes')
+        ORDER BY table_name, ordinal_position`,
+    );
+
+    const columns = (table: string) =>
+      rows.filter((row) => row.table_name === table).map((row) => row.column_name);
+
+    expect(columns("Transaction")).toEqual([
+      "id",
+      "employeeId",
+      "merchantId",
+      "amountCents",
+      "currency",
+      "occurredAt",
+      "description",
+      "isStory",
+      "riskScore",
+      "riskEngineVersion",
+      "riskScoreAsOf",
+      "createdAt",
+    ]);
+    expect(columns("transaction_outcomes")).toEqual([
+      "id",
+      "transactionId",
+      "source",
+      "outcome",
+      "riskType",
+      "observedAt",
+      "amountCents",
+      "createdAt",
+    ]);
+
+    const indexes = await prisma.$queryRawUnsafe<{ indexname: string }[]>(
+      `SELECT indexname FROM pg_indexes
+        WHERE schemaname = 'public' AND tablename = 'transaction_outcomes'
+        ORDER BY indexname`,
+    );
+    expect(indexes.map((row) => row.indexname)).toEqual([
+      "transaction_outcomes_observedAt_idx",
+      "transaction_outcomes_pkey",
+      "transaction_outcomes_transactionId_observedAt_idx",
+    ]);
+  });
+
   it("persists a valid batch and the master data it references in one atomic write", async () => {
     const response = await post({
       transactions: [
@@ -184,10 +242,6 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
             country: "DE",
             approvedVendor: true,
           },
-          riskOutcome: "bad",
-          riskType: "velocity",
-          outcomeSource: "chargeback",
-          labelMaturedAt: "2025-04-24T18:05:00.000Z",
           riskScore: 78,
           riskEngineVersion: "risk-engine-sim@1",
           riskScoreAsOf: "2025-02-03T18:05:00.000Z",
@@ -212,10 +266,6 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
       currency: "USD",
       description: "Team lunch",
       isStory: false,
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -227,13 +277,9 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
       amountCents: 18_500,
       currency: "EUR",
       isStory: true,
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
     });
-    expect(second.labelMaturedAt?.toISOString()).toBe("2025-04-24T18:05:00.000Z");
     expect(second.riskScoreAsOf?.toISOString()).toBe("2025-02-03T18:05:00.000Z");
 
     const employee = await prisma.employee.findUniqueOrThrow({ where: { id: "emp_002" } });
@@ -387,7 +433,7 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
 
   it("returns committed, event-ready rows from the service seam", async () => {
     const parsed = parseIngestRequest({
-      transactions: [transaction("txn_a", { isStory: true, riskOutcome: "unknown" })],
+      transactions: [transaction("txn_a", { isStory: true })],
     });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
@@ -403,9 +449,6 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
     expect(committed.employee.departmentName).toBe("Engineering");
     expect(committed.merchant.approvedVendor).toBe(false);
     expect(committed.isStory).toBe(true);
-    expect(committed.riskOutcome).toBe("unknown");
-    expect(committed.outcomeSource).toBe("pending");
-    expect(committed.labelMaturedAt).toBeNull();
     expect(committed.riskScore).toBeNull();
 
     // The service resolves only after the commit, so the row is visible now.
@@ -446,6 +489,10 @@ interface QueueJobRow {
   state: string;
 }
 
+interface OutcomeQueueJobRow extends Omit<QueueJobRow, "data"> {
+  data: OutcomeObservedEventV1;
+}
+
 describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () => {
   const databaseUrl = TEST_DATABASE_URL as string;
   const queueUrl = TEST_QUEUE_DATABASE_URL as string;
@@ -453,11 +500,23 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
   let app: FastifyInstance;
   let prisma: PrismaClient;
   let queue: Pool;
-  let publisher: TransactionPublisher;
+  let publisher: ReturnType<typeof createPgBossPublisher>;
   let service: IngestService;
+  let outcomeWriter: ReturnType<typeof createPrismaOutcomeWriter>;
 
   async function post(payload: object): Promise<LightMyRequestResponse> {
     return app.inject({ method: "POST", url: "/transactions", payload });
+  }
+
+  async function postOutcome(
+    transactionId: string,
+    payload: object,
+  ): Promise<LightMyRequestResponse> {
+    return app.inject({
+      method: "POST",
+      url: `/transactions/${transactionId}/outcomes`,
+      payload,
+    });
   }
 
   async function queueTableExists(): Promise<boolean> {
@@ -474,7 +533,24 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
     const { rows } = await queue.query<QueueJobRow>(
       `SELECT id, name, data, retry_limit, retry_delay, retry_backoff, dead_letter, state
          FROM pgboss.job
+        WHERE name = $1
         ORDER BY created_on, id`,
+      [TRANSACTION_CREATED_QUEUE],
+    );
+    return rows;
+  }
+
+  /** Queued outcome events, oldest first. */
+  async function outcomeJobs(): Promise<OutcomeQueueJobRow[]> {
+    if (!(await queueTableExists())) {
+      return [];
+    }
+    const { rows } = await queue.query<OutcomeQueueJobRow>(
+      `SELECT id, name, data, retry_limit, retry_delay, retry_backoff, dead_letter, state
+         FROM pgboss.job
+        WHERE name = $1
+        ORDER BY created_on, id`,
+      [OUTCOME_OBSERVED_QUEUE],
     );
     return rows;
   }
@@ -501,14 +577,18 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
 
     publisher = createPgBossPublisher({ queueDatabaseUrl: queueUrl });
     service = createIngestService(createPrismaTransactionWriter(databaseUrl), publisher);
+    outcomeWriter = createPrismaOutcomeWriter(databaseUrl);
     app = Fastify({ logger: false });
     registerTransactionRoutes(app, { ingest: service });
+    registerOutcomeRoutes(app, {
+      outcomes: createOutcomeService(outcomeWriter, publisher),
+    });
     await app.ready();
   });
 
   beforeEach(async () => {
     await prisma.$executeRawUnsafe(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
+      'TRUNCATE TABLE "transaction_outcomes", "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
     );
     if (await queueTableExists()) {
       await queue.query("TRUNCATE TABLE pgboss.job");
@@ -518,6 +598,7 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
   afterAll(async () => {
     await app?.close();
     await publisher?.close();
+    await outcomeWriter?.close();
     await prisma?.$disconnect();
     await queue?.end();
   });
@@ -560,7 +641,7 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
     expect(new Set(rows.map((row) => row.data.eventId)).size).toBe(3);
   });
 
-  it("carries the committed transaction, labels and risk-engine fields in the payload", async () => {
+  it("carries the committed transaction and risk-engine fields, without labels", async () => {
     const response = await post({
       transactions: [
         transaction("txn_rich", {
@@ -584,10 +665,6 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
             country: "DE",
             approvedVendor: true,
           },
-          riskOutcome: "bad",
-          riskType: "velocity",
-          outcomeSource: "chargeback",
-          labelMaturedAt: "2025-04-24T18:05:00.000Z",
           riskScore: 78,
           riskEngineVersion: "risk-engine-sim@1",
           riskScoreAsOf: "2025-02-03T18:05:00.000Z",
@@ -622,14 +699,12 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
         country: "DE",
         approvedVendor: true,
       },
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
-      labelMaturedAt: "2025-04-24T18:05:00.000Z",
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
       riskScoreAsOf: "2025-02-03T18:05:00.000Z",
     });
+    expect(events.get("txn_rich")?.transaction).not.toHaveProperty("riskOutcome");
+    expect(events.get("txn_rich")?.transaction).not.toHaveProperty("labelMaturedAt");
 
     // Defaults applied by the ledger, nulls preserved.
     expect(events.get("txn_plain")?.transaction).toEqual({
@@ -654,10 +729,6 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -712,10 +783,17 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
       retry_backoff: boolean;
       dead_letter: string | null;
     }>(
-      "SELECT name, retry_limit, retry_delay, retry_backoff, dead_letter FROM pgboss.queue",
+      "SELECT name, retry_limit, retry_delay, retry_backoff, dead_letter FROM pgboss.queue ORDER BY name",
     );
 
     expect(rows).toEqual([
+      {
+        name: OUTCOME_OBSERVED_QUEUE,
+        retry_limit: 0,
+        retry_delay: 0,
+        retry_backoff: false,
+        dead_letter: null,
+      },
       {
         name: TRANSACTION_CREATED_QUEUE,
         retry_limit: 0,
@@ -794,6 +872,106 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
       await server.close();
     }
   });
+
+  it("appends an outcome after the commit and publishes one OutcomeObserved v1 event", async () => {
+    expect((await post({ transactions: [transaction("txn_feedback")] })).statusCode).toBe(201);
+
+    const response = await postOutcome("txn_feedback", {
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "velocity",
+      observedAt: "2025-04-14T10:32:00.000Z",
+      amountCents: 4_200,
+    });
+
+    expect(response.statusCode).toBe(201);
+    const body = response.json() as {
+      id: string;
+      transactionId: string;
+      source: string;
+      outcome: string;
+      riskType: string;
+      observedAt: string;
+      amountCents: number | null;
+      createdAt: string;
+    };
+    expect(body).toMatchObject({
+      transactionId: "txn_feedback",
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "velocity",
+      observedAt: "2025-04-14T10:32:00.000Z",
+      amountCents: 4_200,
+    });
+    expect(body.id).toMatch(UUID_PATTERN);
+
+    // The source row is durable and append-only; the event describes it.
+    const stored = await prisma.transactionOutcome.findUniqueOrThrow({ where: { id: body.id } });
+    expect(stored).toMatchObject({
+      transactionId: "txn_feedback",
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "velocity",
+    });
+    expect(stored.observedAt.toISOString()).toBe("2025-04-14T10:32:00.000Z");
+    expect(stored.amountCents).toBe(4_200);
+
+    const outcomeRows = await outcomeJobs();
+    expect(outcomeRows).toHaveLength(1);
+    const [job] = outcomeRows;
+    expect(job?.name).toBe(OUTCOME_OBSERVED_QUEUE);
+    expect(job?.retry_limit).toBe(0);
+    expect(job?.retry_delay).toBe(0);
+    expect(job?.retry_backoff).toBe(false);
+    expect(job?.dead_letter).toBeNull();
+    expect(job?.data.eventType).toBe(OUTCOME_OBSERVED_EVENT_TYPE);
+    expect(job?.data.schemaVersion).toBe(OUTCOME_OBSERVED_SCHEMA_VERSION);
+    expect(job?.data.eventId).toMatch(UUID_PATTERN);
+    expect(job?.data.outcome).toEqual({
+      id: body.id,
+      transactionId: "txn_feedback",
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "velocity",
+      observedAt: "2025-04-14T10:32:00.000Z",
+      amountCents: 4_200,
+    });
+
+    // Transaction events still carry no labels.
+    const transactionEvent = eventsByTransaction(await jobs()).get("txn_feedback");
+    expect(transactionEvent?.transaction).not.toHaveProperty("riskOutcome");
+  });
+
+  it("keeps multiple observations and rejects an unknown transaction", async () => {
+    expect((await post({ transactions: [transaction("txn_multi")] })).statusCode).toBe(201);
+
+    const first = await postOutcome("txn_multi", {
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "high_amount",
+      observedAt: "2025-04-14T10:32:00.000Z",
+    });
+    const second = await postOutcome("txn_multi", {
+      source: "manager_override",
+      outcome: "clean",
+      riskType: "none",
+      observedAt: "2025-05-01T09:00:00.000Z",
+    });
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(201);
+    expect(await prisma.transactionOutcome.count({ where: { transactionId: "txn_multi" } })).toBe(2);
+
+    const missing = await postOutcome("txn_missing", {
+      source: "chargeback",
+      outcome: "bad",
+      riskType: "none",
+      observedAt: "2025-04-14T10:32:00.000Z",
+    });
+    expect(missing.statusCode).toBe(404);
+    expect((missing.json() as ErrorEnvelope).error.code).toBe("TRANSACTION_NOT_FOUND");
+    expect(await prisma.transactionOutcome.count()).toBe(2);
+    expect(await outcomeJobs()).toHaveLength(2);
+  });
 });
 
 /**
@@ -807,7 +985,7 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
 /** Empty every ledger table (children first) between cases. */
 async function truncateLedgerTables(prisma: PrismaClient): Promise<void> {
   await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
+    'TRUNCATE TABLE "transaction_outcomes", "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
   );
 }
 
@@ -855,6 +1033,7 @@ function stableDataset(dataset: ResetDatasetSummary): Omit<ResetDatasetSummary, 
     featureVersion: dataset.featureVersion,
     fingerprint: dataset.fingerprint,
     transactions: dataset.transactions,
+    outcomes: dataset.outcomes,
     employees: dataset.employees,
     merchants: dataset.merchants,
     departments: dataset.departments,
@@ -877,7 +1056,14 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
   let queue: Pool;
 
   /** Ledger tables the seed is allowed to touch, in `information_schema` order. */
-  const LEDGER_TABLES = ["Department", "Employee", "LedgerMeta", "Merchant", "Transaction"];
+  const LEDGER_TABLES = [
+    "Department",
+    "Employee",
+    "LedgerMeta",
+    "Merchant",
+    "Transaction",
+    "transaction_outcomes",
+  ];
 
   async function truncateLedger(): Promise<void> {
     await truncateLedgerTables(prisma);
@@ -1010,18 +1196,17 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
         ),
       ).toBe(true);
 
-      // Labels leave the ledger inside the event, for metrics only.
+      // The report-only risk-engine fields stay on the transaction event; the
+      // outcome labels are observations and are not carried by it.
       const story = jobs.find((job) => job.data.transaction.id === "txn_story_near");
       expect(story?.data.transaction).toMatchObject({
         amountCents: 48_000,
         isStory: true,
-        riskOutcome: "bad",
-        outcomeSource: "chargeback",
-        riskType: "high_amount",
         riskEngineVersion: "risk-engine-sim@1",
         riskScoreAsOf: "2025-11-18T14:00:00.000Z",
       });
-      expect(story?.data.transaction.labelMaturedAt).toBe("2026-02-16T14:00:00.000Z");
+      expect(story?.data.transaction).not.toHaveProperty("riskOutcome");
+      expect(story?.data.transaction).not.toHaveProperty("labelMaturedAt");
     },
     600_000,
   );
@@ -1039,10 +1224,9 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
           merchantId: true,
           amountCents: true,
           occurredAt: true,
-          riskOutcome: true,
-          outcomeSource: true,
           riskScore: true,
-          labelMaturedAt: true,
+          riskEngineVersion: true,
+          riskScoreAsOf: true,
         },
       });
 
@@ -1059,10 +1243,9 @@ describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
           merchantId: true,
           amountCents: true,
           occurredAt: true,
-          riskOutcome: true,
-          outcomeSource: true,
           riskScore: true,
-          labelMaturedAt: true,
+          riskEngineVersion: true,
+          riskScoreAsOf: true,
         },
       });
 
@@ -1191,6 +1374,17 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
     try {
       const posted = await postBatch(app, [transaction("txn_health_a"), transaction("txn_health_b")]);
       expect(posted.statusCode).toBe(201);
+      const outcome = await app.inject({
+        method: "POST",
+        url: "/transactions/txn_health_a/outcomes",
+        payload: {
+          source: "chargeback",
+          outcome: "bad",
+          riskType: "velocity",
+          observedAt: "2025-04-14T10:32:00.000Z",
+        },
+      });
+      expect(outcome.statusCode).toBe(201);
 
       const response = await app.inject({ method: "GET", url: "/health" });
 
@@ -1207,6 +1401,7 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
       // No seed yet, so the seed identity is null rather than invented.
       expect(body.dataset).toEqual({
         transactions: 2,
+        outcomes: 1,
         employees: 1,
         merchants: 1,
         departments: 1,
@@ -1291,6 +1486,7 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
           featureVersion: "features-v1",
           fingerprint: REFERENCE_FINGERPRINT,
           transactions: EXPECTED_TRANSACTIONS,
+          outcomes: 0,
           employees: EXPECTED_EMPLOYEES,
           merchants: EXPECTED_MERCHANTS,
           departments: EXPECTED_DEPARTMENTS,
@@ -1300,6 +1496,7 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
         });
         expect(summary.events).toEqual({
           purged: EXPECTED_TRANSACTIONS,
+          outcomesPurged: 0,
           published: EXPECTED_TRANSACTIONS,
           failed: 0,
         });
@@ -1318,6 +1515,7 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
           featureVersion: "features-v1",
           fingerprint: REFERENCE_FINGERPRINT,
           transactions: EXPECTED_TRANSACTIONS,
+          outcomes: 0,
           employees: EXPECTED_EMPLOYEES,
           merchants: EXPECTED_MERCHANTS,
           departments: EXPECTED_DEPARTMENTS,
@@ -1343,6 +1541,7 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
         const firstSummary = first.json() as ResetSummary;
         expect(firstSummary.events).toEqual({
           purged: 0,
+          outcomesPurged: 0,
           published: EXPECTED_TRANSACTIONS,
           failed: 0,
         });
@@ -1356,6 +1555,7 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
         // The second reset purged exactly the stream the first one published.
         expect(secondSummary.events).toEqual({
           purged: EXPECTED_TRANSACTIONS,
+          outcomesPurged: 0,
           published: EXPECTED_TRANSACTIONS,
           failed: 0,
         });

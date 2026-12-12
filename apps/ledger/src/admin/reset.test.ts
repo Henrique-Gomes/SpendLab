@@ -13,6 +13,7 @@ const FINGERPRINT = "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c52
 function totals(overrides: Partial<LedgerTotals> = {}): LedgerTotals {
   return {
     transactions: 30_010,
+    outcomes: 5_400,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -67,6 +68,7 @@ interface FakeResetOptions {
   seed?: SeedLedgerResult;
   totals?: LedgerTotals;
   purged?: number;
+  outcomesPurged?: number;
 }
 
 function fakeReset(options: FakeResetOptions = {}): FakeReset {
@@ -87,7 +89,10 @@ function fakeReset(options: FakeResetOptions = {}): FakeReset {
       async purge() {
         calls.push("purge");
         if (options.purgeError) throw options.purgeError;
-        return options.purged ?? 30_010;
+        return {
+          transactions: options.purged ?? 30_010,
+          outcomes: options.outcomesPurged ?? 5_400,
+        };
       },
     },
     async seed() {
@@ -118,6 +123,7 @@ describe("reset service", () => {
         featureVersion: "features-v1",
         fingerprint: FINGERPRINT,
         transactions: 30_010,
+        outcomes: 5_400,
         employees: 107,
         merchants: 207,
         departments: 8,
@@ -125,20 +131,25 @@ describe("reset service", () => {
         seededAt: "2026-01-02T03:04:05.000Z",
         lastTransactionAt: "2025-11-30T23:56:00.000Z",
       },
-      events: { purged: 30_010, published: 30_010, failed: 0 },
+      events: { purged: 30_010, outcomesPurged: 5_400, published: 30_010, failed: 0 },
       durationMs: 1_500,
     });
   });
 
   it("is idempotent: it always empties before it rewrites what it reports", async () => {
-    const { service, calls } = fakeReset({ purged: 0 });
+    const { service, calls } = fakeReset({ purged: 0, outcomesPurged: 0 });
 
     const first = await service.reset();
     const second = await service.reset();
 
     expect(calls).toEqual(["truncate", "purge", "seed", "totals", "truncate", "purge", "seed", "totals"]);
     expect(second.dataset).toEqual(first.dataset);
-    expect(second.events).toEqual({ purged: 0, published: 30_010, failed: 0 });
+    expect(second.events).toEqual({
+      purged: 0,
+      outcomesPurged: 0,
+      published: 30_010,
+      failed: 0,
+    });
   });
 
   it("falls back to the loader's identity when the ledger has no meta row yet", async () => {

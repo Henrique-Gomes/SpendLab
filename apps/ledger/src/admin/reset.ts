@@ -4,9 +4,10 @@
  * Fixed order, one step after another, because every step depends on the
  * previous one:
  *
- * 1. **truncate** every ledger table (children first, no `CASCADE`);
- * 2. **purge** the `transaction-created` queue, so the queue holds exactly the
- *    events this reset publishes;
+ * 1. **truncate** every ledger table, outcome observations included (children
+ *    first, no `CASCADE`);
+ * 2. **purge** the `transaction-created` and `outcome-observed` queues, so the
+ *    queues hold exactly the events this reset publishes;
  * 3. **reseed** through the deterministic seed loader, which commits every row
  *    through the same validator and atomic writer `POST /transactions` uses and
  *    publishes one `TransactionCreated` v1 event per row through the same
@@ -17,7 +18,9 @@
  *
  * Reset is idempotent: it starts by emptying what it is about to rewrite, so a
  * second call — or a call after a failed one — reproduces the same ledger and the
- * same event stream. The ledger and queue are the only stores it touches.
+ * same event stream. The ledger and the queue are the only stores it touches.
+ * The deterministic outcome seed (which would republish `OutcomeObserved`
+ * events) is a later phase; this reset still truncates and purges them.
  *
  * Failure policy: any step that fails, a seed that had to reject duplicates
  * (the truncate did not empty the ledger), or events that could not be published
@@ -39,6 +42,8 @@ export interface ResetDatasetSummary {
   /** Ledger fingerprint computed from the committed rows. */
   fingerprint: string;
   transactions: number;
+  /** Append-only outcome observations restored with the dataset. */
+  outcomes: number;
   employees: number;
   merchants: number;
   departments: number;
@@ -51,9 +56,11 @@ export interface ResetDatasetSummary {
 
 /** Queue state after a successful reset. */
 export interface ResetEventSummary {
-  /** Events the queue held before the purge. */
+  /** `TransactionCreated` events the queue held before the purge. */
   purged: number;
-  /** Events the reseed enqueued. */
+  /** `OutcomeObserved` events the queue held before the purge. */
+  outcomesPurged: number;
+  /** `TransactionCreated` events the reseed enqueued. */
   published: number;
   /** Events the reseed could not enqueue. A reset with a non-zero value fails. */
   failed: number;
@@ -158,6 +165,7 @@ export function createResetService(deps: ResetDeps): ResetService {
           featureVersion: totals.featureVersion ?? seeded.featureVersion,
           fingerprint: seeded.fingerprint,
           transactions: totals.transactions,
+          outcomes: totals.outcomes,
           employees: totals.employees,
           merchants: totals.merchants,
           departments: totals.departments,
@@ -166,7 +174,8 @@ export function createResetService(deps: ResetDeps): ResetService {
           lastTransactionAt: totals.lastTransactionAt?.toISOString() ?? null,
         },
         events: {
-          purged,
+          purged: purged.transactions,
+          outcomesPurged: purged.outcomes,
           published: seeded.eventsPublished,
           failed: seeded.eventsFailed,
         },
@@ -178,6 +187,7 @@ export function createResetService(deps: ResetDeps): ResetService {
           transactions: summary.dataset.transactions,
           fingerprint: summary.dataset.fingerprint,
           eventsPurged: summary.events.purged,
+          outcomesPurged: summary.events.outcomesPurged,
           eventsPublished: summary.events.published,
           durationMs: summary.durationMs,
         },

@@ -4,6 +4,7 @@ import {
   type QueueAdminClient,
   type PgBossQueuePurgerOptions,
 } from "./queue.js";
+import { OUTCOME_OBSERVED_QUEUE } from "../events/outcome-observed.js";
 import { TRANSACTION_CREATED_QUEUE } from "../events/transaction-created.js";
 
 const QUEUE_URL = "postgresql://verify:verify@127.0.0.1:55433/queue_verify";
@@ -59,18 +60,25 @@ function fakeQueue(options: FakeClientOptions = {}): FakeQueue {
 function buildPurger(
   queue: FakeQueue,
   overrides: Partial<PgBossQueuePurgerOptions> = {},
-  counts: number[] = [30_010],
+  counts: Record<string, number> = {
+    [TRANSACTION_CREATED_QUEUE]: 30_010,
+    [OUTCOME_OBSERVED_QUEUE]: 0,
+  },
 ): {
   purger: ReturnType<typeof createPgBossQueuePurger>;
   countedUrls: string[];
+  countedQueues: string[];
 } {
   const countedUrls: string[] = [];
+  const countedQueues: string[] = [];
+  const remaining = { ...counts };
   const purger = createPgBossQueuePurger({
     queueDatabaseUrl: QUEUE_URL,
     createClient: queue.clientFactory(),
-    async countJobs(connectionString) {
+    async countJobs(connectionString, queueName) {
       countedUrls.push(connectionString);
-      const next = counts.shift();
+      countedQueues.push(queueName);
+      const next = remaining[queueName];
       if (next === undefined) {
         throw new Error("count failed");
       }
@@ -78,31 +86,40 @@ function buildPurger(
     },
     ...overrides,
   });
-  return { purger, countedUrls };
+  return { purger, countedUrls, countedQueues };
 }
 
 describe("queue purger", () => {
-  it("starts pg-boss, ensures the queue, counts, and truncates it", async () => {
+  it("starts pg-boss, ensures both queues, counts, and truncates them", async () => {
     const queue = fakeQueue();
-    const { purger, countedUrls } = buildPurger(queue, {}, [30_010]);
+    const { purger, countedUrls, countedQueues } = buildPurger(queue);
 
-    await expect(purger.purge()).resolves.toBe(30_010);
+    await expect(purger.purge()).resolves.toEqual({
+      transactions: 30_010,
+      outcomes: 0,
+    });
 
     expect(queue.calls).toEqual([
       "start:1",
       `createQueue:${TRANSACTION_CREATED_QUEUE}`,
+      `createQueue:${OUTCOME_OBSERVED_QUEUE}`,
       `deleteAllJobs:${TRANSACTION_CREATED_QUEUE}`,
+      `deleteAllJobs:${OUTCOME_OBSERVED_QUEUE}`,
     ]);
-    expect(countedUrls).toEqual([QUEUE_URL]);
+    expect(countedUrls).toEqual([QUEUE_URL, QUEUE_URL]);
+    expect(countedQueues).toEqual([TRANSACTION_CREATED_QUEUE, OUTCOME_OBSERVED_QUEUE]);
     expect(queue.clients).toBe(1);
   });
 
   it("reuses one connection across purges", async () => {
     const queue = fakeQueue();
-    const { purger } = buildPurger(queue, {}, [10, 20]);
+    const { purger } = buildPurger(queue, {}, {
+      [TRANSACTION_CREATED_QUEUE]: 10,
+      [OUTCOME_OBSERVED_QUEUE]: 20,
+    });
 
-    await expect(purger.purge()).resolves.toBe(10);
-    await expect(purger.purge()).resolves.toBe(20);
+    await expect(purger.purge()).resolves.toEqual({ transactions: 10, outcomes: 20 });
+    await expect(purger.purge()).resolves.toEqual({ transactions: 10, outcomes: 20 });
 
     expect(queue.clients).toBe(1);
     expect(queue.calls.filter((call) => call.startsWith("start"))).toEqual(["start:1"]);
@@ -119,7 +136,7 @@ describe("queue purger", () => {
 
   it("leaves the queue untouched when the count fails", async () => {
     const queue = fakeQueue();
-    const { purger } = buildPurger(queue, {}, []);
+    const { purger } = buildPurger(queue, {}, {});
 
     await expect(purger.purge()).rejects.toThrow(/count failed/);
     expect(queue.calls).not.toContain(`deleteAllJobs:${TRANSACTION_CREATED_QUEUE}`);
@@ -127,10 +144,13 @@ describe("queue purger", () => {
 
   it("does not cache a failed start and reconnects on the next purge", async () => {
     const queue = fakeQueue({ startError: new Error("connect ECONNREFUSED") });
-    const { purger } = buildPurger(queue, {}, [5]);
+    const { purger } = buildPurger(queue, {}, {
+      [TRANSACTION_CREATED_QUEUE]: 5,
+      [OUTCOME_OBSERVED_QUEUE]: 0,
+    });
 
     await expect(purger.purge()).rejects.toThrow(/connect ECONNREFUSED/);
-    await expect(purger.purge()).resolves.toBe(5);
+    await expect(purger.purge()).resolves.toEqual({ transactions: 5, outcomes: 0 });
 
     expect(queue.clients).toBe(2);
     expect(queue.calls).toContain("stop:1");
@@ -138,7 +158,10 @@ describe("queue purger", () => {
 
   it("stops the client on close, and closing twice is safe", async () => {
     const queue = fakeQueue();
-    const { purger } = buildPurger(queue, {}, [1]);
+    const { purger } = buildPurger(queue, {}, {
+      [TRANSACTION_CREATED_QUEUE]: 1,
+      [OUTCOME_OBSERVED_QUEUE]: 0,
+    });
 
     await purger.purge();
     await purger.close();

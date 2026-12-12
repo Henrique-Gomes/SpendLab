@@ -18,9 +18,9 @@
  * The payload carries exactly the committed transaction: identity, occurrence
  * time, amount and currency, description, story flag, employee and department
  * identity and attributes, merchant identity, category, country and
- * approved-vendor flag, and the outcome-label and risk-engine score fields the
- * ledger already accepts. Labels travel for metrics only and never enter
- * `PolicyContext` or the evaluator.
+ * approved-vendor flag, and the report-only risk-engine score fields. Outcome
+ * labels are not part of this event: observations travel in `OutcomeObserved`
+ * and never enter `PolicyContext` or the evaluator.
  *
  * Derived analytics inputs (hour of day, spend aggregates, velocity/duplicate
  * counts, z-score, new-merchant and country-mismatch flags) are deliberately
@@ -35,8 +35,6 @@ import type {
   IngestEmployee,
   IngestMerchant,
   IngestTransaction,
-  OutcomeSource,
-  RiskOutcome,
 } from "../transactions/contract.js";
 
 /** Discriminator stored with every event, next to `schemaVersion`. */
@@ -66,11 +64,6 @@ export interface TransactionCreatedPayload {
   isStory: boolean;
   employee: IngestEmployee;
   merchant: IngestMerchant;
-  riskOutcome: RiskOutcome;
-  riskType: string;
-  outcomeSource: OutcomeSource;
-  /** ISO 8601 label maturity time; `null` while the label is unmatured. */
-  labelMaturedAt: string | null;
   riskScore: number | null;
   riskEngineVersion: string | null;
   /** ISO 8601 score time; `null` when no risk-engine score was recorded. */
@@ -124,10 +117,6 @@ export function buildTransactionCreatedEvent(
       isStory: transaction.isStory,
       employee: { ...transaction.employee },
       merchant: { ...transaction.merchant },
-      riskOutcome: transaction.riskOutcome,
-      riskType: transaction.riskType,
-      outcomeSource: transaction.outcomeSource,
-      labelMaturedAt: toIsoString(transaction.labelMaturedAt),
       riskScore: transaction.riskScore,
       riskEngineVersion: transaction.riskEngineVersion,
       riskScoreAsOf: toIsoString(transaction.riskScoreAsOf),

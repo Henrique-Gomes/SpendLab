@@ -33,7 +33,13 @@ import {
   type Queue,
   type StopOptions,
 } from "pg-boss";
+import type { TransactionOutcomeRecord } from "../outcomes/contract.js";
 import type { IngestTransaction } from "../transactions/contract.js";
+import {
+  buildOutcomeObservedEvent,
+  OUTCOME_OBSERVED_QUEUE,
+  type OutcomeObservedEventV1,
+} from "./outcome-observed.js";
 import {
   buildTransactionCreatedEvent,
   TRANSACTION_CREATED_QUEUE,
@@ -88,6 +94,15 @@ export interface PublishResult {
 export interface TransactionPublisher {
   publish(transactions: readonly IngestTransaction[]): Promise<PublishResult>;
   close(): Promise<void>;
+}
+
+/**
+ * The seam the outcome service depends on: publish the already-committed
+ * observations, one event each, and report what happened. As with transactions,
+ * implementations must not throw; the source append is already durable.
+ */
+export interface OutcomePublisher {
+  publishOutcomes(outcomes: readonly TransactionOutcomeRecord[]): Promise<PublishResult>;
 }
 
 /**
@@ -175,7 +190,9 @@ interface Connection {
  * `publish` never rejects: a missing URL, an unreachable `db-queue`, or a
  * rejected insert all come back as `failed` events with an explanatory error.
  */
-export function createPgBossPublisher(options: PgBossPublisherOptions): TransactionPublisher {
+export function createPgBossPublisher(
+  options: PgBossPublisherOptions,
+): TransactionPublisher & OutcomePublisher {
   const { queueDatabaseUrl, logger } = options;
   const createClient = options.createClient ?? createPgBossClient;
   const newEventId = options.newEventId ?? randomUUID;
@@ -206,8 +223,11 @@ export function createPgBossPublisher(options: PgBossPublisherOptions): Transact
     const ready = (async () => {
       await client.start();
       // Idempotent in pg-boss (insert-on-conflict): it never rewrites the
-      // options of a queue another service already created.
+      // options of a queue another service already created. Both ingestion
+      // queues exist as soon as either publisher connects, so a reset can purge
+      // them and the phase-2 consumer always finds its queue.
       await client.createQueue(TRANSACTION_CREATED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
+      await client.createQueue(OUTCOME_OBSERVED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
       return client;
     })();
 
@@ -256,6 +276,43 @@ export function createPgBossPublisher(options: PgBossPublisherOptions): Transact
 
         try {
           const ids = await client.insert(TRANSACTION_CREATED_QUEUE, jobs, { returnId: true });
+          result.enqueued += ids === null ? chunk.length : ids.length;
+        } catch (error) {
+          result.failed += chunk.length;
+          result.errors.push(describeError(error));
+        }
+      }
+
+      return result;
+    },
+
+    async publishOutcomes(outcomes: readonly TransactionOutcomeRecord[]): Promise<PublishResult> {
+      const result: PublishResult = { enqueued: 0, failed: 0, errors: [] };
+      if (outcomes.length === 0) {
+        return result;
+      }
+
+      const publishedAt = now();
+      let client: QueueClient;
+      try {
+        client = await connect();
+      } catch (error) {
+        result.failed = outcomes.length;
+        result.errors.push(describeError(error));
+        return result;
+      }
+
+      for (const chunk of chunks(outcomes, PUBLISH_CHUNK_SIZE)) {
+        const jobs: JobInsert<OutcomeObservedEventV1>[] = chunk.map((outcome) => ({
+          retryLimit: 0,
+          data: buildOutcomeObservedEvent(outcome, {
+            eventId: newEventId(),
+            publishedAt,
+          }),
+        }));
+
+        try {
+          const ids = await client.insert(OUTCOME_OBSERVED_QUEUE, jobs, { returnId: true });
           result.enqueued += ids === null ? chunk.length : ids.length;
         } catch (error) {
           result.failed += chunk.length;

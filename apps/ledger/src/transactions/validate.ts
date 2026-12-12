@@ -17,9 +17,6 @@ import {
   COUNTRY_PATTERN,
   CURRENCY_PATTERN,
   DEFAULT_CURRENCY,
-  DEFAULT_OUTCOME_SOURCE,
-  DEFAULT_RISK_OUTCOME,
-  DEFAULT_RISK_TYPE,
   ID_PATTERN,
   ISO_TIMESTAMP_PATTERN,
   MAX_AMOUNT_CENTS,
@@ -28,17 +25,12 @@ import {
   MAX_LABEL_FIELD_LENGTH,
   MAX_NAME_LENGTH,
   MAX_RISK_SCORE,
-  OUTCOME_SOURCES,
-  OUTCOME_SOURCES_BY_LABEL,
-  RISK_OUTCOMES,
   type IngestBatch,
   type IngestDepartment,
   type IngestEmployee,
   type IngestMerchant,
   type IngestTransaction,
-  type OutcomeSource,
   type ParseResult,
-  type RiskOutcome,
   type ValidationIssue,
 } from "./contract.js";
 
@@ -59,10 +51,6 @@ const TRANSACTION_KEYS = new Set([
   "isStory",
   "employee",
   "merchant",
-  "riskOutcome",
-  "riskType",
-  "outcomeSource",
-  "labelMaturedAt",
   "riskScore",
   "riskEngineVersion",
   "riskScoreAsOf",
@@ -71,11 +59,6 @@ const TRANSACTION_KEYS = new Set([
 const EMPLOYEE_KEYS = new Set(["id", "name", "departmentId", "departmentName", "seniority", "country"]);
 
 const MERCHANT_KEYS = new Set(["id", "name", "category", "country", "approvedVendor"]);
-
-type LabelFields = Pick<
-  IngestTransaction,
-  "riskOutcome" | "riskType" | "outcomeSource" | "labelMaturedAt"
->;
 
 type RiskFields = Pick<IngestTransaction, "riskScore" | "riskEngineVersion" | "riskScoreAsOf">;
 
@@ -87,14 +70,6 @@ interface MasterEntry<T> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isRiskOutcome(value: string): value is RiskOutcome {
-  return (RISK_OUTCOMES as readonly string[]).includes(value);
-}
-
-function isOutcomeSource(value: string): value is OutcomeSource {
-  return (OUTCOME_SOURCES as readonly string[]).includes(value);
 }
 
 function sameEmployee(a: IngestEmployee, b: IngestEmployee): boolean {
@@ -384,7 +359,6 @@ class BatchParser {
         : this.readBoolean(raw.isStory, "isStory", index, transactionId);
     const employee = this.parseEmployee(raw.employee, index, transactionId);
     const merchant = this.parseMerchant(raw.merchant, index, transactionId);
-    const label = this.parseLabel(raw, index, transactionId);
     const risk = this.parseRisk(raw, index, transactionId);
 
     if (id !== undefined) {
@@ -411,7 +385,6 @@ class BatchParser {
       isStory === undefined ||
       employee === undefined ||
       merchant === undefined ||
-      label === undefined ||
       risk === undefined
     ) {
       return undefined;
@@ -428,7 +401,6 @@ class BatchParser {
       isStory,
       employee,
       merchant,
-      ...label,
       ...risk,
     };
   }
@@ -530,97 +502,6 @@ class BatchParser {
       return undefined;
     }
     return { id, name, category, country, approvedVendor };
-  }
-
-  private parseLabel(
-    raw: Record<string, unknown>,
-    index: number,
-    transactionId: string | undefined,
-  ): LabelFields | undefined {
-    const before = this.issueCount;
-
-    let riskOutcome: RiskOutcome = DEFAULT_RISK_OUTCOME;
-    if (raw.riskOutcome !== undefined) {
-      if (typeof raw.riskOutcome !== "string" || !isRiskOutcome(raw.riskOutcome.trim())) {
-        this.issue(
-          index,
-          transactionId,
-          "riskOutcome",
-          `riskOutcome must be one of ${RISK_OUTCOMES.join(", ")}`,
-        );
-      } else {
-        riskOutcome = raw.riskOutcome.trim() as RiskOutcome;
-      }
-    }
-
-    const riskType =
-      raw.riskType === undefined
-        ? DEFAULT_RISK_TYPE
-        : this.readString(raw.riskType, "riskType", MAX_LABEL_FIELD_LENGTH, index, transactionId);
-
-    let outcomeSource: OutcomeSource = DEFAULT_OUTCOME_SOURCE;
-    if (raw.outcomeSource !== undefined) {
-      if (typeof raw.outcomeSource !== "string" || !isOutcomeSource(raw.outcomeSource.trim())) {
-        this.issue(
-          index,
-          transactionId,
-          "outcomeSource",
-          `outcomeSource must be one of ${OUTCOME_SOURCES.join(", ")}`,
-        );
-      } else {
-        outcomeSource = raw.outcomeSource.trim() as OutcomeSource;
-      }
-    }
-
-    let labelMaturedAt: Date | null = null;
-    if (raw.labelMaturedAt !== undefined && raw.labelMaturedAt !== null) {
-      const parsedMaturedAt = this.readTimestamp(
-        raw.labelMaturedAt,
-        "labelMaturedAt",
-        index,
-        transactionId,
-      );
-      if (parsedMaturedAt !== undefined) {
-        labelMaturedAt = parsedMaturedAt;
-      }
-    }
-
-    if (this.issueCount > before) {
-      return undefined;
-    }
-
-    if (riskOutcome === "unknown") {
-      if (outcomeSource !== "pending") {
-        this.issue(
-          index,
-          transactionId,
-          "outcomeSource",
-          'outcomeSource must be "pending" when riskOutcome is "unknown"',
-        );
-      }
-    } else {
-      if (!OUTCOME_SOURCES_BY_LABEL[riskOutcome].includes(outcomeSource)) {
-        this.issue(
-          index,
-          transactionId,
-          "outcomeSource",
-          `outcomeSource must be one of ${OUTCOME_SOURCES_BY_LABEL[riskOutcome].join(", ")} when riskOutcome is "${riskOutcome}"`,
-        );
-      }
-      if (labelMaturedAt === null) {
-        this.issue(
-          index,
-          transactionId,
-          "labelMaturedAt",
-          `labelMaturedAt is required when riskOutcome is "${riskOutcome}"`,
-        );
-      }
-    }
-
-    if (this.issueCount > before || riskType === undefined) {
-      return undefined;
-    }
-    return { riskOutcome, riskType, outcomeSource, labelMaturedAt };
   }
 
   private parseRisk(

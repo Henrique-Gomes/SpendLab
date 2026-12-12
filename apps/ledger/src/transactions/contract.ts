@@ -5,7 +5,9 @@
  * deterministic seed loader and later tests post, so it carries every field the
  * `TransactionCreated` v1 event needs (identity, time, amount, currency,
  * description, story flag, employee/department and merchant identity and
- * attributes, and the outcome-label and risk-engine score fields). Derived
+ * attributes, and the report-only risk-engine score fields). Outcome labels are
+ * not transaction fields: observations are appended through
+ * `POST /transactions/:id/outcomes` and travel in `OutcomeObserved`. Derived
  * analytics features (time-of-day, spend aggregates, velocity/duplicate counts,
  * z-score, new-merchant and country-mismatch flags) are simopt's and are
  * rejected here as unknown fields.
@@ -41,29 +43,6 @@ export const DEFAULT_CURRENCY = "USD";
 /** Upper bound for a JSON batch body. The seed chunks its 30,010 rows. */
 export const MAX_BATCH_BODY_BYTES = 16 * 1024 * 1024;
 
-/** Outcome-label vocabulary. Mirrors the domain label vocabulary; labels never enter policy context. */
-export const RISK_OUTCOMES = ["unknown", "bad", "clean"] as const;
-export type RiskOutcome = (typeof RISK_OUTCOMES)[number];
-
-export const OUTCOME_SOURCES = [
-  "chargeback",
-  "audit_finding",
-  "manager_override",
-  "assumed_clean",
-  "pending",
-] as const;
-export type OutcomeSource = (typeof OUTCOME_SOURCES)[number];
-
-/** Outcome sources allowed for each matured label. */
-export const OUTCOME_SOURCES_BY_LABEL: Record<Exclude<RiskOutcome, "unknown">, readonly OutcomeSource[]> = {
-  bad: ["chargeback", "audit_finding"],
-  clean: ["manager_override", "assumed_clean"],
-};
-
-export const DEFAULT_RISK_OUTCOME: RiskOutcome = "unknown";
-export const DEFAULT_RISK_TYPE = "none";
-export const DEFAULT_OUTCOME_SOURCE: OutcomeSource = "pending";
-
 /** Maximum risk-engine score (0-100). */
 export const MAX_RISK_SCORE = 100;
 
@@ -77,10 +56,6 @@ export interface IngestTransactionRequest {
   isStory?: boolean;
   employee: IngestEmployeeRequest;
   merchant: IngestMerchantRequest;
-  riskOutcome?: RiskOutcome;
-  riskType?: string;
-  outcomeSource?: OutcomeSource;
-  labelMaturedAt?: string | null;
   riskScore?: number | null;
   riskEngineVersion?: string | null;
   riskScoreAsOf?: string | null;
@@ -148,10 +123,6 @@ export interface IngestTransaction {
   isStory: boolean;
   employee: IngestEmployee;
   merchant: IngestMerchant;
-  riskOutcome: RiskOutcome;
-  riskType: string;
-  outcomeSource: OutcomeSource;
-  labelMaturedAt: Date | null;
   riskScore: number | null;
   riskEngineVersion: string | null;
   riskScoreAsOf: Date | null;
