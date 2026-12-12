@@ -1,0 +1,24 @@
+{
+  "name": "@spendlab/ledger",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SpendLab ledger service: transaction intake, deterministic seed loader, TransactionCreated publisher, health, reset",
+  "type": "module",
+  "main": "./dist/server.js",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "fastify": "^5.12.9",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5"
+  }
+}
