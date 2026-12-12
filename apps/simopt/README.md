@@ -1,57 +1,56 @@
 # Simulator/optimizer service
 
-Fastify service that owns `db-control` and `db-analytics` and connects to
-`db-queue` for queue operations only: ingestion consumer, ingest watermark and
-lag, policy and policy-version API, synchronous simulation, evaluation,
-optimization, health, drain, and reset.
+Fastify service that owns `db-control` and the ClickHouse analytics store and
+connects to `db-queue` for queue operations only: ingestion consumer, ingest
+watermark and lag, policy and policy-version API, synchronous simulation,
+evaluation, optimization, health, drain, and reset.
 
-> **Status: phase 7.1 golden path.** `GET /health`, `GET /api/data/summary`,
-> `GET /api/policies`, `GET /api/policies/:id`,
-> `POST /api/policies/:id/versions`, `POST /api/policies/:id/activate`,
-> `GET /api/policies/:id/compare`, `POST /api/simulate`, `GET /api/evaluate`,
-> `POST /api/optimize`, `POST /admin/drain`, `POST /admin/reset`, and
-> `POST /api/data/reset` are served. `prisma/analytics/schema.prisma` and
-> `prisma/control/schema.prisma` (each with its initial migration) define the
-> `db-analytics` and `db-control` stores and their dedicated Prisma clients, and
-> `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
-> `npm run db:generate:control` / `npm run db:migrate:control` operate them. The
-> `TransactionCreated` v1 consumer reads `db-queue` in ordered micro-batches,
-> upserts `PolicyFeatureRow`, recomputes every computed feature column from the
-> persisted rows, and advances the `IngestState` watermark in one transaction.
-> Health and the summary report the `FeatureMeta` dataset metadata, the ingest
-> watermark, the feature-row count, the ledger totals, lag, and the active policy
-> block. Policies and versions live only in `db-control`; simulation, evaluation,
-> and optimization read only `db-analytics`. The deterministic baseline policy is
-> written by `npm run db:seed:simopt` after the ledger seed and the drain. Drain
-> processes the queue synchronously; reset orchestrates both services, deletes
-> every non-baseline policy version, restores `pv_baseline`, and drains back to
-> the seeded baseline.
+> **Status: adopt-clickhouse-analytics phases 1–3.** Every route listed below is
+> served. The analytics store is ClickHouse: `spendlab.policy_feature_rows`
+> (`ReplacingMergeTree` ordered by `(feature_version, transaction_id)`) plus
+> `spendlab.ingest_state` (the watermark). The `TransactionCreated` v1 consumer
+> reads `db-queue` in ordered micro-batches, inserts feature rows in batches, and
+> advances the ClickHouse watermark in the same step. Simulation, evaluation,
+> optimization, `GET /api/data/summary`, and `GET /health` read the store with
+> `FINAL`, so a duplicate delivery appears once. Policies and versions live only
+> in `db-control`; the deterministic baseline policy is written by
+> `npm run db:seed:simopt` after the ledger seed and the drain. Drain processes
+> the queue synchronously; reset orchestrates both services, truncates the
+> ClickHouse tables, deletes every non-baseline policy version, restores
+> `pv_baseline`, and drains back to the seeded baseline.
+>
+> The split's Postgres `db-analytics` store is **not part of the runtime**: phase
+> 3.3 removed the Compose service, and `prisma/analytics`, its generated client,
+> and the `analytics-data` volume are retained only for the task 4.3 rollback.
+> Nothing this service boots with reads `ANALYTICS_DATABASE_URL`; the setting is
+> still parsed so an old deployment's environment keeps booting, and it is
+> otherwise unused.
 >
 > The policy, simulation, evaluation, and optimization glue lives **only** here.
 > The pre-split `apps/web/src/lib/policies.ts`, `apps/web/src/lib/sim/`, and
-> `app/api/**` handlers are deleted (task 5.4), so no behavior exists only in the
-> web app: every screen reads this service, and `GET /api/data/summary` serves
-> both the dashboard and the data screen (`labels`, `stories`, pipeline state).
+> `app/api/**` handlers are deleted, so no behavior exists only in the web app:
+> every screen reads this service, and `GET /api/data/summary` serves both the
+> dashboard and the data screen (`labels`, `stories`, pipeline state).
 
 ## Environment
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `CONTROL_DATABASE_URL` | yes for a healthy service | — | `db-control` connection string (Compose: host port `5435`) |
-| `ANALYTICS_DATABASE_URL` | yes for a healthy service | — | `db-analytics` connection string (Compose: host port `5436`) |
-| `QUEUE_DATABASE_URL` | yes for a healthy service | — | `db-queue` connection string (Compose: host port `5434`); transport only |
-| `CLICKHOUSE_URL` | no (phase 1) | — | ClickHouse HTTP endpoint (Compose: host port `8123`). Unset ⇒ no ClickHouse probe is registered |
+| `CLICKHOUSE_URL` | yes for a healthy service | — | ClickHouse HTTP endpoint (Compose: host port `8123`). Unset ⇒ the analytics probe is down and health answers `503`, exactly like a stopped store |
 | `CLICKHOUSE_DATABASE` | no | `spendlab` | ClickHouse database the bootstrap creates and the client targets |
 | `CLICKHOUSE_USER` | no | client default | ClickHouse user; Compose and `.env.example` use the development user `spendlab` |
 | `CLICKHOUSE_PASSWORD` | no | — | ClickHouse password; Compose and `.env.example` use the development password `spendlab` |
+| `QUEUE_DATABASE_URL` | yes for a healthy service | — | `db-queue` connection string (Compose: host port `5434`); transport only |
 | `LEDGER_URL` | no | — | Ledger service base URL (e.g. `http://ledger:4010`); lag is measured against its totals. Unset or unreachable ⇒ ledger unknown, `lag: null` |
 | `PORT` | no | `4020` | HTTP port |
 | `HOST` | no | `127.0.0.1` | Bind interface. Compose sets `0.0.0.0`; nothing publishes ports yet |
+| `ANALYTICS_DATABASE_URL` | no | — | Legacy: parsed by `loadConfig` so a pre-3.3 environment still boots. No code path reads it; the analytics store is ClickHouse |
 
 Store URLs are service-specific so one process never guesses which store a
-shared `DATABASE_URL` meant. Simopt never reads the ledger store: it compares
-against ledger totals through the ledger's `GET /health` over HTTP, not its
-database. `LEDGER_URL` is optional on purpose — see *Ingest watermark and lag*.
+shared `DATABASE_URL` meant. Simopt never reads `db-ledger`: it compares against
+ledger totals through the ledger's `GET /health` over HTTP, not its database.
+`LEDGER_URL` is optional on purpose — see *Ingest watermark and lag*.
 
 ## Scripts
 
@@ -61,12 +60,12 @@ From the repository root:
 npm run dev:simopt             # tsx watch src/server.ts
 npm run build:simopt           # typecheck (generates both Prisma clients) + esbuild bundle to dist/server.js
 npm run start:simopt           # node dist/server.js
-npm run db:generate:analytics  # generate the analytics Prisma client
-npm run db:migrate:analytics   # prisma migrate deploy against ANALYTICS_DATABASE_URL
 npm run db:generate:control    # generate the control Prisma client
 npm run db:migrate:control     # prisma migrate deploy against CONTROL_DATABASE_URL
-npm run db:seed:simopt         # seed pol_corp_spend/pv_baseline from the drained analytics store
-npm run clickhouse:bootstrap   # create/verify the ClickHouse database + policy_feature_rows table
+npm run db:seed:simopt         # seed pol_corp_spend/pv_baseline from the drained ClickHouse rows
+npm run clickhouse:bootstrap   # create/verify the ClickHouse database, feature table, and ingest state
+npm run db:generate:analytics  # rollback only: generate the retained analytics Prisma client
+npm run db:migrate:analytics   # rollback only: migrate a Postgres analytics store (task 4.3)
 ```
 
 Or from `apps/simopt`: `npm run dev`, `npm run build`, `npm run typecheck`,
@@ -77,52 +76,43 @@ Or from `apps/simopt`: `npm run dev`, `npm run build`, `npm run typecheck`,
 migration), and `npm run db:seed` (the baseline policy seed; its `predb:seed`
 generates both clients). `build` and `typecheck` generate both clients first, so a
 fresh checkout needs no manual step. `prisma generate` does not need a live
-database, but `prisma validate` and every migrate command need the store URL
-(`prisma` resolves `env()` while loading the schema).
+database; the migrate commands need the store URL.
 
-## Analytics schema
+## Analytics store (ClickHouse)
 
-`prisma/analytics/schema.prisma` owns `db-analytics` and nothing else:
+The analytics store is ClickHouse. `npm run clickhouse:bootstrap` (also run by
+`init`) creates it idempotently; there is no Prisma chain and no Postgres
+analytics migration in the runtime.
 
-| Model | Contents |
+| Table | Contents |
 | --- | --- |
-| `PolicyFeatureRow` | One live row per delivered transaction, keyed by `transactionId`: feature version, occurrence time, amount and currency, employee/department and merchant attributes, time features, spend aggregates, velocity/duplicate counts, z-score, new-merchant/country-mismatch flags, story flag, risk-engine score fields, and the derived outcome label fields |
-| `FeatureMeta` | Dataset metadata (single row, id `current`): feature version, fingerprint, seed, row count, last transaction time, label as-of, risk-engine version, calibration |
-| `IngestState` | Ingest watermark/counters (single row, id `current`): last processed event time, processed event count, last event id, updated at |
+| `spendlab.policy_feature_rows` | One logical row per `(feature_version, transaction_id)`: feature version, occurrence time, amount and currency, employee/department and merchant attributes, time features, spend aggregates, velocity/duplicate counts, z-score, new-merchant/country-mismatch flags, story flag, risk-engine score fields, and the derived outcome label fields. `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`; `DateTime64(3, 'UTC')` timestamps; integer cents (`Int64`); `LowCardinality(String)` label-like columns; `created_at DateTime64(3, 'UTC') DEFAULT now64(3)` |
+| `spendlab.ingest_state` | The consumer watermark (single `current` row): last processed event time, processed event count, last event id, updated at. `ReplacingMergeTree(updated_at)` ordered by `id`, so `FINAL` reads the newest write |
 
-`PolicyFeatureRow` is **self-contained**: it has no foreign key to a ledger table,
-because `db-analytics` is a separate store and the consumer builds the whole row
-from the `TransactionCreated` v1 payload plus previously persisted rows. Outcome
-labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) are stored
-for metrics and optimizer scoring only and never enter `PolicyContext` or the
-evaluator; `riskScore` is report-only.
-
-## ClickHouse client and bootstrap (phase 1)
-
-`adopt-clickhouse-analytics` moves the feature store to ClickHouse. Phase 1 adds
-the store, client, schema, and bootstrap; **the consumer and every read still use
-the `db-analytics` Prisma adapter above** until phase 2.
+Every read uses `FINAL`, so a duplicate insert collapses to one row before the
+background merge happens. The dataset metadata (fingerprint, row count, label
+as-of) is **derived** from the rows — there is no `FeatureMeta` table anymore.
+The tables are derived and rebuildable: no snapshot, dataset version, or backup
+artifact exists.
 
 `src/clickhouse/` is self-contained:
 
 | Module | Contents |
 | --- | --- |
 | `settings.ts` | `CLICKHOUSE_URL`/`_DATABASE`/`_USER`/`_PASSWORD` resolution; an empty URL means "unconfigured" |
-| `ddl.ts` | The single column list, `CREATE DATABASE IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS spendlab.policy_feature_rows`, and the `system.*` inspection statements the bootstrap verifies with |
+| `ddl.ts` | The single column list, `CREATE DATABASE IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS` for both tables, and the `system.*` inspection statements the bootstrap verifies with |
 | `mapper.ts` | `FeatureRowInput` ↔ snake_case `ClickHouseFeatureRow`; `DateTime64(3, 'UTC')` text is formatted/parsed as UTC (a space-separated value is **not** read as local time), and nullable columns round-trip |
-| `client.ts` | Lazily connected `@clickhouse/client` (`@clickhouse/client` is a production dependency, external to the esbuild bundle), a `SELECT 1` probe bounded at 2 s, and the executor seam the bootstrap uses |
+| `client.ts` | Lazily connected `@clickhouse/client` (`@clickhouse/client` is a production dependency, external to the esbuild bundle), a `SELECT 1` probe bounded at 2 s, and the executor seam the store, reader, stats, resetter, and bootstrap use |
 | `bootstrap.ts` | `bootstrapClickHouse()` plus the `npm run clickhouse:bootstrap` CLI |
+| `executor.ts` | The command/insert/query seam; `query` binds parameters, so nothing interpolates values into SQL |
+| `test-support.ts` | The disposable-database helper the integration suites use (`CLICKHOUSE_TEST_URL`, `CLICKHOUSE_TEST_DATABASE`) |
 
-The table is `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`,
-with `DateTime64(3, 'UTC')` timestamps, integer cents, low-cardinality label
-columns, and the store-managed `created_at`. It is derived and rebuildable: no
-snapshot, dataset version, or backup artifact exists.
-
-The bootstrap creates the database and table with `IF NOT EXISTS` and then reads
-back the engine, sort key, and column types; a mismatched existing table raises
-`ClickHouseSchemaError` listing the drift instead of silently adopting it. Running
-it twice is harmless (the second run issues two no-op statements and verifies).
-`init` runs it after the Prisma migrations, and an operator runs it directly:
+The bootstrap creates the database and both tables with `IF NOT EXISTS` and then
+reads back the engine, sort key, and column types; a mismatched existing table
+raises `ClickHouseSchemaError` listing the drift instead of silently adopting it.
+Running it twice is harmless (the second run issues no-op statements and
+verifies). `init` runs it after the Prisma migrations, and an operator runs it
+directly:
 
 ```bash
 CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_DATABASE=spendlab \
@@ -130,17 +120,18 @@ CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_DATABASE=spendlab \
   npm run clickhouse:bootstrap
 ```
 
-`GET /health` gains a `clickhouse: { name, envVar, ok, latencyMs, error? }` block
-when `CLICKHOUSE_URL` is set. It is **advisory in this phase**: a failed probe is
-reported but does not change the status code, because no read or write depends on
-ClickHouse yet. Phase 2 makes it authoritative.
+`GET /health` always carries a `clickhouse` block (`{ name, envVar, ok,
+latencyMs, error? }`) and the same status under `analytics`. The probe is
+authoritative: if ClickHouse is unreachable, health is `503`.
 
-The schema generates its own Prisma client into `apps/simopt/generated/analytics`
-(gitignored) instead of the root `node_modules/@prisma/client` or the ledger
-client. Source code imports it through the `#prisma/analytics` subpath declared
-in `package.json`, so the same specifier resolves from `src/` (tsx) and `dist/`
-(node). The root `db:generate`, `db:migrate`, and `db:*:ledger` scripts still
-operate on their own schemas.
+### Postgres analytics schema (rollback only)
+
+`prisma/analytics/schema.prisma` still holds the split's `PolicyFeatureRow`,
+`FeatureMeta`, and `IngestState` models, and `apps/simopt/generated/analytics` is
+still generated by `db:generate`. Nothing in the running service imports them.
+They exist so task 4.3 can restore the Postgres adapter, re-drain the ledger, and
+compare the reference rows; the Compose `db-analytics` service and host port
+`5436` are gone. Do not add a runtime read or write against this schema.
 
 ## Control schema
 
@@ -175,7 +166,8 @@ client stay separate clients of separate stores.
 ## Ingestion consumer
 
 `src/ingest/` consumes `TransactionCreated` v1 events from the
-`transaction-created` queue in `db-queue` and maintains `db-analytics`.
+`transaction-created` queue in `db-queue` and writes the ClickHouse analytics
+store (`src/ingest/clickhouse-store.ts`).
 
 Contract with the ledger:
 
@@ -200,27 +192,37 @@ What the consumer does with a fetched micro-batch (`DEFAULT_MICRO_BATCH_SIZE`
    the reference pipeline's comparator — before it is applied, because pg-boss
    delivers in queue order, not occurrence order. Ordering is per batch, so a
    late batch is still late.
-3. **Apply.** `createPrismaFeatureStore` runs one Postgres transaction per
-   micro-batch:
-   1. upsert every row by `transactionId` with the payload columns;
-   2. recompute the computed columns for the feature version from the rows that
-      are now persisted, in the reference order, and rewrite only the rows that
-      changed (see *Feature pipeline* below), refreshing `FeatureMeta`;
-   3. advance `IngestState` (`id = 'current'`).
+3. **Apply.** `createClickHouseFeatureStore.applyBatch` does, for each feature
+   version the batch touches:
+   1. **read** the persisted rows of that version from `policy_feature_rows
+      FINAL`, so a duplicate delivery still waiting for a background merge
+      collapses before the recompute;
+   2. **overlay** the batch on them by `transactionId`: identity, amount, time,
+      employee/department, merchant, the story flag, and the event-provided
+      label and risk-engine fields are what the payload decides (labels are
+      never derived here);
+   3. **recompute** every computed column with the shared reference algorithm
+      (`planFeatureRecompute` → `@spendlab/domain/features`), in reference order;
+   4. **append** the recomputed rows in inserts of 5,000
+      (`CLICKHOUSE_INSERT_CHUNK_SIZE`). `ReplacingMergeTree` ordered by
+      `(feature_version, transaction_id)` makes a redelivery collapse, and every
+      `FINAL` read sees the newest write — which is the recomputed row;
+   5. **write the watermark** to `ingest_state` last, so a failure before it
+      leaves the watermark behind and the lag visible.
 
-   Duplicate deliveries update the same row; a dropped event never advances the
-   watermark; `processedEventCount` counts applied events and only ever
-   increments, `lastProcessedEventAt` keeps the newest `publishedAt` it has
-   processed, and `lastEventId` names the event carrying that time. Because all
-   three steps share one transaction, a pipeline failure rolls the payload
-   upserts back as well: the batch is failed as a whole (terminal, `retryLimit:
-   0`), nothing is half-written, and the watermark stays behind so the lag
-   remains visible.
+   A duplicate delivery appends the same logical row again and still counts once
+   through `FINAL`; a dropped event never advances the watermark;
+   `processedEventCount` counts applied events and only ever increments,
+   `lastProcessedEventAt` keeps the newest `publishedAt` it has processed, and
+   `lastEventId` names the event carrying that time. ClickHouse has no
+   cross-table transaction: a batch that fails after its insert keeps the
+   recomputed rows (the same logical keys) and leaves the watermark behind, so
+   the lag stays visible and the next drain appends the same rows again.
 
-`PolicyFeatureRow` columns are filled from the payload (identity, occurrence
-time, amount/currency, employee/department, merchant/category/country/approved
-vendor, story flag, label fields, risk-engine fields) plus the computed features
-and the simple UTC time features (`hourOfDay`, `dayOfWeek`, `isWeekend`).
+Feature-row columns are filled from the payload (identity, occurrence time,
+amount/currency, employee/department, merchant/category/country/approved vendor,
+story flag, label fields, risk-engine fields) plus the computed features and the
+simple UTC time features (`hourOfDay`, `dayOfWeek`, `isWeekend`).
 
 ## Feature pipeline
 
@@ -234,29 +236,30 @@ event payload can decide: the spend aggregates (`employeeDailySpendCents`,
 It is a deterministic **full recompute from the persisted rows** after every
 micro-batch, not an incremental update:
 
-- the rows of the feature version are read back inside the batch transaction,
+- the rows of the feature version are read back from ClickHouse with `FINAL`,
   sorted by `occurredAt` and then `transactionId` (the reference order), and the
-  computed columns are recalculated with
-  `@spendlab/domain/features` — the same function the ledger seed uses for its
-  in-memory reference rows, so the seed and the store cannot drift;
-- only the rows whose values moved are written, via one
-  `UPDATE … FROM jsonb_to_recordset(…)` statement per 500 rows;
+  computed columns are recalculated with `@spendlab/domain/features` — the same
+  function the ledger seed uses for its in-memory reference rows, so the seed and
+  the store cannot drift;
+- every recomputed row is appended to the `ReplacingMergeTree`; no `UPDATE`
+  exists in ClickHouse, and the newest append wins under `FINAL`;
 - delivery order therefore stops mattering: a caught-up store equals the
   reference rows field by field, whatever order the queue delivered in;
 - the event-provided label and risk-engine fields are never touched. The
   pipeline does not evaluate policy and does not derive labels.
 
-`FeatureMeta` (`id = 'current'`) is refreshed from the same pass: feature
-version, the deterministic dataset fingerprint recomputed over the stored rows,
-seed (`1337`), distinct `rowCount`, `lastTransactionAt`, `labelAsOf`, and the
-risk-engine version. `calibration` stays `null`: it needs the policy
-configuration, which belongs to the control plane, not the feature pipeline.
+The dataset metadata health and the summary report is **derived** from the same
+`FINAL` view (`src/analytics/dataset.ts`): feature version, the deterministic
+fingerprint recomputed over the stored rows, seed (`1337`), distinct row count,
+last transaction time, label as-of, and the risk-engine version. `calibration`
+stays `null`: it needs the policy configuration, which belongs to the control
+plane, not the feature pipeline.
 
-Cost: one read of the feature version per micro-batch (`O(N)` rows, 23 narrow
-columns) plus one reference-algorithm pass over them (`O(N × H)`, `H` the
-per-employee history length — roughly `10^7` comparisons for the 30,010-row
-seed, well under a second). With a batch size `B` a full drain costs
-`O(N² / B)` row computations, so drains should use large batches: the parity
+Cost: one `FINAL` read of the feature version per micro-batch (`O(N)` rows) plus
+one reference-algorithm pass over them (`O(N × H)`, `H` the per-employee history
+length — roughly `10^7` comparisons for the 30,010-row seed, well under a
+second), plus the append of the recomputed rows. With a batch size `B` a full
+drain costs `O(N² / B)` row computations, so drains use large batches: the parity
 test drains the 30k-event seed in 16 batches of 2,000. The consumer's default
 100-row micro-batch is tuned for steady-state arrival, not for loading 30k rows.
 
@@ -264,7 +267,7 @@ Lifecycle (all in `createIngestionConsumer`):
 
 | Member | Behavior |
 | --- | --- |
-| `start()` | Connects and starts the poll loop. Returns `{ started: true }`, or `{ started: false, reason: "disabled" }` when `QUEUE_DATABASE_URL` or `ANALYTICS_DATABASE_URL` is unset, or `{ started: false, reason: "failed" }` when the queue cannot be reached. Never throws; a failed start is not cached. |
+| `start()` | Connects and starts the poll loop. Returns `{ started: true }`, or `{ started: false, reason: "disabled" }` when `QUEUE_DATABASE_URL` or `CLICKHOUSE_URL` is unset, or `{ started: false, reason: "failed" }` when the queue cannot be reached. Never throws; a failed start is not cached. |
 | `stop()` | Stops the loop (cutting an idle wait short), waits for the in-flight batch, and closes the queue client. Idempotent. |
 | `pollOnce()` | Fetches and applies exactly one ordered micro-batch and returns `{ received, processed, dropped }`. Takes an optional batch-size override (the drain asks for 2,000); used by tests and by `POST /admin/drain`. |
 | `state` | `"running"` while the loop is active, `"stopped"` otherwise. |
@@ -275,81 +278,83 @@ service boots, `/health` reports the store down, and no worker runs.
 
 ### Consumer integration suite
 
-`src/ingest/ingest.integration.test.ts` needs a disposable `db-analytics` (with
-the analytics migration applied) and an empty `db-queue`, and is skipped
-otherwise:
+`src/ingest/ingest.integration.test.ts` needs a disposable ClickHouse database
+(bootstrapped by the suite; `CLICKHOUSE_TEST_DATABASE` must not be `spendlab`) and
+an empty `db-queue`, and is skipped otherwise:
 
 ```bash
-ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
-ANALYTICS_TEST_DATABASE_URL=postgresql://... QUEUE_TEST_DATABASE_URL=postgresql://... \
-  npx vitest run apps/simopt/src/ingest
+CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 CLICKHOUSE_TEST_DATABASE=spendlab_test \
+  QUEUE_TEST_DATABASE_URL=postgresql://... \
+  npx vitest run apps/simopt/src/ingest/ingest.integration.test.ts
 ```
 
-The cases cover duplicate delivery (one row), out-of-order delivery within a
-batch (processed in occurrence order), unknown schema version, invalid payloads,
-watermark monotonicity, the full row mapping, a pipeline failure rolling the
-whole batch back, and the batch size. Each case truncates both stores, so neither
-URL may point at the sandbox databases.
+The cases cover duplicate delivery (one row under `FINAL`), out-of-order delivery
+within a batch (processed in occurrence order), unknown schema version, invalid
+payloads, watermark monotonicity, the full row mapping, a pipeline failure keeping
+the watermark behind, and the batch size. Each case truncates the ClickHouse
+tables and the queue, so neither URL may point at the sandbox databases.
 
 ### Parity suite
 
 `src/ingest/parity.integration.test.ts` is the acceptance test for the feature
 pipeline. It runs the ledger seed against a disposable `db-ledger` and
-`db-queue`, drains the real consumer into a disposable `db-analytics`, and
-compares **every column of every feature row** with the reference dataset the
-ledger seed generates in memory (38 columns; only the storage-only `createdAt`
-is ignored). It also checks the 30,010 distinct rows, the dataset metadata
-(`FeatureMeta`: fingerprint `63ada325…d7fb`, seed, row count, label as-of,
-risk-engine version), the ingest watermark, the documented demo metrics
-(57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost), and — for
-task 4.5 — that the pipeline-state reader sees the same caught-up store with
-**zero lag** against the ledger's transaction count. It is skipped unless all
-three URLs are set:
+`db-queue`, drains the real consumer into a disposable ClickHouse database, and
+compares **every column of every feature row** read with `FINAL` against the
+reference dataset the ledger seed generates in memory (38 columns; only the
+storage-only `created_at` is ignored). It also checks the 30,010 distinct rows,
+the derived dataset metadata (fingerprint `63ada325…d7fb`, seed, row count, label
+as-of, risk-engine version), the ingest watermark, the documented demo metrics
+(57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost), a duplicate
+redelivery collapsing under `FINAL`, and that the pipeline-state reader sees the
+same caught-up store with **zero lag** against the ledger's transaction count. It
+is skipped unless all three stores are configured:
 
 ```bash
 LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
-ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
 LEDGER_TEST_DATABASE_URL=postgresql://... \
   QUEUE_TEST_DATABASE_URL=postgresql://... \
-  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
+  CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 \
+  CLICKHOUSE_TEST_DATABASE=spendlab_test \
   npx vitest run apps/simopt/src/ingest/parity.integration.test.ts
 ```
 
-It truncates all three stores and takes roughly 90 seconds (seed ~10s, drain of
-16 × 2,000-event batches ~75s, comparison ~5s); never point it at the sandbox
-databases. Run it on its own: it drops the queue's `pgboss` schema and truncates
-the analytics store, so it cannot share a disposable store pair with the
-consumer integration suite (`npx vitest run apps/simopt/src/ingest` runs both
-files concurrently).
+It truncates the ledger, the queue, and the ClickHouse test database, and takes
+roughly 40 seconds (seed ~10s, drain of 16 × 2,000-event batches ~17s, comparison
+~5s); never point it at the sandbox stores. Run it on its own: it drops the
+queue's `pgboss` schema and truncates the analytics store, so it cannot share a
+disposable store pair with the consumer integration suite (`npx vitest run
+apps/simopt/src/ingest` runs both files concurrently).
 
 ### Pipeline-state integration suite
 
 `src/pipeline/pipeline.integration.test.ts` is the acceptance test for health and
 the data summary. It drives the real service against disposable
-`db-control`/`db-analytics`/`db-queue` stores and a **mock ledger** that serves the
-ledger's `GET /health` body, so lag is exercised through the same HTTP seam the
-split uses. It is skipped unless all three store URLs are set:
+`db-control`/`db-queue` stores, the ClickHouse test database, and a **mock
+ledger** that serves the ledger's `GET /health` body, so lag is exercised through
+the same HTTP seam the split uses. It is skipped unless all the stores are
+configured:
 
 ```bash
 CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
-ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
 CONTROL_TEST_DATABASE_URL=postgresql://... \
-  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
   QUEUE_TEST_DATABASE_URL=postgresql://... \
+  CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 \
+  CLICKHOUSE_TEST_DATABASE=spendlab_test \
   npx vitest run apps/simopt/src/pipeline
 ```
 
-Cases: health `200` with all three stores on an empty caught-up sandbox; summary
-and health reporting **positive lag** after events are published but before they
-are drained; **zero lag** plus caught-up dataset metadata, watermark, and
-processed count after the drain; an unreachable and an unset ledger reported as
-`unknown` with `lag: null` while the endpoint stays `200`; and health `503` when
-control, analytics, or the queue is unreachable. It truncates all three stores, so
-none of the URLs may point at the sandbox databases.
+Cases: health `200` with all stores on an empty caught-up sandbox; summary and
+health reporting **positive lag** after events are published but before they are
+drained; **zero lag** plus caught-up dataset metadata, watermark, and processed
+count after the drain; an unreachable and an unset ledger reported as `unknown`
+with `lag: null` while the endpoint stays `200`; and health `503` when control,
+ClickHouse, or the queue is unreachable. It truncates the control schema, the
+ClickHouse tables, and the queue, so none of the URLs may point at the sandbox
+databases.
 
 ## Ingest watermark and lag
 
-`IngestState` (single row, id `current`) is the pipeline watermark:
+`ingest_state` (single `current` row, read with `FINAL`) is the pipeline watermark:
 
 | Field | Meaning |
 | --- | --- |
@@ -358,10 +363,10 @@ none of the URLs may point at the sandbox databases.
 | `lastEventId` | `eventId` of the event that carried `lastProcessedEventAt`. |
 | `updatedAt` | Last watermark write. |
 
-`FeatureMeta` (single row, id `current`) is the analytics dataset identity: feature
-version, deterministic fingerprint, seed, distinct row count, last transaction
-time, label as-of, and risk-engine version. It is `null` until the first batch
-lands.
+The analytics dataset identity (feature version, fingerprint, seed, distinct
+row count, last transaction time, label as-of, risk-engine version) is **derived**
+from the `FINAL` feature rows on every read; there is no metadata table. It is
+`null` until the first batch lands.
 
 **Lag is defined as**
 
@@ -373,7 +378,7 @@ i.e. the number of committed ledger transactions that have no analytics feature
 row yet — the undrained events. There is no separate "pending events" field
 because that is the same count. The processed-event counter is deliberately *not*
 used: duplicate deliveries inflate it, while the row count is idempotent by
-construction (one live `PolicyFeatureRow` per `transactionId`). Queue depth is not
+construction (one logical `policy_feature_rows` row per `transactionId` under `FINAL`). Queue depth is not
 used either: failed jobs (`retryLimit: 0`, terminal) and never-published events are
 indistinguishable from the queue side.
 
@@ -389,8 +394,8 @@ Consequences:
 
 ### The ledger is a peer, not a store
 
-Simopt owns `db-control`, `db-analytics`, and (for queue operations) `db-queue`;
-it never reads `db-ledger`. Ledger totals come from the ledger service's
+Simopt owns `db-control` and the ClickHouse analytics store, and uses `db-queue`
+for queue operations; it never reads `db-ledger`. Ledger totals come from the ledger service's
 `GET /health` body at `LEDGER_URL` (its only totals surface today), with a 2 s
 round-trip budget — the reads run in parallel with the analytics reads, so a dead
 ledger costs one timeout, not a cascade. A missing `LEDGER_URL`, a refused
@@ -409,16 +414,17 @@ the two services' health).
 
 ## `GET /health`
 
-Probes each store with `SELECT 1` (control, analytics, queue) and, when all three
-answer, reads `db-analytics` (`FeatureMeta`, `IngestState`, feature-row count and
-totals) and the ledger totals in parallel. The probe and the reads are separate
-clients, so a slow ingest batch cannot starve health.
+Probes each store with `SELECT 1` (control, ClickHouse, queue) and, when all three
+answer, reads the ClickHouse analytics state (`policy_feature_rows FINAL`, the
+derived dataset metadata, and the `ingest_state` watermark) and the ledger totals in
+parallel. The probe and the reads are separate clients, so a slow ingest batch
+cannot starve health.
 
-When `CLICKHOUSE_URL` is set, the response also carries a `clickhouse` block with
-`{ name, envVar, ok, latencyMs, error? }` from the same `SELECT 1` probe. Phase 1
-treats it as advisory — it is reported on both the 200 and 503 bodies and never
-changes the status code, because the Postgres analytics store is still what every
-read and the consumer use.
+The analytics probe is the ClickHouse connection, reported under both `analytics`
+and `clickhouse` in every body (`{ name, envVar, ok, latencyMs, error? }` with
+`envVar: "CLICKHOUSE_URL"`). It is authoritative: a failed probe is a `503`, since
+every read and the consumer depend on it. The `ANALYTICS_DATABASE_URL` store of the
+split no longer exists.
 
 `200` when every probe and the analytics reads succeed:
 
@@ -432,9 +438,10 @@ read and the consumer use.
   "queue": "up",
   "stores": [
     { "name": "control", "envVar": "CONTROL_DATABASE_URL", "ok": true, "latencyMs": 2 },
-    { "name": "analytics", "envVar": "ANALYTICS_DATABASE_URL", "ok": true, "latencyMs": 2 },
+    { "name": "analytics", "envVar": "CLICKHOUSE_URL", "ok": true, "latencyMs": 2 },
     { "name": "queue", "envVar": "QUEUE_DATABASE_URL", "ok": true, "latencyMs": 1 }
   ],
+  "clickhouse": { "name": "analytics", "envVar": "CLICKHOUSE_URL", "ok": true, "latencyMs": 2 },
   "dataset": {
     "featureVersion": "features-v1",
     "fingerprint": "63ada325…d7fb",
@@ -474,7 +481,7 @@ read and the consumer use.
 An empty (never ingested) analytics store is healthy: `dataset: null`, a zeroed
 `ingest` block, `featureRows: 0`, and a lag equal to the ledger transaction count.
 `ingest` always uses the zero state instead of `null`, so consumers need no
-special case for a missing `IngestState` row.
+special case for a missing `ingest_state` row.
 
 `503` when any of simopt's own stores is unset or unreachable, or when the
 analytics reads fail after the probe passed:
@@ -490,9 +497,10 @@ analytics reads fail after the probe passed:
   "error": "queue store unavailable: QUEUE_DATABASE_URL is not set",
   "stores": [
     { "name": "control", "envVar": "CONTROL_DATABASE_URL", "ok": true, "latencyMs": 2 },
-    { "name": "analytics", "envVar": "ANALYTICS_DATABASE_URL", "ok": true, "latencyMs": 2 },
+    { "name": "analytics", "envVar": "CLICKHOUSE_URL", "ok": true, "latencyMs": 2 },
     { "name": "queue", "envVar": "QUEUE_DATABASE_URL", "ok": false, "latencyMs": 0, "error": "QUEUE_DATABASE_URL is not set" }
-  ]
+  ],
+  "clickhouse": { "name": "analytics", "envVar": "CLICKHOUSE_URL", "ok": true, "latencyMs": 2 }
 }
 ```
 
@@ -619,7 +627,7 @@ Failures use the stable envelope `{ error: { code, message, details? } }`:
 
 | Status | `code` | When |
 | --- | --- | --- |
-| 503 | `STORE_UNAVAILABLE` | `ANALYTICS_DATABASE_URL` is unset or unreachable, or the reads fail. The summary is derived from analytics, so there is nothing honest to report without it. The same status/code reports a `CONTROL_DATABASE_URL` that cannot be read for the policy block. |
+| 503 | `STORE_UNAVAILABLE` | `CLICKHOUSE_URL` is unset or unreachable, or the ClickHouse reads fail. The summary is derived from the analytics rows, so there is nothing honest to report without them. The same status/code reports a `CONTROL_DATABASE_URL` that cannot be read for the policy block. |
 | 500 | `SUMMARY_FAILED` | An unexpected failure while assembling the body. |
 
 ## Policy API, simulation, evaluation, and optimization
@@ -628,7 +636,7 @@ The pre-split Next.js `/api/policies*`, `/api/simulate`, `/api/evaluate`, and
 `/api/optimize` handlers are served by simopt at the same paths with the same
 payloads and response bodies. Policies and versions are read and written only in
 `db-control`; simulation, evaluation, and optimization read feature rows, dataset
-metadata, and labels only in `db-analytics`. The ledger is not involved.
+metadata, and labels only in ClickHouse. The ledger is not involved.
 
 ### `GET /api/policies`, `GET /api/policies/:id`
 
@@ -739,24 +747,25 @@ never enter `PolicyContext` or the evaluator.
 The baseline is created by an explicit command, not by reset:
 
 ```bash
-CONTROL_DATABASE_URL=… ANALYTICS_DATABASE_URL=… npm run db:seed:simopt
+CONTROL_DATABASE_URL=… CLICKHOUSE_URL=… npm run db:seed:simopt
 ```
 
 It computes the baseline metrics from the **drained** analytics store and writes
 `pol_corp_spend` ("Corporate spend policy", the pre-split description),
 `pv_baseline` (version 1, the default configuration, its config hash,
 `status: "active"`, the computed metrics, note "Seeded baseline"), and the
-policy's `activeVersionId`. It refuses to write without feature rows or when the
-feature-row count disagrees with `FeatureMeta.rowCount`: metrics are never stored
-without the rows they describe. It is idempotent: a second run verifies the
+policy's `activeVersionId`. It refuses to write without ClickHouse feature rows,
+or when the `FINAL` row count disagrees with the derived dataset metadata's
+`rowCount`: metrics are never stored without the rows they describe. It is idempotent: a second run verifies the
 policy, version, hash, and pointer and reports
 `created: { policy: false, version: false }`; it never rewrites an existing
 baseline or an existing activation history, and a conflicting config hash fails
 with `BASELINE_CONFIG_MISMATCH`.
 
-**When it runs.** Initialization order is: migrate `db-ledger`, `db-control`, and
-`db-analytics`; `npm run db:seed:ledger`; drain the published events (`POST
-/admin/drain`, or the consumer catching up); then `npm run db:seed:simopt`. The
+**When it runs.** Initialization order is: migrate `db-ledger` and `db-control`;
+`npm run clickhouse:bootstrap`; `npm run db:seed:ledger`; drain the published
+events (`POST /admin/drain`, or the consumer catching up); then
+`npm run db:seed:simopt`. The
 Compose `init` service runs exactly that sequence, and `scripts/e2e.ts` starts
 against the resulting baseline and relies on `POST /api/data/reset` restoring it —
 reset deletes every non-baseline version and re-points the policy at `pv_baseline`,
@@ -764,29 +773,30 @@ so e2e never reseeds the policy (see *Active policy behavior*).
 
 ### API contract suite
 
-`src/api.integration.test.ts` runs the whole real topology against four disposable
-Postgres 16 stores: it seeds the ledger (30,010 transactions and events), drains
-them, runs the baseline seed command twice, and drives every route over
+`src/api.integration.test.ts` runs the whole real topology against disposable
+ledger, control, and queue Postgres 16 databases plus the ClickHouse test
+database: it seeds the ledger (30,010 transactions and events), drains them into
+ClickHouse, runs the baseline seed command twice, and drives every route over
 `app.inject`. It asserts the documented demo numbers (57.9% / 11.8% / 6.1% /
 $212,072; optimizer 7 evaluations to 20.4% review, 5.8% bad approvals, 6.1%
 deny), the policy lifecycle and compare, 30,010-row simulations, evaluation, all
 400/404/422 paths, deterministic repeats, and seed idempotence. It is skipped
 unless `LEDGER_TEST_DATABASE_URL`, `CONTROL_TEST_DATABASE_URL`,
-`ANALYTICS_TEST_DATABASE_URL`, and `QUEUE_TEST_DATABASE_URL` are set:
+`QUEUE_TEST_DATABASE_URL`, and `CLICKHOUSE_TEST_URL` are set:
 
 ```bash
 LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
 CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
-ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
 LEDGER_TEST_DATABASE_URL=postgresql://... \
   CONTROL_TEST_DATABASE_URL=postgresql://... \
-  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
   QUEUE_TEST_DATABASE_URL=postgresql://... \
+  CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 \
+  CLICKHOUSE_TEST_DATABASE=spendlab_test \
   npx vitest run apps/simopt/src/api.integration.test.ts
 ```
 
-It takes about three minutes and truncates all four stores; never point it at the
-sandbox databases.
+It takes about three minutes and truncates the three Postgres databases and the
+ClickHouse test database; never point it at the sandbox stores.
 
 ## `POST /admin/drain`
 
@@ -804,7 +814,7 @@ What it does:
    a fetch returns nothing, at most 64 fetches (128,000 events) so a runaway
    producer cannot hold the request open;
 3. resumes the loop if it paused it — on success and on failure;
-4. reads `db-analytics` and the ledger, and reports rows and lag.
+4. reads the ClickHouse analytics state and the ledger, and reports rows and lag.
 
 `200`:
 
@@ -818,7 +828,7 @@ What it does:
   "featureRows": 30010,
   "fingerprint": "63ada325…d7fb",
   "lag": 0,
-  "durationMs": 80222
+  "durationMs": 24000
 }
 ```
 
@@ -840,12 +850,12 @@ the persisted rows after each micro-batch, so a drain of `N` events in batches o
 `B` costs `O(N² / B)` row computations. The consumer's steady-state 100 would pay
 **301** recomputes for the 30,010-event seed; 2,000 pays **16**, which is also the
 ledger seed's own publish batch, so a reset's drain consumes exactly the batches
-the republish produced. Measured on this machine: 30,010 events in 16 × 2,000
-batches take **~77–80 s** (the parity suite's 16 × 2,000 drain is the same
-number), against minutes at 100. Larger batches buy little — the upsert work is
-unchanged, only the per-batch recompute shrinks (5,000 would be 7 recomputes) —
-while each batch becomes one bigger Postgres transaction with a 120 s budget
-(`BATCH_TRANSACTION_TIMEOUT_MS`) and one bigger unit of loss, so 2,000 stays.
+the republish produced. Measured on this machine with the ClickHouse store:
+30,010 events in 16 × 2,000 batches take **~17–24 s**, and a full reset 34.6 s;
+the 100-row default would pay 301 recomputes against 16. Larger batches buy
+little — the insert work is unchanged, only the per-batch recompute shrinks
+(5,000 would be 7 recomputes) — while each batch becomes one bigger unit of loss
+and one bigger recompute over the whole feature version, so 2,000 stays.
 
 A drain assumes this service is the only consumer of `transaction-created`, which
 is what the deployment has (one simopt). A second consumer makes the reported
@@ -867,10 +877,11 @@ Fixed order — every step depends on the previous one:
    the pre-purge row count (`pgboss.job`, completed-but-unarchived rows included)
    reported as `cleared.purgedEvents`. The ledger purges again before it
    republishes, so the events that survive are exactly the new stream.
-3. **Truncate analytics** (`db-analytics`): `PolicyFeatureRow`, `FeatureMeta`, and
-   `IngestState`, so neither the dataset metadata nor the watermark survives a
-   reseed they do not describe. `cleared.featureRows` and
-   `cleared.processedEvents` report what was there.
+3. **Truncate analytics** (ClickHouse): `policy_feature_rows` and `ingest_state`,
+   so neither the feature rows nor the watermark survives a reseed they do not
+   describe (the dataset metadata is derived from the rows and disappears with
+   them). `cleared.featureRows` and `cleared.processedEvents` report what was
+   there.
 4. **Restore the seeded baseline** (`db-control`): delete every non-baseline
    version of `pol_corp_spend` (drafts and any version an activation promoted) plus
    the drafts of any other policy, re-activate `pv_baseline`, and re-point the
@@ -914,20 +925,19 @@ Fixed order — every step depends on the previous one:
   },
   "drain": { "ok": true, "processed": 30010, "received": 30010, "dropped": 0,
              "batches": 16, "featureRows": 30010, "fingerprint": "63ada325…d7fb",
-             "lag": 0, "durationMs": 80222 },
+             "lag": 0, "durationMs": 24000 },
   "lag": 0,
-  "durationMs": 91614
+  "durationMs": 34634
 }
 ```
 
-**Timing.** A reset blocks for the seed plus the drain: **~90 s** on this machine
-for the 30k dataset with the services running side by side
-(`ledger.durationMs` ≈ 11–13 s, `drain.durationMs` ≈ 77–80 s, `durationMs` ≈
-89–93 s across the verified runs; ~120 s per case when the ledger process runs
-beside the test runner; **166–194 s** end to end through the web proxy in the
-Compose stack, per task 7.1 — still inside the proxy's 240 s `proxyTimeout`). The
-data screen's reset control is therefore a deliberate blocking action, and the e2e
-reaches zero lag deterministically without polling.
+**Timing.** A reset blocks for the seed plus the drain: **~30–35 s** on this
+machine for the 30k dataset with the ClickHouse store (`durationMs` 34,634 in the
+Compose stack; the reset integration suite's cases run ~29 s each; the e2e's two
+resets measured 33.5 s and 34.0 s), well inside the proxy's 240 s `proxyTimeout`
+and the e2e's 300 s client timeout. The data screen's reset control is therefore a
+deliberate blocking action, and the e2e reaches zero lag deterministically without
+polling.
 
 **Verification** — after the drain the reset refuses to report success unless the
 store really is the baseline. A mismatch is a `500`, not a warning:
@@ -994,31 +1004,32 @@ mismatch instead of claiming a clean sandbox.
 `src/admin/reset.integration.test.ts` is the acceptance test for 4.6. It spawns
 the **real ledger service** (`apps/ledger`) against a disposable `db-ledger` and
 `db-queue`, builds the real simopt service against disposable
-`db-control`/`db-analytics`/`db-queue` with `LEDGER_URL` pointing at it, and never
+`db-control`/ClickHouse/`db-queue` with `LEDGER_URL` pointing at it, and never
 starts the ingestion loop — so the drain, not a background poller, does every
 apply. Cases: a drain of the seeded 30,010-event backlog (`processed: 30010`,
 `batches: 16`, `lag: 0`, reference fingerprint); the product reset clearing the
 queue and analytics and restoring the seeded baseline **after an activation**
 (the promoted draft is deleted, `pv_baseline` is active again, and
-`cleared.versions`/`cleared.baselineRestored` report it), leaving
-`cleared.featureRows`/`FeatureMeta`/`IngestState` at 30,010 with the reference
+`cleared.versions`/`cleared.baselineRestored` report it), leaving the ClickHouse
+feature rows and the `ingest_state` watermark at 30,010 with the reference
 fingerprint; the internal reset twice more (idempotence, including a run with
 nothing left to clear); a ledger that refuses the reset (`500 RESET_FAILED` with
-the ledger's message); and a re-run recovering from it. It is skipped unless all
-four URLs are set, and takes roughly ten minutes (five cases, each a 30k seed
-plus a 30k drain):
+the ledger's message); and a re-run recovering from it. It is skipped unless the
+three Postgres test URLs and `CLICKHOUSE_TEST_URL` are set, and takes roughly ten
+minutes (five cases, each a 30k seed plus a 30k drain):
 
 ```bash
 LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
 CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
-ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
+# (no analytics Postgres migration: ClickHouse is bootstrapped by the suite helper)
 LEDGER_TEST_DATABASE_URL=postgresql://... \
   CONTROL_TEST_DATABASE_URL=postgresql://... \
-  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
   QUEUE_TEST_DATABASE_URL=postgresql://... \
+  CLICKHOUSE_TEST_URL=http://127.0.0.1:8123 \
+  CLICKHOUSE_TEST_DATABASE=spendlab_test \
   npx vitest run apps/simopt/src/admin/reset.integration.test.ts
 ```
 
-It truncates all four stores, so none of the URLs may point at the sandbox
-databases.
+It truncates the three Postgres test databases and the ClickHouse test database,
+so none of the URLs may point at the sandbox stores.
 

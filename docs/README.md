@@ -16,27 +16,31 @@
 
 ## Target topology
 
-`split-ledger-and-simopt` moves the system from one package to three deployables over four Postgres
-stores. Its delta specs and design are authoritative; this table is orientation only.
+`split-ledger-and-simopt` (archived) moved the system from one package to three deployables, and
+`adopt-clickhouse-analytics` (in flight) replaces the analytics Postgres store with ClickHouse. The
+result is three deployables over three Postgres stores plus ClickHouse. The in-flight change's delta
+specs are authoritative while it is open; this table is orientation only.
 
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
 | `apps/web` | Next.js UI only; no Prisma. Rewrites `/api/*` to simopt and `/ledger/*` to the ledger. | web on host `3000` |
 | `apps/ledger` | Fastify intake, deterministic seed, `TransactionCreated` v1 publisher, health, reset. | `db-ledger` on host `5433` |
-| `apps/simopt` | Fastify ingestion consumer plus the synchronous policy, simulation, evaluation, and optimization API; drain and reset. | `db-control` `5435`, `db-analytics` `5436`; queue `db-queue` `5434` |
-| `init` | One-shot: three Prisma migration chains, then seeds through the ledger. `web` never migrates. | — |
+| `apps/simopt` | Fastify ingestion consumer plus the synchronous policy, simulation, evaluation, and optimization API; drain and reset. | `db-control` `5435`, ClickHouse `8123` (analytics store); queue `db-queue` `5434` |
+| `init` | One-shot: the ledger and control Prisma chains, the ClickHouse bootstrap, then seeds through the ledger. `web` never migrates. | — |
 
 Ingestion is fire-and-forget: one event per committed transaction, no outbox, relay, automatic retry,
-dead-letter queue, or backoff; loss is accepted and visible as lag, and the consumer upserts by
-`transactionId`. Simulation and optimization stay synchronous with no run record, progress, or cancel.
-The analytics store is Postgres in this change; ClickHouse is the separate follow-up
-`adopt-clickhouse-analytics`.
+dead-letter queue, or backoff; loss is accepted and visible as lag, and the consumer inserts by
+`transactionId` into ClickHouse, where `ReplacingMergeTree` + `FINAL` collapse duplicates. Simulation
+and optimization stay synchronous with no run record, progress, or cancel. The analytics store is
+ClickHouse; the split's `db-analytics` Postgres database was removed from the runtime in phase 3.3,
+and `prisma/analytics` remains only for the task 4.3 rollback.
 
-Status: the split is implemented through phase 6 and task 7.1 — the workspaces, the three
-deployables, the four stores, the multi-target Dockerfile, the eight-service Compose stack, and the
-golden path in `scripts/e2e.ts`. Tasks 7.2–7.4 (seed parity and demo numbers, determinism and loss,
-final validation) remain before the change is archived, so
-`openspec/changes/split-ledger-and-simopt/` is still the authority for this topology.
+Status: the split is archived. `adopt-clickhouse-analytics` phases 1–3 are implemented — the
+ClickHouse store, the batched consumer, the `FINAL` read path, parity, reset, the Compose/init
+switch, and the docs — so the runtime is three deployables over three Postgres stores plus
+ClickHouse. Tasks 4.1–4.2 (the e2e update and the full verification run) are done; the
+4.3 rollback verification remains, so
+`openspec/changes/adopt-clickhouse-analytics/` is still the authority for the analytics store.
 
 ## Commands
 
@@ -51,13 +55,15 @@ Every command runs from the repository root; root scripts cover all workspaces.
 | `npm run lint` / `npm run typecheck` / `npm run test` | every workspace |
 | `npm run verify` | lint + tests + production build |
 | `npm run e2e` | golden path against the running stack (`BASE_URL`, default `http://localhost:3000`) |
-| `npm run db:generate` / `npm run db:migrate` | the ledger, control, and analytics Prisma chains, in that order |
+| `npm run db:generate` / `npm run db:migrate` | the Prisma clients, then the ledger and control runtime chains |
 | `npm run db:seed:ledger` | deterministic 30,010-row seed through the ledger ingest path (`db:seed` is an alias) |
 | `npm run db:seed:simopt` | baseline policy, after the ledger seed and a drain |
-| `docker compose up --build` | four stores, one-shot `init`, ledger, simopt, web |
+| `npm run clickhouse:bootstrap` | create/verify the ClickHouse database, `policy_feature_rows`, and `ingest_state` (idempotent) |
+| `docker compose up --build` | three Postgres stores, ClickHouse, one-shot `init`, ledger, simopt, web |
 
 Per-store commands are `db:generate:{ledger,control,analytics}` and
-`db:migrate:{ledger,control,analytics}`. Init order is fixed: migrate the three chains, seed the
+`db:migrate:{ledger,control,analytics}`; the analytics chain is rollback-only and is not part of the
+runtime. Init order is fixed: migrate the ledger and control chains, bootstrap ClickHouse, seed the
 ledger, drain (`POST /admin/drain`), then seed the baseline policy; the one-shot `init` service runs
 exactly that. Reset (`POST /api/data/reset`) reseeds the ledger, drains synchronously, and restores
 the seeded baseline policy. Local values live in `.env.example`: development defaults only, as

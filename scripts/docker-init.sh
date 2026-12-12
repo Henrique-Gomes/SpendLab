@@ -1,13 +1,15 @@
 #!/bin/sh
 #
-# One-shot Compose init (split phase 6.2 + adopt-clickhouse-analytics phase 1).
+# One-shot Compose init (split phase 6.2 + adopt-clickhouse-analytics phase 3).
 #
 # Product seed order, exactly:
 #
-#   1. apply the three Prisma migration chains: db-ledger, db-control, db-analytics
-#      (db-analytics stays until the ClickHouse parity/removal phase)
-#   2. bootstrap ClickHouse: create the database and the `policy_feature_rows`
-#      table, idempotently (the same command an operator runs)
+#   1. apply the two Prisma migration chains: db-ledger and db-control. The
+#      analytics store is ClickHouse, so there is no Postgres analytics migration
+#      (`prisma/analytics` is retained for the task 4.3 rollback only)
+#   2. bootstrap ClickHouse: create the database, the `policy_feature_rows` table,
+#      and the `ingest_state` table, idempotently (the same command an operator
+#      runs)
 #   3. seed the ledger through its ingest path (this also publishes one
 #      TransactionCreated v1 event per transaction to db-queue)
 #   4. wait for simopt's health (it boots against the stores; init owns migrations)
@@ -20,6 +22,10 @@
 # duplicates and republishes no events), drains an empty queue, and verifies the
 # existing baseline. Nothing here truncates a store: reset is a product action
 # (`POST /api/data/reset`), not an init step.
+#
+# The merge/seed order is fixed and deterministic: the baseline policy's metrics
+# are computed from the drained ClickHouse rows, so draining must finish before
+# step 6 runs.
 
 set -eu
 
@@ -49,18 +55,16 @@ require() {
 require "${LEDGER_DATABASE_URL:-}" "LEDGER_DATABASE_URL is not set (db-ledger)"
 require "${QUEUE_DATABASE_URL:-}" "QUEUE_DATABASE_URL is not set (db-queue)"
 require "${CONTROL_DATABASE_URL:-}" "CONTROL_DATABASE_URL is not set (db-control)"
-require "${ANALYTICS_DATABASE_URL:-}" "ANALYTICS_DATABASE_URL is not set (db-analytics)"
 require "${CLICKHOUSE_URL:-}" "CLICKHOUSE_URL is not set (clickhouse)"
 
 log "SpendLab init: migrations, ClickHouse bootstrap, ledger seed, drain, baseline policy"
 
-# 1. Migrations. `migrate deploy` is idempotent and never resets data.
+# 1. Migrations. `migrate deploy` is idempotent and never resets data. The
+#    analytics store is ClickHouse, so only the ledger and control chains run.
 log "applying migrations: db-ledger"
 npm run db:migrate:ledger
 log "applying migrations: db-control"
 npm run db:migrate:control
-log "applying migrations: db-analytics"
-npm run db:migrate:analytics
 
 # 2. ClickHouse bootstrap. Idempotent: `CREATE ... IF NOT EXISTS` plus a schema
 #    verification. A second init against the same volume creates nothing and

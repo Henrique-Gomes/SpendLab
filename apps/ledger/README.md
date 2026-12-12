@@ -76,10 +76,12 @@ npm run db:seed:ledger     # load the deterministic dataset through the ingest p
 Or from `apps/ledger`: `npm run dev`, `npm run build`, `npm run bundle` (esbuild
 only), `npm run typecheck`, `npm run start`, `npm run db:generate`,
 `npm run db:migrate`, `npm run db:migrate:dev` (creates a new migration), and
-`npm run db:seed`. The root `db:generate` and `db:migrate` run all three chains
-(ledger, control, analytics) in that order; root `db:seed` and `db:seed:ledger`
-are the ledger seed, and the baseline policy is `npm run db:seed:simopt` after a
-drain. There is no single-app root schema.
+`npm run db:seed`. The root `db:generate` generates all three Prisma clients and
+the root `db:migrate` applies the two runtime chains (ledger, then control); the
+third chain, `prisma/analytics`, is rollback-only and is not part of the runtime,
+because the analytics store is ClickHouse (`npm run clickhouse:bootstrap`). Root
+`db:seed` and `db:seed:ledger` are the ledger seed, and the baseline policy is
+`npm run db:seed:simopt` after a drain. There is no single-app root schema.
 
 The ledger app is type-checked and compiled with `module: ESNext` +
 `moduleResolution: Bundler` because the deterministic seed consumes
@@ -549,7 +551,8 @@ Notes:
 Internal service endpoint: puts the ledger back at the seeded baseline. It takes
 no body, has no auth (the services are internal and the product surfaces are
 unauthenticated in the sandbox), and touches **only** `db-ledger` and `db-queue`
-— never the control or analytics stores, which belong to simopt.
+— never the control store or the ClickHouse analytics store, which belong to
+simopt.
 
 What it does, in this order:
 

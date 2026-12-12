@@ -20,7 +20,7 @@
     "lint": "eslint .",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "db:generate": "npm run db:generate:ledger && npm run db:generate:control && npm run db:generate:analytics",
-    "db:migrate": "npm run db:migrate:ledger && npm run db:migrate:control && npm run db:migrate:analytics",
+    "db:migrate": "npm run db:migrate:ledger && npm run db:migrate:control",
     "db:seed": "npm run db:seed:ledger",
     "db:generate:ledger": "npm run db:generate --workspace apps/ledger",
     "db:migrate:ledger": "npm run db:migrate --workspace apps/ledger",

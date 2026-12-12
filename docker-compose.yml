@@ -1,21 +1,22 @@
 name: spendlab
 
-# SpendLab stack (split phase 6.2 + adopt-clickhouse-analytics phase 1): four
+# SpendLab stack (split phase 6.2 + adopt-clickhouse-analytics phase 3): three
 # Postgres stores, the ClickHouse analytics store, the ledger, simopt, the
 # one-shot init, and the web UI. Ledger and simopt publish no host ports; the
 # browser reaches them only through the Next rewrites on web:3000.
 #
-# ClickHouse is added in phase 1 of `adopt-clickhouse-analytics`: the service, its
-# volume, and the `policy_feature_rows` table exist and simopt probes it, but the
-# consumer and every read still use db-analytics Postgres until phase 2. Do not
-# remove db-analytics or its volume until the parity phase (3.3).
+# ClickHouse is the analytics store since phase 2 of
+# `adopt-clickhouse-analytics`: the consumer writes `policy_feature_rows` in
+# batches and every read uses `FINAL`. Phase 3.3 removed the `db-analytics`
+# Postgres service from the runtime — its schema (`prisma/analytics`) and named
+# volume are kept for the task 4.3 rollback only, and no service depends on them.
 #
 # Startup graph:
-#   db-ledger / db-queue / db-control / db-analytics / clickhouse  healthy
+#   db-ledger / db-queue / db-control / clickhouse  healthy
 #     -> ledger, simopt start (healthchecks fail until init has migrated them)
-#     -> init starts, migrates the three Postgres chains, bootstraps ClickHouse,
-#        seeds the ledger, waits for simopt health, drains, and seeds the
-#        baseline policy; then exits 0
+#     -> init starts, migrates the ledger and control Prisma chains, bootstraps
+#        ClickHouse, seeds the ledger, waits for simopt health, drains, and seeds
+#        the baseline policy; then exits 0
 #     -> web starts once init exited 0 and both services are healthy
 #
 # Deviation from the pre-split "init exits before services serve" wording: the
@@ -73,26 +74,10 @@ services:
       timeout: 3s
       retries: 30
 
-  db-analytics:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: spendlab
-      POSTGRES_PASSWORD: spendlab
-      POSTGRES_DB: spendlab_analytics
-    ports:
-      - "5436:5432"
-    volumes:
-      - analytics-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U spendlab -d spendlab_analytics"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-
-  # ClickHouse analytics feature store (adopt-clickhouse-analytics phase 1).
-  # `init` bootstraps the `policy_feature_rows` table idempotently; simopt probes
-  # the connection in /health. Reads and the consumer stay on db-analytics until
-  # phase 2, and db-analytics is removed only after the parity phase.
+  # ClickHouse analytics feature store (adopt-clickhouse-analytics phase 2).
+  # `init` bootstraps `policy_feature_rows` and `ingest_state` idempotently; the
+  # consumer writes the first in batches and every read uses `FINAL`, so simopt
+  # depends on this service being healthy before it starts.
   clickhouse:
     image: clickhouse/clickhouse-server:26.8.62.8-alpine
     environment:
@@ -127,7 +112,7 @@ services:
       target: ledger
     environment:
       # The ledger owns db-ledger and enqueues into db-queue. It reads neither
-      # db-control nor db-analytics.
+      # db-control nor the ClickHouse analytics store.
       LEDGER_DATABASE_URL: postgresql://spendlab:spendlab@db-ledger:5432/spendlab?schema=public
       QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
       NODE_ENV: production
@@ -159,13 +144,12 @@ services:
       context: .
       target: simopt
     environment:
-      # simopt owns db-control and db-analytics and touches db-queue for queue
-      # operations only. LEDGER_URL is a peer URL, not a store.
+      # simopt owns db-control and the ClickHouse analytics store, and touches
+      # db-queue for queue operations only. LEDGER_URL is a peer URL, not a store.
       CONTROL_DATABASE_URL: postgresql://spendlab:spendlab@db-control:5432/spendlab_control?schema=public
-      ANALYTICS_DATABASE_URL: postgresql://spendlab:spendlab@db-analytics:5432/spendlab_analytics?schema=public
       QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
-      # Analytics target (phase 1): probed by /health only; db-analytics above
-      # stays authoritative until the consumer/read swap in phase 2.
+      # The analytics store: the consumer writes policy_feature_rows in batches
+      # and every read uses FINAL. There is no Postgres analytics URL.
       CLICKHOUSE_URL: http://clickhouse:8123
       CLICKHOUSE_DATABASE: spendlab
       CLICKHOUSE_USER: spendlab
@@ -176,8 +160,6 @@ services:
       PORT: "4020"
     depends_on:
       db-control:
-        condition: service_healthy
-      db-analytics:
         condition: service_healthy
       db-queue:
         condition: service_healthy
@@ -208,7 +190,8 @@ services:
       LEDGER_DATABASE_URL: postgresql://spendlab:spendlab@db-ledger:5432/spendlab?schema=public
       QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
       CONTROL_DATABASE_URL: postgresql://spendlab:spendlab@db-control:5432/spendlab_control?schema=public
-      ANALYTICS_DATABASE_URL: postgresql://spendlab:spendlab@db-analytics:5432/spendlab_analytics?schema=public
+      # The analytics store is ClickHouse; there is no Postgres analytics
+      # migration and no db-analytics service in the runtime.
       CLICKHOUSE_URL: http://clickhouse:8123
       CLICKHOUSE_DATABASE: spendlab
       CLICKHOUSE_USER: spendlab
@@ -222,8 +205,6 @@ services:
       db-queue:
         condition: service_healthy
       db-control:
-        condition: service_healthy
-      db-analytics:
         condition: service_healthy
       clickhouse:
         condition: service_healthy
@@ -274,7 +255,9 @@ volumes:
   ledger-data:
   queue-data:
   control-data:
-  # Kept until the parity/removal phase (task 3.3): the Postgres analytics store
-  # is still authoritative in phase 1.
+  # Retained for the task 4.3 rollback only: the Postgres analytics schema
+  # (`prisma/analytics`) stays in the tree so a rollback can restore the adapter
+  # and re-drain into it. No service mounts this volume, so `docker compose up`
+  # neither creates nor starts anything for it.
   analytics-data:
   clickhouse-data:

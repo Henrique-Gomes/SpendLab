@@ -3,8 +3,18 @@
  *
  * The script drives the **product surface**: every request goes through the web
  * proxy on `BASE_URL` (default `http://localhost:3000`), so the run proves the
- * rewrites, the services, and the four stores together. Nothing here talks to
- * simopt or the ledger directly, and nothing reads a database.
+ * rewrites, the services, and the four stores together — three Postgres stores
+ * plus the ClickHouse analytics store. Nothing here talks to simopt or the ledger
+ * directly, and nothing reads a database.
+ *
+ * ClickHouse is the analytics store since `adopt-clickhouse-analytics` phase 2:
+ * the reset truncates `policy_feature_rows` and `ingest_state`, the drain inserts
+ * the republished 30,010 feature rows in ordered batches, health probes ClickHouse
+ * under both `analytics` and `clickhouse`, and every simulation/optimization read
+ * uses `FINAL`. The assertions below therefore prove the ClickHouse path end to
+ * end: the drained row count and the fingerprint come from the `FINAL` view, the
+ * health probe is the ClickHouse connection, and the data summary is derived from
+ * the same `FINAL` rows. The HTTP contract is unchanged.
  *
  *   GET    /api/health                          health via the proxy (simopt)
  *   GET    /ledger/health                       health via the proxy (ledger)
@@ -146,12 +156,23 @@ function assertRate(actual: number, expected: number, label: string) {
 /* Response shapes (the subset this script reads)                              */
 /* -------------------------------------------------------------------------- */
 
+interface StoreStatus {
+  name: string;
+  envVar: string;
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+}
+
 interface HealthBody {
   ok: boolean;
   service: string;
   control?: string;
   analytics?: string;
   queue?: string;
+  /** The analytics store's probe detail: ClickHouse since the store swap. */
+  clickhouse?: StoreStatus;
+  stores?: StoreStatus[];
   featureRows?: number;
   lag?: number | null;
   dataset?: { fingerprint: string; rowCount: number } | null;
@@ -224,6 +245,13 @@ interface SimulationBody {
   metrics: MetricsBody;
   decisions: unknown[];
   dataset: { rows: number; lag: number | null; ingest: { processedEventCount: number } };
+}
+
+interface SummaryBody {
+  dataset: { fingerprint: string; rowCount: number } | null;
+  policy: { id: string; activeVersion: { id: string } | null } | null;
+  featureRows: number;
+  lag: number | null;
 }
 
 interface OptimizationBody {
@@ -303,6 +331,17 @@ async function main() {
   assert.equal(health.control, "up");
   assert.equal(health.analytics, "up");
   assert.equal(health.queue, "up");
+  // The analytics store is ClickHouse: the probe is the ClickHouse connection and
+  // is the same object reported under `analytics` and `clickhouse`.
+  assert.equal(health.clickhouse?.ok, true, "the ClickHouse probe is not up");
+  assert.equal(
+    health.clickhouse?.envVar,
+    "CLICKHOUSE_URL",
+    "the analytics store is not probed through CLICKHOUSE_URL",
+  );
+  const analyticsStore = health.stores?.find((store) => store.name === "analytics");
+  assert.equal(analyticsStore?.ok, true, "the analytics store is not healthy");
+  assert.equal(analyticsStore?.envVar, "CLICKHOUSE_URL");
   assert.equal(health.featureRows, SEEDED_TRANSACTIONS);
   assert.equal(health.dataset?.fingerprint, REFERENCE_FINGERPRINT);
   assert.equal(health.ledger?.status, "up");
@@ -483,6 +522,26 @@ async function main() {
   assert.equal(restoredHealth.lag, 0);
   assert.equal(restoredHealth.featureRows, SEEDED_TRANSACTIONS);
   assert.equal(restoredHealth.dataset?.fingerprint, REFERENCE_FINGERPRINT);
+  assert.equal(restoredHealth.clickhouse?.ok, true, "ClickHouse is not healthy after the reset");
+
+  // The data summary is the ClickHouse read model the dashboard and the data
+  // screen render: `FINAL` rows, the derived fingerprint, and the restored
+  // baseline policy, with no lag left behind.
+  const summary = await request<SummaryBody>("/api/data/summary");
+  assert.equal(summary.featureRows, SEEDED_TRANSACTIONS, "the summary does not report 30,010 rows");
+  assert.equal(summary.dataset?.rowCount, SEEDED_TRANSACTIONS);
+  assert.equal(summary.dataset?.fingerprint, REFERENCE_FINGERPRINT);
+  assert.equal(summary.lag, 0, "the summary reports undrained events after the reset");
+  assert.equal(summary.policy?.id, BASELINE_POLICY_ID);
+  assert.equal(
+    summary.policy?.activeVersion?.id,
+    BASELINE_VERSION_ID,
+    "the summary does not report the restored baseline as active",
+  );
+  log(
+    "data summary",
+    `${summary.featureRows} ClickHouse rows, lag ${summary.lag}, ${summary.policy?.activeVersion?.id} active`,
+  );
 
   // The restored baseline is the seeded one, not just a row with the right id:
   // the replay reproduces the baseline metrics exactly.

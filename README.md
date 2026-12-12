@@ -2,11 +2,11 @@
 
 Corporate spending policy manager: versioned policies, a deterministic simulator, and a guarded optimizer over seeded transaction history.
 
-Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over four Postgres stores. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
+Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over three Postgres stores and the ClickHouse analytics store. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
 
-> **Status.** The split is implemented through phase 6 and task 7.1: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), four Postgres stores, the multi-target Dockerfile, and the eight-service Compose stack exist, and `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy, the orchestrated reset with its synchronous drain, the baseline replay, the default optimizer, accept/compare/draft replay, the activation contract, and a final reset that restores the seeded baseline policy. Remaining in the change: the seed-parity and demo-number audit (7.2), the determinism and loss audit (7.3), and the final validate/lint/test/build run before archiving (7.4). `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
+> **Status.** The split is implemented and archived: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), three Postgres stores plus ClickHouse, the multi-target Dockerfile, and the eight-service Compose stack. `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy, the orchestrated reset with its synchronous drain, the baseline replay, the default optimizer, accept/compare/draft replay, the activation contract, and a final reset that restores the seeded baseline policy. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
 >
-> **ClickHouse phase 1.** `openspec/changes/adopt-clickhouse-analytics` has started: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows` table idempotently, and simopt initializes a ClickHouse client and reports it in `/health`. **The consumer and every read still use the `db-analytics` Postgres store**; the swap is phase 2, and `db-analytics` is removed only after parity (phase 3).
+> **ClickHouse analytics store.** `openspec/changes/adopt-clickhouse-analytics` phases 1–3 are implemented: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows` and `ingest_state` tables idempotently, the ingestion consumer inserts feature rows in ordered micro-batches, and simulation, optimization, evaluation, the data summary, and health all read ClickHouse with `FINAL`. The `db-analytics` Postgres service is **removed from the runtime**; its schema (`prisma/analytics`) and named volume are retained only for the task 4.3 rollback. Tasks 4.1–4.2 (the e2e update and the full lint/typecheck/test/build/validate run) are done; the task 4.3 rollback verification remains before the change is archived.
 
 ## Topology
 
@@ -14,41 +14,42 @@ Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`ap
 | --- | --- | --- |
 | `apps/web` | Next.js UI only. No Prisma and no domain imports. `next.config.ts` rewrites `/api/*` to simopt and `/ledger/*` to the ledger; server components fetch the services instead of a database. | web on host `3000` |
 | `apps/ledger` | Fastify service: `POST /transactions`, deterministic seed loader, `TransactionCreated` v1 publisher, health, and reset. | own `db-ledger` on host `5433`; internal service port |
-| `apps/simopt` | Fastify service: ingestion consumer, ingest watermark and lag, policy and policy-version API, synchronous simulation, evaluation, and optimization, drain, and reset. | own `db-control` on host `5435` and `db-analytics` on host `5436`; connects to `db-queue` on host `5434`; internal service port |
-| `init` | One-shot: applies the three Prisma migration chains (ledger, control, analytics) and seeds through the ledger ingest path. `web` never migrates or seeds. | — |
+| `apps/simopt` | Fastify service: ingestion consumer, ingest watermark and lag, policy and policy-version API, synchronous simulation, evaluation, and optimization, drain, and reset. | own `db-control` on host `5435` and the `clickhouse` analytics store on host `8123`; connects to `db-queue` on host `5434`; internal service port |
+| `init` | One-shot: applies the ledger and control Prisma migration chains, bootstraps the ClickHouse tables, and seeds through the ledger ingest path. `web` never migrates or seeds. | — |
 
-`db-queue` is a dedicated Postgres instance holding only the `pgboss` schema; it is transport for `TransactionCreated` events and has no product tables.
+`db-queue` is a dedicated Postgres instance holding only the `pgboss` schema; it is transport for `TransactionCreated` events and has no product tables. `clickhouse` holds the derived analytics rows (`policy_feature_rows`) and the ingest watermark (`ingest_state`); it replaces the Postgres `db-analytics` store the split used to ship.
 
 Packages and schemas:
 
 - `packages/domain` and `packages/optimizer` receive the pure code unchanged; npm workspaces connect the packages to the apps.
-- `prisma/ledger`, `prisma/control`, and `prisma/analytics` hold the three schemas and migration chains. `db-queue` is managed by pg-boss, not Prisma.
+- `prisma/ledger` and `prisma/control` hold the runtime schemas and migration chains. `prisma/analytics` is retained for the task 4.3 rollback only and is not migrated by `init` or `npm run db:migrate`. `db-queue` is managed by pg-boss, not Prisma; ClickHouse's schema is created by `npm run clickhouse:bootstrap`, not Prisma.
 
 ## Ingestion
 
 - The ledger commits a transaction batch, then publishes one `TransactionCreated` v1 event per transaction to `db-queue`. A publish failure does not roll back the commit or fail the request.
 - There is no outbox, relay, automatic retry, dead-letter queue, or backoff. Loss is accepted and leaves a permanent gap until a reset.
-- The simopt consumer processes ordered micro-batches and upserts one `PolicyFeatureRow` per `transactionId`, so duplicate deliveries leave one row. Unknown schema versions and invalid payloads are dropped without failing the process.
-- Simopt reports the last processed event time, processed count, feature-row count, and lag against the ledger totals in health and data-summary responses. Lag is zero once the pipeline is caught up.
+- The simopt consumer processes ordered micro-batches and inserts one `policy_feature_rows` row per `transactionId` into ClickHouse; `ReplacingMergeTree` ordered by `(feature_version, transaction_id)` plus `FINAL` reads make duplicate deliveries collapse to one logical row. Unknown schema versions and invalid payloads are dropped without failing the process.
+- Simopt reports the last processed event time, processed count, feature-row count (`FINAL`), and lag against the ledger totals in health and data-summary responses. Lag is zero once the pipeline is caught up.
 - `POST /admin/drain` processes everything currently queued and returns the processed count: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
-- Reset is orchestrated across the two services: purge queued events, truncate the analytics rows, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain.
+- Reset is orchestrated across the two services: purge queued events, truncate the ClickHouse tables, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain.
 
 ## Run
 
-Docker (four Postgres stores + the ClickHouse analytics target, one-shot migrations + bootstrap + seed + drain + baseline, then the three deployables):
+Docker (three Postgres stores + the ClickHouse analytics store, one-shot migrations + bootstrap + seed + drain + baseline, then the three deployables):
 
 ```bash
 docker compose up --build
 # http://localhost:3000
 ```
 
-Compose runs `db-ledger` (host 5433), `db-queue` (5434), `db-control` (5435), `db-analytics` (5436),
-`clickhouse` (8123, the phase-1 analytics target), `init`, `ledger`, `simopt` (neither service
+Compose runs `db-ledger` (host 5433), `db-queue` (5434), `db-control` (5435),
+`clickhouse` (8123, the analytics store), `init`, `ledger`, `simopt` (neither service
 publishes a host port; both are reached through web's rewrites only), and `web` (3000). `init` applies
-the three migration chains, bootstraps the ClickHouse database and table, seeds the ledger through
-its ingest path, waits for simopt's health, drains the queue to zero lag, and seeds the baseline
-policy; `web` starts only after `init` exits 0 and both services are healthy. A clean init takes
-about three to four minutes; `docker compose logs -f init` follows it. The web image bakes
+the ledger and control migration chains, bootstraps the ClickHouse database and tables, seeds the
+ledger through its ingest path, waits for simopt's health, drains the queue to zero lag, and seeds the
+baseline policy; `web` starts only after `init` exits 0 and both services are healthy. A clean init
+takes about a minute on a clean volume (53 s measured with the ClickHouse store);
+`docker compose logs -f init` follows it. The web image bakes
 `SIMOPT_URL=http://simopt:4020` and `LEDGER_URL=http://ledger:4010` into the Next rewrites at build
 time (Compose passes both as build args) and sets the same values as runtime env for the server
 components.
@@ -57,56 +58,60 @@ Local development (stores in Docker, the three deployables on the host):
 
 ```bash
 cp .env.example .env       # reference values; the services do not read this file
-set -a; . ./.env; set +a   # export the store URLs and both service URLs
-docker compose up -d db-ledger db-queue db-control db-analytics clickhouse
+set -a; . ./.env; set +a   # export the store URLs, ClickHouse settings, and both service URLs
+docker compose up -d db-ledger db-queue db-control clickhouse
 npm install --include=dev
-npm run clickhouse:bootstrap  # ClickHouse database + policy_feature_rows (idempotent)
-npm run db:generate        # the ledger, control, and analytics Prisma clients
-npm run db:migrate         # the three migration chains
+npm run clickhouse:bootstrap  # ClickHouse database + policy_feature_rows + ingest_state (idempotent)
+npm run db:generate        # the ledger, control, and (rollback-only) analytics Prisma clients
+npm run db:migrate         # the ledger and control migration chains
 npm run db:seed:ledger     # 30,010 deterministic rows, one event each
 npm run dev:ledger         # terminal 1: :4010
 npm run dev:simopt         # terminal 2: :4020
 curl -fsS -X POST http://127.0.0.1:4020/admin/drain   # drain to lag 0
-npm run db:seed:simopt     # baseline policy from the drained rows
+npm run db:seed:simopt     # baseline policy from the drained ClickHouse rows
 npm run dev                # terminal 3: web on :3000
 ```
 
-The seed order is fixed — `db:seed:ledger` → drain (`POST /admin/drain`) → `db:seed:simopt` —
-because the baseline policy's stored metrics are computed from the drained analytics rows.
-`npm run db:seed` is the ledger step only. Root commands cover every workspace: `db:migrate` and the
-`db:*` commands delegate to the owning workspace, and `build`, `typecheck`, `lint`, `test`, and
-`verify` run across all of them. The web app owns no schema: `apps/web` has no Prisma dependency and
-its client `/api/*` calls are proxied by `next.config.ts` to simopt.
+The seed order is fixed — `clickhouse:bootstrap` → `db:migrate` → `db:seed:ledger` → drain
+(`POST /admin/drain`) → `db:seed:simopt` — because the baseline policy's stored metrics are computed
+from the drained ClickHouse rows. `npm run db:seed` is the ledger step only. Root commands cover
+every workspace: `db:migrate` and the `db:*` commands delegate to the owning workspace, and `build`,
+`typecheck`, `lint`, `test`, and `verify` run across all of them. `npm run db:migrate` applies the two
+runtime chains; `npm run db:migrate:analytics` still exists for the task 4.3 rollback but nothing in
+the runtime uses it. The web app owns no schema: `apps/web` has no Prisma dependency and its client
+`/api/*` calls are proxied by `next.config.ts` to simopt.
 
 Reset the sandbox from `/data` or `POST /api/data/reset`. Reset purges queued events, truncates the
-analytics rows, deletes every policy version except `pv_baseline` (restoring it as the active
-version), truncates and reseeds the ledger through the ingest path, republishes one event per
-transaction, and drains them synchronously — about two minutes for the 30,010-row seed outside
-containers and two to three minutes in the Compose stack, with no progress endpoint and no cancel. Drafts and activations are lost; the seeded dataset and the seeded
+ClickHouse feature and watermark tables, deletes every policy version except `pv_baseline` (restoring
+it as the active version), truncates and reseeds the ledger through the ingest path, republishes one
+event per transaction, and drains them synchronously — about 35 s in the Compose stack (33.5 s and
+34.0 s measured for the two e2e resets, and ~29 s per case in the reset integration suite), with no
+progress endpoint and no cancel. Drafts and activations are lost; the seeded dataset and the seeded
 baseline policy come back.
 
-Compose starts all nine services. One deviation from the pre-split wording: `ledger` and `simopt`
+Compose starts eight services. One deviation from the pre-split wording: `ledger` and `simopt`
 must be running before `init` finishes, because `init` calls simopt's `POST /admin/drain`; both boot
 against the stores (answering 503 until the migrations land) and are healthy before `web` is allowed
 to start.
 
-## ClickHouse analytics store (phase 1)
+## ClickHouse analytics store
 
-The target analytics store is ClickHouse. This phase adds the store, the schema, the client, and the
-bootstrap; it deliberately does **not** move the consumer or the reads:
+The analytics store is ClickHouse: the consumer writes it and every read (simulation, optimization,
+evaluation, the data summary, health) goes through it. `db-analytics` Postgres is gone from the
+runtime.
 
-| Piece | What exists now |
+| Piece | What exists |
 | --- | --- |
 | Service | Compose `clickhouse`, image `clickhouse/clickhouse-server:26.8.62.8-alpine`, HTTP interface on host `8123`, named volume `clickhouse-data`, healthcheck `clickhouse-client … --query "SELECT 1"` |
 | Credentials | development defaults `spendlab` / `spendlab`, database `spendlab` (same convention as the Postgres stores; see `.env.example`) |
-| Table | `spendlab.policy_feature_rows`: `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')` timestamps, integer cents (`Int64`), `LowCardinality(String)` label columns, `Bool`/`UInt32` flags and counts, `Float64` z-score, and `created_at DateTime64(3, 'UTC') DEFAULT now64(3)` |
-| Client | `apps/simopt/src/clickhouse/` — `@clickhouse/client` connection (lazy, so a dead store never blocks boot), a `SELECT 1` health probe reported as `clickhouse` in `GET /health`, and a typed `FeatureRowInput` ↔ snake_case mapper |
-| Bootstrap | `npm run clickhouse:bootstrap`: `CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS`, then verifies engine, sort key, and column types. Idempotent — a second run creates nothing and exits 0. `init` runs it after the Prisma migrations |
-| Not yet | The ingestion consumer still writes `db-analytics` Postgres and simulation/optimization still read it (phase 2). `db-analytics` and its volume stay until the parity/removal phase (3.3) |
+| Tables | `spendlab.policy_feature_rows`: `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')` timestamps, integer cents (`Int64`), `LowCardinality(String)` label columns, `Bool`/`UInt32` flags and counts, `Float64` z-score, and `created_at DateTime64(3, 'UTC') DEFAULT now64(3)`. `spendlab.ingest_state`: `ReplacingMergeTree(updated_at)` ordered by `id`, one `current` row holding the consumer watermark and processed-event counter |
+| Client | `apps/simopt/src/clickhouse/` — `@clickhouse/client` connection (lazy, so a dead store never blocks boot), a `SELECT 1` health probe reported as `analytics`/`clickhouse` in `GET /health`, a typed `FeatureRowInput` ↔ snake_case mapper, and the batched insert/`FINAL` read seam |
+| Bootstrap | `npm run clickhouse:bootstrap`: `CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS` for both tables, then verifies engine, sort key, and column types. Idempotent — a second run creates nothing and exits 0. `init` runs it after the Prisma migrations |
+| Removed | The `db-analytics` Postgres service and its host port `5436`. `prisma/analytics` and the `analytics-data` volume are retained only so the task 4.3 rollback can restore the adapter and re-drain into Postgres |
 
-The table is derived and rebuildable: it holds no snapshot, dataset version, or backup artifact. If
-the layout drifts, the bootstrap fails with the exact mismatch instead of adopting it; drop the
-(empty in this phase) table, re-run the bootstrap, and drain the ledger to rebuild.
+The tables are derived and rebuildable: they hold no snapshot, dataset version, or backup artifact.
+If the layout drifts, the bootstrap fails with the exact mismatch instead of adopting it; drop the
+tables, re-run the bootstrap, and drain the ledger to rebuild.
 
 ```bash
 export CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_DATABASE=spendlab \
@@ -152,7 +157,7 @@ persist them for metrics. They still never enter `PolicyContext` or the evaluato
 
 ## Stack
 
-Next.js 16.5 · React 19 · TypeScript · Fastify · Prisma 6 · Postgres 16 (four stores) · ClickHouse (analytics target) · pg-boss · Tailwind 4 · Vitest · npm workspaces · Docker Compose.
+Next.js 16.5 · React 19 · TypeScript · Fastify · Prisma 6 · Postgres 16 (three stores) · ClickHouse (analytics store) · pg-boss · Tailwind 4 · Vitest · npm workspaces · Docker Compose.
 
 ## Data
 
@@ -163,8 +168,7 @@ Store ownership:
 | `db-ledger` | `Transaction`, `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the seed fingerprint is ledger-side |
 | `db-queue` | `pgboss` schema | `TransactionCreated` v1 events only |
 | `db-control` | `Policy`, `PolicyVersion` | Immutable policy configs, one active version, and optional metrics |
-| `db-analytics` | `PolicyFeatureRow`, ingest watermark, dataset metadata | Live flat row per transaction; policy inputs + aggregates + risk-engine score. Still authoritative in phase 1 |
-| `clickhouse` | `policy_feature_rows` | Target analytics store for the same derived rows; created and probed in phase 1, written and read in phase 2 |
+| `clickhouse` | `policy_feature_rows`, `ingest_state` | The analytics store: one live row per delivered transaction (policy inputs, aggregates, label fields, report-only risk-engine score) and the ingest watermark. The Postgres `db-analytics` store of the split is retired; `prisma/analytics` stays only for the task 4.3 rollback |
 
 No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. There is no decision-history or approval table: decisions are simulation response bodies, approvals are out of scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the root schema.
 
@@ -224,11 +228,11 @@ npm run typecheck       # tsc across every workspace
 npm run test            # Vitest across every workspace
 npm run verify          # lint + tests + production build
 npm run e2e             # golden path against the running stack (BASE_URL, default :3000)
-npm run db:generate     # ledger, control, and analytics Prisma clients
-npm run db:migrate      # the three migration chains
+npm run db:generate     # ledger, control, and (rollback-only) analytics Prisma clients
+npm run db:migrate      # the ledger and control runtime chains
 npm run db:seed         # ledger seed (same as db:seed:ledger)
 npm run db:seed:simopt  # baseline policy; after db:seed:ledger and a drain
-npm run clickhouse:bootstrap  # create/verify the ClickHouse database + feature table
+npm run clickhouse:bootstrap  # create/verify the ClickHouse database + feature and ingest-state tables
 openspec list --specs
 openspec validate --all
 ```
@@ -238,19 +242,22 @@ Per-store commands, each delegating to the workspace that owns the store:
 ```bash
 npm run db:generate:ledger    npm run db:migrate:ledger    npm run db:seed:ledger
 npm run db:generate:control   npm run db:migrate:control
-npm run db:generate:analytics npm run db:migrate:analytics
+npm run db:generate:analytics npm run db:migrate:analytics   # rollback-only, no runtime store
 ```
 
-Every command documented here exists in the root, `apps/*`, or `packages/*` `package.json` (task
-1.4's deferred command check). There is no root `prisma/schema.prisma`, no root migrations, no
+The analytics chain is not part of the runtime: `npm run db:migrate` applies the ledger and control
+chains, and `db:migrate:analytics` exists only for the task 4.3 rollback (start a Postgres analytics
+store explicitly if you use it). Every command documented here exists in the root, `apps/*`, or
+`packages/*` `package.json`. There is no root `prisma/schema.prisma`, no root migrations, no
 `prisma.seed` config, and no `db:push`: each schema lives under `prisma/ledger`, `prisma/control`,
-and `prisma/analytics`, and the web app has neither a Prisma dependency nor a route handler of its
-own.
+and `prisma/analytics`, the ClickHouse schema lives in `apps/simopt/src/clickhouse/ddl.ts` and is
+applied by `npm run clickhouse:bootstrap`, and the web app has neither a Prisma dependency nor a
+route handler of its own.
 
 ## Docs
 
 - `openspec/specs/` — current behavior contract; start here.
-- `openspec/changes/` — planned changes and archived baselines; `split-ledger-and-simopt` holds the target topology.
+- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` holds the ClickHouse change in flight.
 - `docs/demo.md` — current demo script.
 - `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
 - `docs/decisions.md`, `docs/backlog.md` — decisions and deferred work.
@@ -259,4 +266,4 @@ own.
 
 ## Non-goals
 
-Auth, approval inbox, card-network/virtual cards/PO matching, multi-tenancy, outbox, retries, DLQ, snapshots, Redis, Kafka/RabbitMQ, an aggregate cube, 3M scale, mobile. ClickHouse is the separate follow-up `adopt-clickhouse-analytics`, not part of this change. Ingestion events are not a run lifecycle: no run record, progress, or cancel.
+Auth, approval inbox, card-network/virtual cards/PO matching, multi-tenancy, outbox, retries, DLQ, snapshots, Redis, Kafka/RabbitMQ, an aggregate cube, 3M scale, mobile. ClickHouse is the analytics store, not a general-purpose store: policies stay in `db-control` and transactions in `db-ledger`. Ingestion events are not a run lifecycle: no run record, progress, or cancel.
