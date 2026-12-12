@@ -1,6 +1,5 @@
 import Link from "next/link";
-import { listPolicies } from "@/lib/policies";
-import type { Metrics } from "@spendlab/domain/metrics";
+import { listPolicies } from "@/lib/services";
 import { dateOnly, number, percent } from "@/lib/format";
 import {
   EmptyState,
@@ -15,6 +14,7 @@ import {
 export const dynamic = "force-dynamic";
 
 export default async function PoliciesPage() {
+  // `GET /api/policies`: every policy with its active version and full history.
   const policies = await listPolicies();
 
   return (
@@ -43,7 +43,7 @@ export default async function PoliciesPage() {
       ) : (
         <div className="space-y-4">
           {policies.map((policy) => {
-            const activeMetrics = policy.activeVersion?.metrics as unknown as Metrics | null;
+            const activeMetrics = policy.activeVersion?.metrics ?? null;
             return (
               <section key={policy.id} className={`${cardClass} overflow-hidden`}>
                 <div className="flex flex-col gap-4 border-b border-slate-100 p-6 sm:flex-row sm:items-start sm:justify-between">
@@ -105,7 +105,7 @@ export default async function PoliciesPage() {
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {policy.versions.map((version) => {
-                          const versionMetrics = version.metrics as unknown as Metrics | null;
+                          const versionMetrics = version.metrics;
                           return (
                             <tr key={version.id}>
                               <td className="px-4 py-3 font-medium text-slate-900">v{version.version}</td>

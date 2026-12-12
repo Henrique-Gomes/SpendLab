@@ -49,6 +49,8 @@ const policy = {
 
 const dataSummary = {
   dataset: null,
+  labels: null,
+  stories: [],
   policy: null,
   transactions: { count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 },
   featureRows: 0,
@@ -233,11 +235,44 @@ describe("comparePolicyVersions", () => {
 });
 
 describe("getDataSummary", () => {
-  it("returns the pipeline read model", async () => {
+  it("returns the dataset read model", async () => {
     stubJson(dataSummary);
 
     await expect(getDataSummary()).resolves.toEqual(dataSummary);
     expect(firstCall().url).toBe("http://simopt.test/api/data/summary");
+  });
+
+  it("returns label coverage and the story sample", async () => {
+    const body = {
+      ...dataSummary,
+      labels: {
+        labelAsOf: "2026-02-28T23:59:59.999Z",
+        labeledRows: 30_010,
+        unknownRows: 0,
+        coverage: 1,
+      },
+      stories: [
+        {
+          transactionId: "txn_story_1",
+          occurredAt: "2025-11-30T23:56:00.000Z",
+          employeeName: "Ada Lovelace",
+          merchantName: "Northwind Software",
+          merchantCategory: "software",
+          amountCents: 48_000,
+          riskOutcome: "bad",
+          riskType: "near_cap",
+          outcomeSource: "chargeback",
+          labelMaturedAt: "2026-02-28T23:56:00.000Z",
+          riskScore: 71,
+        },
+      ],
+    };
+    stubJson(body);
+
+    const summary = await getDataSummary();
+    expect(summary.labels?.coverage).toBe(1);
+    expect(summary.stories).toHaveLength(1);
+    expect(summary.stories[0]?.riskOutcome).toBe("bad");
   });
 
   it("keeps an unknown ledger and null lag", async () => {
@@ -263,8 +298,18 @@ describe("getDataSummary", () => {
     });
   });
 
-  it("rejects a body without the pipeline state", async () => {
+  it("rejects a body without the dataset read model", async () => {
     stubJson({ dataset: null });
+    await expect(getDataSummary()).rejects.toMatchObject({ code: "INVALID_BODY" });
+  });
+
+  it("rejects a body without the story sample or the label block", async () => {
+    const withoutStories: Record<string, unknown> = { ...dataSummary };
+    delete withoutStories.stories;
+    stubJson(withoutStories);
+    await expect(getDataSummary()).rejects.toMatchObject({ code: "INVALID_BODY" });
+
+    stubJson({ ...dataSummary, labels: "none" });
     await expect(getDataSummary()).rejects.toMatchObject({ code: "INVALID_BODY" });
   });
 });

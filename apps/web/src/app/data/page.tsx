@@ -1,6 +1,6 @@
 import { CalibrationPanel } from "@/components/calibration-panel";
-import { prisma } from "@/lib/db";
-import { loadDatasetMetadata } from "@/lib/dataset";
+import type { Calibration } from "@spendlab/domain/calibration";
+import { getDataSummary, listPolicies } from "@/lib/services";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
 import { ResetButton } from "@/components/reset-button";
@@ -9,17 +9,19 @@ import { MetricCard, PageHeader, cardClass, eyebrowClass, monoClass } from "@/co
 export const dynamic = "force-dynamic";
 
 export default async function DataPage() {
-  const [meta, transactions, employees, merchants, policies, versions, spend] = await Promise.all([
-    prisma.featureMeta.findUnique({ where: { id: "current" } }),
-    prisma.transaction.count(),
-    prisma.employee.count(),
-    prisma.merchant.count(),
-    prisma.policy.count(),
-    prisma.policyVersion.count(),
-    prisma.transaction.aggregate({ _sum: { amountCents: true } }),
-  ]);
-  const dataset = meta ? await loadDatasetMetadata(meta) : null;
-  const partiallyLabeled = dataset !== null && dataset.coverage < 1;
+  // Two service reads: the dataset read model (analytics metadata, label
+  // coverage, ledger totals, pipeline state) and the policy versions the control
+  // store holds. The web app has no database of its own after the split.
+  const [summary, policies] = await Promise.all([getDataSummary(), listPolicies()]);
+
+  const meta = summary.dataset;
+  const labels = summary.labels;
+  const ledger = summary.ledger;
+  const versionCount = policies.reduce((total, policy) => total + policy.versions.length, 0);
+  const partiallyLabeled = labels !== null && labels.coverage < 1;
+
+  /** A ledger total, or an em dash when the ledger is unknown. */
+  const ledgerValue = (value: number | null): string => (value === null ? "—" : number(value));
 
   return (
     <div>
@@ -30,10 +32,26 @@ export default async function DataPage() {
       />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <MetricCard label="Transactions" value={number(transactions)} detail="Seeded 2025 history" />
-        <MetricCard label="Total spend" value={money(spend._sum.amountCents ?? 0)} detail="Across all categories" />
-        <MetricCard label="Employees" value={number(employees)} detail={`${number(merchants)} merchants`} />
-        <MetricCard label="Policy versions" value={number(versions)} detail={`${number(policies)} policy`} />
+        <MetricCard
+          label="Transactions"
+          value={ledgerValue(ledger.transactions)}
+          detail="Committed in the ledger"
+        />
+        <MetricCard
+          label="Total spend"
+          value={ledger.totalAmountCents === null ? "—" : money(ledger.totalAmountCents)}
+          detail="Across all categories"
+        />
+        <MetricCard
+          label="Employees"
+          value={ledgerValue(ledger.employees)}
+          detail={`${ledgerValue(ledger.merchants)} merchants`}
+        />
+        <MetricCard
+          label="Policy versions"
+          value={number(versionCount)}
+          detail={`${number(policies.length)} policy`}
+        />
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[1.2fr_0.8fr]">
@@ -50,11 +68,11 @@ export default async function DataPage() {
           <div className="mt-5 grid gap-3 sm:grid-cols-2">
             {[
               ["Feature version", meta?.featureVersion ?? "—"],
-              ["Rows", meta ? number(meta.rowCount) : "—"],
+              ["Feature rows", number(summary.featureRows)],
               ["Seed", meta ? String(meta.seed) : "—"],
               ["Last transaction", meta?.lastTransactionAt ? dateOnly(meta.lastTransactionAt) : "—"],
               ["Fingerprint", meta ? shortHash(meta.fingerprint, 16) : "—"],
-              ["Seeded at", meta?.seededAt ? dateOnly(meta.seededAt) : "—"],
+              ["Seeded at", ledger.seededAt ? dateOnly(ledger.seededAt) : "—"],
             ].map(([label, value]) => (
               <div key={label} className="rounded-xl bg-slate-50 p-4">
                 <p className={eyebrowClass}>{label}</p>
@@ -99,16 +117,16 @@ export default async function DataPage() {
           <p className="text-xs text-slate-500">90-day maturity window · as-of label date</p>
         </div>
         <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-500">
-          Labels are derived from append-only <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">OutcomeEvent</code>{" "}
-          rows as of a label date. A row is <span className="font-medium text-slate-700">unknown</span> while its window is
-          open; unknown rows are excluded from bad-approval and false-rejection rates and are never counted as clean.
+          Labels are the observed outcomes carried on each live feature row, read as of a label date. A row is{" "}
+          <span className="font-medium text-slate-700">unknown</span> while its window is open; unknown rows are excluded
+          from bad-approval and false-rejection rates and are never counted as clean.
         </p>
         <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {[
-            ["Label as of", dataset ? dateOnly(dataset.labelAsOf) : "—"],
-            ["Labeled rows", dataset ? number(dataset.labeledRows) : "—"],
-            ["Unknown rows", dataset ? number(dataset.unknownRows) : "—"],
-            ["Coverage", dataset ? percent(dataset.coverage) : "—"],
+            ["Label as of", labels ? dateOnly(labels.labelAsOf) : "—"],
+            ["Labeled rows", labels ? number(labels.labeledRows) : "—"],
+            ["Unknown rows", labels ? number(labels.unknownRows) : "—"],
+            ["Coverage", labels ? percent(labels.coverage) : "—"],
           ].map(([label, value]) => (
             <div key={label} className="rounded-xl bg-slate-50 p-4">
               <p className={eyebrowClass}>{label}</p>
@@ -116,17 +134,17 @@ export default async function DataPage() {
             </div>
           ))}
         </div>
-        {partiallyLabeled ? (
+        {partiallyLabeled && labels !== null ? (
           <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
-            Partially labeled: {number(dataset.unknownRows)} rows are still inside the 90-day window. They are reported as
+            Partially labeled: {number(labels.unknownRows)} rows are still inside the 90-day window. They are reported as
             unknown and excluded from label-dependent rates — not treated as clean.
           </p>
         ) : null}
       </section>
 
       <CalibrationPanel
-        calibration={dataset?.calibration ?? null}
-        riskEngineVersion={dataset?.riskEngineVersion ?? null}
+        calibration={(meta?.calibration as unknown as Calibration | null) ?? null}
+        riskEngineVersion={meta?.riskEngineVersion ?? null}
         className="mt-6"
       />
     </div>

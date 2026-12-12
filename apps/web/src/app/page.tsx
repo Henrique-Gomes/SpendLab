@@ -1,13 +1,10 @@
 import Link from "next/link";
 import { CalibrationPanel } from "@/components/calibration-panel";
-import { prisma } from "@/lib/db";
-import { loadDatasetMetadata } from "@/lib/dataset";
-import { DEFAULT_LABEL_AS_OF, deriveLabels, labelMaturedAt } from "@spendlab/domain/labels";
-import type { Metrics } from "@spendlab/domain/metrics";
+import type { Calibration } from "@spendlab/domain/calibration";
+import { getDataSummary, getPolicy } from "@/lib/services";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
-import { toOutcomeEventLikes } from "@/lib/sim/simulate";
 import {
   EmptyState,
   MetricCard,
@@ -26,21 +23,12 @@ import {
 export const dynamic = "force-dynamic";
 
 export default async function DashboardPage() {
-  const [meta, policy, transactionCount, employeeCount, merchantCount, stories] = await Promise.all([
-    prisma.featureMeta.findUnique({ where: { id: "current" } }),
-    prisma.policy.findFirst({
-      include: { activeVersion: true },
-      orderBy: { createdAt: "asc" },
-    }),
-    prisma.transaction.count(),
-    prisma.employee.count(),
-    prisma.merchant.count(),
-    prisma.policyFeatureRow.findMany({
-      where: { isStory: true },
-      orderBy: { occurredAt: "desc" },
-      take: 7,
-    }),
-  ]);
+  // `GET /api/data/summary` carries the dataset read model (metadata, label
+  // coverage, the story sample, analytics and ledger totals); the active
+  // policy's configuration and version history come from `GET /api/policies/:id`.
+  const summary = await getDataSummary();
+  const policy = summary.policy ? await getPolicy(summary.policy.id) : null;
+  const meta = summary.dataset;
 
   if (!meta || !policy?.activeVersion) {
     return (
@@ -63,25 +51,16 @@ export default async function DashboardPage() {
     );
   }
 
-  const metrics = policy.activeVersion.metrics as unknown as Metrics | null;
-  const config = parsePolicyConfig(policy.activeVersion.config);
   const activeVersion = policy.activeVersion;
+  const metrics = activeVersion.metrics;
+  const config = parsePolicyConfig(activeVersion.config);
+  const labels = summary.labels;
+  const ledger = summary.ledger;
+  const stories = summary.stories;
+  const partiallyLabeled = labels !== null && labels.coverage < 1;
 
-  const dataset = await loadDatasetMetadata(meta);
-  const labelAsOf = meta.labelAsOf ?? DEFAULT_LABEL_AS_OF;
-  const storyEvents = stories.length
-    ? await prisma.outcomeEvent.findMany({
-        where: { transactionId: { in: stories.map((row) => row.transactionId) } },
-        select: { transactionId: true, source: true, outcome: true, riskType: true, observedAt: true },
-      })
-    : [];
-  const storyLabels = new Map(
-    deriveLabels(stories, toOutcomeEventLikes(storyEvents), labelAsOf).map((label) => [
-      label.transactionId,
-      label,
-    ]),
-  );
-  const partiallyLabeled = dataset.coverage < 1;
+  /** A ledger total, or an em dash when the ledger is unknown. */
+  const ledgerValue = (value: number | null): string => (value === null ? "—" : number(value));
 
   return (
     <div>
@@ -207,10 +186,10 @@ export default async function DashboardPage() {
           <section className={`${cardClass} p-6`}>
             <p className={eyebrowClass}>Dataset</p>
             <p className="mt-2 text-lg font-semibold tracking-tight text-slate-950">
-              {number(transactionCount)} transactions
+              {ledgerValue(ledger.transactions)} transactions
             </p>
             <p className="mt-1 text-sm leading-6 text-slate-500">
-              {number(employeeCount)} employees · {number(merchantCount)} merchants · 2025 window
+              {ledgerValue(ledger.employees)} employees · {ledgerValue(ledger.merchants)} merchants · 2025 window
             </p>
             <div className="mt-4 space-y-2 border-t border-slate-100 pt-4 text-xs text-slate-500">
               <div className="flex items-center justify-between gap-3">
@@ -218,8 +197,8 @@ export default async function DashboardPage() {
                 <span className={monoClass}>{meta.featureVersion}</span>
               </div>
               <div className="flex items-center justify-between gap-3">
-                <span>Rows</span>
-                <span className={monoClass}>{number(meta.rowCount)}</span>
+                <span>Feature rows</span>
+                <span className={monoClass}>{number(summary.featureRows)}</span>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Fingerprint</span>
@@ -227,24 +206,26 @@ export default async function DashboardPage() {
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Labels as of</span>
-                <span className={monoClass}>{dateOnly(dataset.labelAsOf)}</span>
+                <span className={monoClass}>{labels ? dateOnly(labels.labelAsOf) : "—"}</span>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Labeled rows</span>
-                <span className="tabular-nums text-slate-600">{number(dataset.labeledRows)}</span>
+                <span className="tabular-nums text-slate-600">{labels ? number(labels.labeledRows) : "—"}</span>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Unknown rows</span>
-                <span className="tabular-nums text-slate-600">{number(dataset.unknownRows)}</span>
+                <span className="tabular-nums text-slate-600">{labels ? number(labels.unknownRows) : "—"}</span>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Label coverage</span>
-                <span className="tabular-nums font-semibold text-slate-700">{percent(dataset.coverage)}</span>
+                <span className="tabular-nums font-semibold text-slate-700">
+                  {labels ? percent(labels.coverage) : "—"}
+                </span>
               </div>
             </div>
-            {partiallyLabeled ? (
+            {partiallyLabeled && labels !== null ? (
               <p className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-800">
-                Partially labeled: {number(dataset.unknownRows)} rows are still inside the 90-day window.
+                Partially labeled: {number(labels.unknownRows)} rows are still inside the 90-day window.
                 They are reported as unknown and excluded from label-dependent rates — not treated as clean.
               </p>
             ) : null}
@@ -274,8 +255,8 @@ export default async function DashboardPage() {
       </div>
 
       <CalibrationPanel
-        calibration={dataset.calibration}
-        riskEngineVersion={dataset.riskEngineVersion}
+        calibration={(meta.calibration as unknown as Calibration | null) ?? null}
+        riskEngineVersion={meta.riskEngineVersion}
         className="mt-6"
       />
 
@@ -303,36 +284,33 @@ export default async function DashboardPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {stories.map((row) => {
-                  const label = storyLabels.get(row.transactionId);
-                  return (
-                    <tr key={row.transactionId} className="transition-colors hover:bg-slate-50/60">
-                      <td className="whitespace-nowrap px-5 py-3 text-slate-500">{dateOnly(row.occurredAt)}</td>
-                      <td className="px-5 py-3 font-medium text-slate-900">{row.employeeName}</td>
-                      <td className="px-5 py-3">
-                        <span className="font-medium text-slate-900">{row.merchantName}</span>
-                        <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                          {row.merchantCategory}
-                        </span>
-                      </td>
-                      <td className="whitespace-nowrap px-5 py-3 font-medium tabular-nums text-slate-900">
-                        {money(row.amountCents)}
-                      </td>
-                      <td className="px-5 py-3">
-                        <ObservedOutcome
-                          outcome={label?.riskOutcome ?? "unknown"}
-                          source={label?.outcomeSource ?? "pending"}
-                          maturedAt={label?.labelMaturedAt ?? labelMaturedAt(row.occurredAt)}
-                          size="sm"
-                        />
-                      </td>
-                      <td className="whitespace-nowrap px-5 py-3">
-                        <span className="font-medium tabular-nums text-slate-900">{row.riskScore}</span>
-                        <span className="block text-[10px] text-slate-400">score / 100 · estimate</span>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {stories.map((row) => (
+                  <tr key={row.transactionId} className="transition-colors hover:bg-slate-50/60">
+                    <td className="whitespace-nowrap px-5 py-3 text-slate-500">{dateOnly(row.occurredAt)}</td>
+                    <td className="px-5 py-3 font-medium text-slate-900">{row.employeeName}</td>
+                    <td className="px-5 py-3">
+                      <span className="font-medium text-slate-900">{row.merchantName}</span>
+                      <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        {row.merchantCategory}
+                      </span>
+                    </td>
+                    <td className="whitespace-nowrap px-5 py-3 font-medium tabular-nums text-slate-900">
+                      {money(row.amountCents)}
+                    </td>
+                    <td className="px-5 py-3">
+                      <ObservedOutcome
+                        outcome={row.riskOutcome}
+                        source={row.outcomeSource}
+                        maturedAt={row.labelMaturedAt}
+                        size="sm"
+                      />
+                    </td>
+                    <td className="whitespace-nowrap px-5 py-3">
+                      <span className="font-medium tabular-nums text-slate-900">{row.riskScore}</span>
+                      <span className="block text-[10px] text-slate-400">score / 100 · estimate</span>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

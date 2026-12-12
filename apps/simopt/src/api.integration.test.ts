@@ -55,6 +55,7 @@ import { DEFAULT_LABEL_AS_OF } from "@spendlab/domain/labels";
 import { defaultPolicyConfig, type PolicyConfig } from "@spendlab/domain/policy";
 import { hashConfig } from "@spendlab/domain/hash";
 import { REFERENCE_FINGERPRINT } from "@spendlab/domain/features";
+import { STORY_ROW_LIMIT } from "./analytics/stats.js";
 import type { DataSummaryBody } from "./data/routes.js";
 import type { ErrorEnvelope } from "./http/errors.js";
 import type { HealthBody } from "./health/routes.js";
@@ -497,6 +498,28 @@ describeWithStores("simopt API against disposable stores", () => {
     expect(round1((summary.body.policy?.activeVersion?.metrics as { reviewRate: number }).reviewRate)).toBe(
       BASELINE_REVIEW_RATE,
     );
+
+    // The label coverage the dashboard and the data screen render: every seeded
+    // row is matured at the dataset label date and carries a decided label.
+    expect(summary.body.labels).toMatchObject({
+      labelAsOf: "2026-02-28T23:59:59.999Z",
+      labeledRows: SEEDED_TRANSACTIONS,
+      unknownRows: 0,
+      coverage: 1,
+    });
+    // The story sample: capped at seven, newest occurrence first, with the
+    // stored (matured) label view and the report-only score.
+    expect(summary.body.stories).toHaveLength(Math.min(STORY_TRANSACTIONS, STORY_ROW_LIMIT));
+    const storyOccurrences = summary.body.stories.map((row) => row.occurredAt);
+    expect([...storyOccurrences].sort().reverse()).toEqual(storyOccurrences);
+    for (const row of summary.body.stories) {
+      expect(["bad", "clean"]).toContain(row.riskOutcome);
+      expect(["chargeback", "audit_finding", "manager_override", "assumed_clean"]).toContain(
+        row.outcomeSource,
+      );
+      expect(row.amountCents).toBeGreaterThan(0);
+      expect(row.riskScore).toBeGreaterThanOrEqual(0);
+    }
   });
 
   it("lists and reads the seeded policy", async () => {

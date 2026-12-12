@@ -1,8 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getPolicy } from "@/lib/policies";
+import { getPolicy } from "@/lib/services";
 import { POLICY_STATUS } from "@spendlab/domain/policy-lifecycle";
-import type { Metrics } from "@spendlab/domain/metrics";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
@@ -41,12 +40,14 @@ function RuleRow({ label, enabled, detail }: { label: string; enabled: boolean; 
 
 export default async function PolicyDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
+  // `GET /api/policies/:id`: the helper resolves `null` on the service's
+  // `404 POLICY_NOT_FOUND`, which is this route's not-found page.
   const policy = await getPolicy(id);
   if (!policy) notFound();
 
   const active = policy.activeVersion;
   const config = active ? parsePolicyConfig(active.config) : null;
-  const metrics = active?.metrics as unknown as Metrics | null;
+  const metrics = active?.metrics ?? null;
 
   return (
     <div>
@@ -230,7 +231,7 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {policy.versions.map((version) => {
-                  const versionMetrics = version.metrics as unknown as Metrics | null;
+                  const versionMetrics = version.metrics;
                   return (
                     <tr key={version.id}>
                       <td className="px-5 py-3 font-medium text-slate-900">v{version.version}</td>

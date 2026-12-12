@@ -62,6 +62,19 @@ export function resolveLabelAsOf(meta: FeatureMetaRow, requested?: Date): Date {
   return requested ?? meta.labelAsOf ?? DEFAULT_LABEL_AS_OF;
 }
 
+/**
+ * The stored fields the label gate reads.
+ *
+ * A full `FeatureRow` satisfies it; so does a projection that only selected the
+ * label columns (the dashboard's story sample in `src/analytics/stats.ts`), which
+ * keeps the maturity rule in one place instead of a second copy of the 90-day
+ * window.
+ */
+export type StoredLabelSource = Pick<
+  FeatureRow,
+  "transactionId" | "occurredAt" | "labelMaturedAt" | "riskOutcome" | "riskType" | "outcomeSource"
+>;
+
 function normalizeRiskOutcome(value: string): RiskOutcome {
   return value === "bad" || value === "clean" ? value : "unknown";
 }
@@ -78,7 +91,7 @@ function normalizeOutcomeSource(value: string): OutcomeSource {
  * `labelMaturedAt` is computed from `occurredAt` when the payload carried none, so
  * the response always names the maturity the gate used.
  */
-export function storedRowLabel(row: FeatureRow, labelAsOf: Date): RowLabel {
+export function storedRowLabel(row: StoredLabelSource, labelAsOf: Date): RowLabel {
   const maturedAt = row.labelMaturedAt ?? labelMaturedAt(row.occurredAt);
   if (maturedAt.getTime() > labelAsOf.getTime()) {
     return {

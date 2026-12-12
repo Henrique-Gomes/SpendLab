@@ -17,6 +17,7 @@
  */
 
 import type { PolicyDiff } from "@spendlab/domain/diff";
+import type { OutcomeSource, RiskOutcome } from "@spendlab/domain/labels";
 import type { Metrics } from "@spendlab/domain/metrics";
 import type { PolicyConfig } from "@spendlab/domain/policy";
 import type { PolicyStatus } from "@spendlab/domain/policy-lifecycle";
@@ -168,10 +169,53 @@ export interface ActivePolicySummary {
   } | null;
 }
 
-/** `GET /api/data/summary` — the data screen's read model. */
+/**
+ * Label coverage at the dataset label date (task 5.2a).
+ *
+ * The simopt summary reports what the pre-split `@/lib/dataset`
+ * `loadDatasetMetadata` computed: matured rows with a decided stored label out
+ * of the dataset's row count. Unknown rows are inside their 90-day window (or
+ * matured without a label) and are never presented as clean or bad.
+ */
+export interface LabelCoverage {
+  /** ISO 8601 label date the 90-day maturity gate used. */
+  labelAsOf: string;
+  labeledRows: number;
+  unknownRows: number;
+  coverage: number;
+}
+
+/**
+ * One dashboard "policy case" (task 5.2a).
+ *
+ * Labels are the service's gated view: a row still inside its maturity window is
+ * `unknown`/`pending` and carries the date it matures. `riskScore` is the
+ * report-only estimate and is `0` when the payload carried none.
+ */
+export interface StoryRow {
+  transactionId: string;
+  /** ISO 8601 occurrence time. */
+  occurredAt: string;
+  employeeName: string;
+  merchantName: string;
+  merchantCategory: string;
+  amountCents: number;
+  riskOutcome: RiskOutcome;
+  riskType: string;
+  outcomeSource: OutcomeSource;
+  /** ISO 8601 maturity date of the reported label. */
+  labelMaturedAt: string;
+  riskScore: number;
+}
+
+/** `GET /api/data/summary` — the dataset read model of both web screens. */
 export interface DataSummaryBody {
   /** `FeatureMeta`; `null` when nothing has been ingested. */
   dataset: FeatureDatasetMetadata | null;
+  /** Label coverage at the dataset label date; `null` before the first batch. */
+  labels: LabelCoverage | null;
+  /** Up to seven newest story transactions with their stored label view. */
+  stories: StoryRow[];
   /** First policy by `createdAt` with its active version; `null` when none. */
   policy: ActivePolicySummary | null;
   transactions: AnalyticsTotals;

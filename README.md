@@ -120,7 +120,7 @@ Target owners after the split; existing paths and payloads stay unchanged and ar
 | `POST /admin/reset` | ledger, simopt | Per-service reset steps; internal, orchestrated by the data-screen reset |
 | `POST /admin/drain` | simopt | Process queued events; deterministic test seam, not a job lifecycle |
 | `GET /api/health` | simopt | DB and dataset status, proxied by web |
-| `GET /api/data/summary` | simopt | Counts, baseline summary, pipeline state |
+| `GET /api/data/summary` | simopt | Counts, baseline summary, label coverage, story sample, pipeline state |
 | `POST /api/data/reset` | simopt | Orchestrated sandbox reset across services |
 | `GET /api/policies`, `/api/policies/:id` | simopt | Policy versions |
 | `POST /api/policies/:id/versions` | simopt | Save a draft (policy editor or optimizer accept) |

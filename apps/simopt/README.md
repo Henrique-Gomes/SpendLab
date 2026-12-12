@@ -5,7 +5,7 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.8 glue audit.** `GET /health`, `GET /api/data/summary`,
+> **Status: phase 5.2a web conversion.** `GET /health`, `GET /api/data/summary`,
 > `GET /api/policies`, `GET /api/policies/:id`,
 > `POST /api/policies/:id/versions`, `POST /api/policies/:id/activate`,
 > `GET /api/policies/:id/compare`, `POST /api/simulate`, `GET /api/evaluate`,
@@ -28,12 +28,14 @@ optimization, health, drain, and reset.
 >
 > The policy, simulation, evaluation, and optimization glue lives **only** here.
 > The pre-split `apps/web/src/lib/policies.ts` and `apps/web/src/lib/sim/` files
-> are unchanged and stay until phase 5 rewires the UI; nothing in simopt imports
-> them, and no behavior exists only there. `apps/web/src/lib/dataset.ts`
-> (label-coverage metadata for the pre-split data screen) is the one web helper
-> with no service-side counterpart: the split's summary reports `FeatureMeta`
-> instead, and the delta specs do not require coverage, so phase 5 decides whether
-> the data screen keeps showing it.
+> are unchanged and stay until phase 5.4 removes them; nothing in simopt imports
+> them, and no behavior exists only there. The pre-split
+> `apps/web/src/lib/dataset.ts` label-coverage helper now has a service
+> counterpart: `GET /api/data/summary` reports `labels` (`labeledRows`,
+> `unknownRows`, `coverage`) and the dashboard's `stories` sample, so the
+> converted pages (`/`, `/data`, `/policies`, `/policies/:id`) read no Prisma and
+> no web lib. The compare, editor, simulator, and optimizer screens and the
+> pre-split `app/api/**` handlers stay until 5.2b/5.4.
 
 ## Environment
 
@@ -459,8 +461,8 @@ that store as down, and it flips to `200` once all three stores are reachable.
 
 ## `GET /api/data/summary`
 
-The data screen's read model (the Next rewrites of task 5.1 forward `/api/*`
-here). `200`:
+The dataset read model of both web screens — the data screen and the dashboard
+(the Next rewrites of task 5.1 forward `/api/*` here). `200`:
 
 ```json
 {
@@ -475,6 +477,27 @@ here). `200`:
     "calibration": null,
     "updatedAt": "2026-01-02T03:04:05.000Z"
   },
+  "labels": {
+    "labelAsOf": "2026-02-28T23:59:59.999Z",
+    "labeledRows": 30010,
+    "unknownRows": 0,
+    "coverage": 1
+  },
+  "stories": [
+    {
+      "transactionId": "txn_story_gambling",
+      "occurredAt": "2025-11-26T14:00:00.000Z",
+      "employeeName": "Story gambling",
+      "merchantName": "Story gambling vendor",
+      "merchantCategory": "gambling",
+      "amountCents": 20000,
+      "riskOutcome": "bad",
+      "riskType": "blocked_category",
+      "outcomeSource": "audit_finding",
+      "labelMaturedAt": "2026-02-24T14:00:00.000Z",
+      "riskScore": 80
+    }
+  ],
   "policy": {
     "id": "pol_corp_spend",
     "name": "Corporate spend policy",
@@ -526,16 +549,23 @@ here). `200`:
 - `transactions` is the analytics store's own aggregate, not the ledger's:
   `count` equals `featureRows` (one live row per delivered transaction), and
   `firstAt`/`lastAt` are the occurrence window of the **present** rows.
-- `dataset` is `null` and every count is `0` before anything is ingested — a
-  missing seed is reported, never an error.
+- `dataset` is `null`, `labels` is `null`, `stories` is `[]`, and every count is
+  `0` before anything is ingested — a missing seed is reported, never an error.
+- `labels` is the label coverage of `dataset` (task 5.2a): rows that are matured
+  by the existing 90-day rule (`occurredAt <= labelAsOf − 90 days`) **and** carry
+  a decided stored label (`bad`/`clean`), out of `dataset.rowCount`. It is the
+  number the pre-split `loadDatasetMetadata` helper computed for the dashboard and
+  the data screen; a row still inside its window is unknown and never counted as
+  clean.
+- `stories` is the dashboard's "policy cases" sample (task 5.2a): up to seven
+  story transactions ordered by `occurredAt` descending, each with the stored
+  label view at the dataset label date (a row whose maturity is after that date is
+  reported `unknown`/`pending` with its maturity date) and the report-only
+  `riskScore` (`0` when the payload carried none).
 - `policy` is the control store's first policy by `createdAt` — the pre-split
   summary query — with its active version's stored `metrics` and `configHash`, or
   `null` when the control store holds no policy. It is a live read of `db-control`,
   not a value cached from the seed.
-- The label-coverage fields the pre-split route derived (`labeledRows`,
-  `unknownRows`, `coverage`) are not part of this block: they are a page-level
-  derivation from `dataset.labelAsOf`, and task 5.2 adapts the data page when it
-  moves to the HTTP fetch helper.
 - `ledger.status: "unknown"` (with `lag: null` and every ledger total `null`)
   means the ledger service could not be read; the analytics half of the summary is
   still reported.

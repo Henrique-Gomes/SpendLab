@@ -1,15 +1,16 @@
 /**
- * `GET /api/data/summary` contract (task 4.5).
+ * `GET /api/data/summary` contract (task 4.5, dataset extras in task 5.2a).
  *
  * The read model the data screen consumes: analytics counts/amount/window/story
- * count, the `FeatureMeta` dataset metadata, the `IngestState` watermark and
- * processed count, the ledger totals, and lag — plus the stable error envelope
- * and the "unknown ledger is not an outage" rule.
+ * count, the `FeatureMeta` dataset metadata, the label coverage, the dashboard's
+ * story sample, the `IngestState` watermark and processed count, the ledger
+ * totals, and lag — plus the stable error envelope and the "unknown ledger is not
+ * an outage" rule.
  */
 
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AnalyticsStats } from "../analytics/stats.js";
+import type { AnalyticsStats, DatasetExtras } from "../analytics/stats.js";
 import type { LedgerRead } from "../ledger/client.js";
 import {
   DATA_SUMMARY_PATH,
@@ -25,7 +26,7 @@ const DATASET: NonNullable<AnalyticsStats["dataset"]> = {
   seed: 1337,
   rowCount: 30_010,
   lastTransactionAt: "2025-11-30T23:56:00.000Z",
-  labelAsOf: "2026-02-28T00:00:00.000Z",
+  labelAsOf: "2026-02-28T23:59:59.999Z",
   riskEngineVersion: "risk-engine-sim@1",
   calibration: null,
   updatedAt: "2026-01-02T03:04:05.000Z",
@@ -47,6 +48,30 @@ const STATS: AnalyticsStats = {
     lastAt: "2025-11-30T23:56:00.000Z",
     stories: 10,
   },
+};
+
+const EXTRAS: DatasetExtras = {
+  labels: {
+    labelAsOf: "2026-02-28T23:59:59.999Z",
+    labeledRows: 30_010,
+    unknownRows: 0,
+    coverage: 1,
+  },
+  stories: [
+    {
+      transactionId: "txn_story_1",
+      occurredAt: "2025-11-30T23:56:00.000Z",
+      employeeName: "Ada Lovelace",
+      merchantName: "Northwind Software",
+      merchantCategory: "software",
+      amountCents: 48_000,
+      riskOutcome: "bad",
+      riskType: "near_cap",
+      outcomeSource: "chargeback",
+      labelMaturedAt: "2026-02-28T23:56:00.000Z",
+      riskScore: 71,
+    },
+  ],
 };
 
 const LEDGER_UP: LedgerRead = {
@@ -105,13 +130,21 @@ function fakePolicies(result: ActivePolicySummary | null | Error = POLICY): Fake
 }
 
 interface FakeStats {
-  reader: { read(): Promise<AnalyticsStats> };
+  reader: {
+    read(): Promise<AnalyticsStats>;
+    readExtras(): Promise<DatasetExtras>;
+  };
   reads: number;
+  extrasReads: number;
 }
 
-function fakeStats(result: AnalyticsStats | Error = STATS): FakeStats {
+function fakeStats(
+  result: AnalyticsStats | Error = STATS,
+  extras: DatasetExtras | Error = EXTRAS,
+): FakeStats {
   const fake: FakeStats = {
     reads: 0,
+    extrasReads: 0,
     reader: {
       async read(): Promise<AnalyticsStats> {
         fake.reads += 1;
@@ -119,6 +152,13 @@ function fakeStats(result: AnalyticsStats | Error = STATS): FakeStats {
           throw result;
         }
         return result;
+      },
+      async readExtras(): Promise<DatasetExtras> {
+        fake.extrasReads += 1;
+        if (extras instanceof Error) {
+          throw extras;
+        }
+        return extras;
       },
     },
   };
@@ -177,6 +217,8 @@ describe("GET /api/data/summary", () => {
     const body = response.json() as DataSummaryBody;
     expect(body).toEqual({
       dataset: DATASET,
+      labels: EXTRAS.labels,
+      stories: EXTRAS.stories,
       policy: POLICY,
       transactions: {
         count: 30_010,
@@ -234,16 +276,68 @@ describe("GET /api/data/summary", () => {
       ingest: { lastProcessedEventAt: null, processedEventCount: 0, lastEventId: null, updatedAt: null },
       transactions: { count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 },
     };
-    const app = buildApp(fakeStats(empty), fakeLedger({ status: "up", totals: { ...LEDGER_UP.totals, transactions: 0, totalAmountCents: 0, seed: null, featureVersion: null, fingerprint: null, rowCount: null, seededAt: null, lastTransactionAt: null } }));
+    const app = buildApp(
+      fakeStats(empty, { labels: null, stories: [] }),
+      fakeLedger({ status: "up", totals: { ...LEDGER_UP.totals, transactions: 0, totalAmountCents: 0, seed: null, featureVersion: null, fingerprint: null, rowCount: null, seededAt: null, lastTransactionAt: null } }),
+    );
 
     const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
 
     expect(response.statusCode).toBe(200);
     const body = response.json() as DataSummaryBody;
     expect(body.dataset).toBeNull();
+    expect(body.labels).toBeNull();
+    expect(body.stories).toEqual([]);
     expect(body.policy).toEqual(POLICY);
     expect(body.transactions).toEqual({ count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 });
     expect(body.lag).toBe(0);
+  });
+
+  it("reports partial label coverage and the story sample next to the pipeline state", async () => {
+    const extras: DatasetExtras = {
+      labels: {
+        labelAsOf: "2026-02-28T23:59:59.999Z",
+        labeledRows: 29_940,
+        unknownRows: 70,
+        coverage: 29_940 / 30_010,
+      },
+      stories: EXTRAS.stories,
+    };
+    const stats = fakeStats(STATS, extras);
+    const app = buildApp(stats, fakeLedger());
+
+    const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as DataSummaryBody;
+    expect(body.labels).toEqual(extras.labels);
+    expect(body.labels?.coverage).toBeLessThan(1);
+    expect(body.stories).toEqual(EXTRAS.stories);
+    expect(body.featureRows).toBe(30_010);
+    expect(stats.reads).toBe(1);
+    expect(stats.extrasReads).toBe(1);
+  });
+
+  it("returns 503 when the dataset extras cannot be read", async () => {
+    const ledger = fakeLedger();
+    const policies = fakePolicies();
+    const app = buildApp(
+      fakeStats(STATS, new Error("ANALYTICS_DATABASE_URL is not set")),
+      ledger,
+      policies,
+    );
+
+    const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: {
+        code: "STORE_UNAVAILABLE",
+        message: "analytics store unavailable: ANALYTICS_DATABASE_URL is not set",
+      },
+    } satisfies ErrorEnvelope);
+    expect(ledger.reads).toBe(0);
+    expect(policies.reads).toBe(0);
   });
 
   it("reports no policy when the control store holds none", async () => {

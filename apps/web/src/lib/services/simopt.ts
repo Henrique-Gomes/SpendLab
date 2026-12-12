@@ -154,9 +154,9 @@ export async function comparePolicyVersions(
 }
 
 /**
- * `GET /api/data/summary` — the data screen's read model: dataset metadata,
- * the active policy block, analytics totals, the ingest watermark, ledger
- * totals, and lag.
+ * `GET /api/data/summary` — the dataset read model of the dashboard and the data
+ * screen: dataset metadata, label coverage, the story sample, the active policy
+ * block, analytics totals, the ingest watermark, ledger totals, and lag.
  */
 export async function getDataSummary(): Promise<DataSummaryBody> {
   const body = expectRecord(
@@ -169,9 +169,11 @@ export async function getDataSummary(): Promise<DataSummaryBody> {
     !isRecord(body.transactions) ||
     !isRecord(body.ingest) ||
     !isRecord(body.ledger) ||
+    !Array.isArray(body.stories) ||
+    !(body.labels === null || isRecord(body.labels)) ||
     body.lag === undefined
   ) {
-    throw invalidBody(SERVICE, "GET /api/data/summary did not return the pipeline state");
+    throw invalidBody(SERVICE, "GET /api/data/summary did not return the dataset read model");
   }
   return body as unknown as DataSummaryBody;
 }
