@@ -1,5 +1,5 @@
 /**
- * Policy use cases: list, read, save a draft, activate, compare.
+ * Policy use cases: list, read, save a draft, save and activate, activate, compare.
  *
  * The logic is a direct port of the pre-split `apps/web/src/lib/policies.ts`; only
  * the data access moved (control store for policies, analytics store for the
@@ -8,8 +8,13 @@
  *
  * - versions are immutable: saving validates the fixed configuration and the
  *   version metadata (name 1–80 trimmed characters, description at most 500),
- *   computes the full-dataset metrics, and inserts one new draft with the next
+ *   computes the full-dataset metrics, and inserts one new version with the next
  *   version number, the config hash, and the submitted version name/description;
+ * - Save and Activate (`save-and-activate-version`) is the same validated,
+ *   measured payload handed to a different control transaction: one version is
+ *   created already active, the previous active is archived, and the policy
+ *   pointer moves — all in one transaction, with no intermediate draft. A failure
+ *   creates no version and changes no pointer;
  * - configuration and version metadata are separate: the config hash covers the
  *   configuration only, and the stable policy name is never written by a version
  *   create;
@@ -40,7 +45,7 @@ import { parsePolicyConfig, type PolicyConfig } from "@spendlab/domain/policy";
 import { loadLabeledRows } from "../sim/labels.js";
 import type { AnalyticsReader } from "../sim/types.js";
 import { toScoredRow } from "../sim/view.js";
-import type { ControlStore } from "./store.js";
+import type { ControlStore, CreatedActivePolicyVersion } from "./store.js";
 import type {
   ActivePolicySummary,
   PolicyRecord,
@@ -68,6 +73,19 @@ export interface PolicyService {
     /** Optional version description, at most 500 characters after trimming. */
     description?: string | null;
   }): Promise<PolicyVersionRecord>;
+  /**
+   * Save and Activate: create one new version already `active`, archive the
+   * current active, and move the pointer in one control transaction. There is no
+   * intermediate draft, and a failure creates nothing (`save-and-activate-version`).
+   */
+  createActiveVersion(params: {
+    policyId: string;
+    config: PolicyConfig;
+    /** Version label, 1–80 characters after trimming. Required. */
+    name: string;
+    /** Optional version description, at most 500 characters after trimming. */
+    description?: string | null;
+  }): Promise<CreatedActivePolicyVersion>;
   activate(policyId: string, versionId: string): Promise<PolicyRecord>;
   compare(
     policyId: string,
@@ -148,6 +166,67 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
   const { control, analytics } = deps;
   const newVersionId = deps.newVersionId ?? (() => `pv_${randomUUID()}`);
 
+  /** The payload the two version-create paths share, fully validated. */
+  interface PreparedVersion {
+    policyId: string;
+    name: string;
+    description: string | null;
+    config: PolicyConfig;
+    version: number;
+    configHash: string;
+    metrics: unknown;
+  }
+
+  /**
+   * Validate and measure a version-create payload, without writing anything.
+   *
+   * Both the draft path and Save and Activate run exactly this: the same version
+   * metadata rules, the same configuration schema, the same next version number,
+   * and the same full-dataset metrics computed over ClickHouse before the write.
+   * The only difference between the two paths is the control-store transaction
+   * the prepared payload is handed to.
+   */
+  async function prepareVersion(params: {
+    policyId: string;
+    config: PolicyConfig;
+    name: string;
+    description?: string | null;
+  }): Promise<PreparedVersion> {
+    // Validate the metadata before any store or analytics read: a rejected name
+    // or description creates nothing and costs no dataset scan.
+    const name = normalizeVersionName(params.name);
+    const description = normalizeVersionDescription(params.description);
+
+    const policy = await control.getPolicyRef(params.policyId);
+    if (policy === null) {
+      throw new Error("POLICY_NOT_FOUND");
+    }
+
+    // Same validation the pre-split service applied after the route's
+    // `safePolicyConfig` gate: the stored configuration is always canonical.
+    const config = parsePolicyConfig(params.config);
+    const latest = await control.latestVersionNumber(params.policyId);
+    const nextVersion = latest + 1;
+
+    const { rows, labels } = await loadLabeledRows(analytics);
+    const metrics = computeMetrics(
+      rows.map((row) => ({
+        row: toScoredRow(row, labels.get(row.transactionId)),
+        decision: evaluatePolicy(row as unknown as PolicyContext, config),
+      })),
+    );
+
+    return {
+      policyId: params.policyId,
+      name,
+      description,
+      config,
+      version: nextVersion,
+      configHash: hashConfig(config),
+      metrics,
+    };
+  }
+
   async function activeSummary(): Promise<ActivePolicySummary | null> {
     const policy = await control.getActivePolicy();
     if (policy === null) {
@@ -194,42 +273,38 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
     activeSummary,
 
     async createVersion(params): Promise<PolicyVersionRecord> {
-      // Validate the metadata before any store or analytics read: a rejected name
-      // or description creates nothing and costs no dataset scan.
-      const name = normalizeVersionName(params.name);
-      const description = normalizeVersionDescription(params.description);
-
-      const policy = await control.getPolicyRef(params.policyId);
-      if (policy === null) {
-        throw new Error("POLICY_NOT_FOUND");
-      }
-
-      // Same validation the pre-split service applied after the route's
-      // `safePolicyConfig` gate: the stored configuration is always canonical.
-      const config = parsePolicyConfig(params.config);
-      const latest = await control.latestVersionNumber(params.policyId);
-      const nextVersion = latest + 1;
-
-      const { rows, labels } = await loadLabeledRows(analytics);
-      const metrics = computeMetrics(
-        rows.map((row) => ({
-          row: toScoredRow(row, labels.get(row.transactionId)),
-          decision: evaluatePolicy(row as unknown as PolicyContext, config),
-        })),
-      );
+      const prepared = await prepareVersion(params);
 
       // The stable policy name stays on the policy row; only the new draft's
       // version metadata is written here. The config hash excludes the metadata.
       return control.createPolicyVersion({
         id: newVersionId(),
-        policyId: params.policyId,
-        version: nextVersion,
-        name,
-        description,
-        config,
-        configHash: hashConfig(config),
+        policyId: prepared.policyId,
+        version: prepared.version,
+        name: prepared.name,
+        description: prepared.description,
+        config: prepared.config,
+        configHash: prepared.configHash,
         status: "draft",
-        metrics,
+        metrics: prepared.metrics,
+      });
+    },
+
+    async createActiveVersion(params): Promise<CreatedActivePolicyVersion> {
+      const prepared = await prepareVersion(params);
+
+      // One control transaction archives the current active, inserts this version
+      // already active, and points the policy at it. Metrics were computed above,
+      // before the write; a failure here creates no version and moves no pointer.
+      return control.createActivePolicyVersion({
+        id: newVersionId(),
+        policyId: prepared.policyId,
+        version: prepared.version,
+        name: prepared.name,
+        description: prepared.description,
+        config: prepared.config,
+        configHash: prepared.configHash,
+        metrics: prepared.metrics,
       });
     },
 

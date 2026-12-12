@@ -4,12 +4,17 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { PolicyConfig } from "@spendlab/domain/policy";
+import { postJson } from "@/lib/client";
+import {
+  runVersionAction,
+  versionActionState,
+  type VersionSaveMode,
+  type VersionSaveResponse,
+} from "@/lib/policy-editor-action";
 import { money, percent, classNames } from "@/lib/format";
 import {
   VERSION_DESCRIPTION_MAX_LENGTH,
   VERSION_NAME_MAX_LENGTH,
-  checkVersionDescription,
-  checkVersionName,
 } from "@/lib/version-metadata";
 import {
   buttonPrimaryClass,
@@ -154,7 +159,7 @@ export function PolicyEditor({
   const [config, setConfig] = useState<PolicyConfig>(() => structuredClone(initialConfig));
   const [versionName, setVersionName] = useState(initialVersionName);
   const [versionDescription, setVersionDescription] = useState(initialVersionDescription ?? "");
-  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<VersionSaveMode | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nameError, setNameError] = useState<string | null>(null);
   const [descriptionError, setDescriptionError] = useState<string | null>(null);
@@ -169,43 +174,51 @@ export function PolicyEditor({
     setConfig((current) => ({ ...current, rules: { ...current.rules, [key]: value } }));
   };
 
-  const save = async () => {
-    const nameCheck = checkVersionName(versionName);
-    const descriptionCheck = checkVersionDescription(versionDescription);
-    setNameError(nameCheck.ok ? null : nameCheck.error);
-    setDescriptionError(descriptionCheck.ok ? null : descriptionCheck.error);
-    if (!nameCheck.ok || !descriptionCheck.ok) {
-      return;
-    }
-
-    setSaving(true);
+  /**
+   * Run one of the two save actions.
+   *
+   * `runVersionAction` owns the contract: it validates the version metadata,
+   * asks for confirmation for Save and Activate only, posts `{ config, name,
+   * description }` to the matching endpoint, and redirects on success (the new
+   * active version for Save and Activate, the policy detail for the draft). On a
+   * failure nothing is redirected and the message is shown here; on a metadata
+   * problem the field error is shown next to the input.
+   */
+  const submit = async (mode: VersionSaveMode) => {
     setError(null);
+    setNameError(null);
+    setDescriptionError(null);
+    setPending(mode);
     try {
-      const response = await fetch(`/api/policies/${policyId}/versions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          config,
-          name: nameCheck.name,
-          description: descriptionCheck.description,
-        }),
+      const outcome = await runVersionAction({
+        policyId,
+        mode,
+        config,
+        versionName,
+        versionDescription,
+        confirm: (message) => window.confirm(message),
+        post: (path, payload) => postJson<VersionSaveResponse>(path, payload),
+        navigate: (path) => {
+          router.push(path);
+          router.refresh();
+        },
       });
-      const payload = (await response.json()) as {
-        error?: { message?: string; details?: unknown };
-        version?: { version: number };
-      };
-      if (!response.ok) {
-        setError(payload.error?.message ?? "Could not save the draft.");
-        return;
+      if (outcome.kind === "invalid") {
+        if (outcome.field === "name") {
+          setNameError(outcome.error);
+        } else {
+          setDescriptionError(outcome.error);
+        }
+      } else if (outcome.kind === "failed") {
+        setError(outcome.error);
       }
-      router.push(`/policies/${policyId}`);
-      router.refresh();
-    } catch {
-      setError("Could not reach the server.");
     } finally {
-      setSaving(false);
+      setPending(null);
     }
   };
+
+  const draftAction = versionActionState("draft", pending);
+  const activateAction = versionActionState("activate", pending);
 
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
@@ -466,10 +479,14 @@ export function PolicyEditor({
       <aside className="space-y-4">
         <section className={`${cardClass} p-6`}>
           <p className={eyebrowClass}>Save behavior</p>
-          <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">New draft, no overwrite</h2>
+          <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">
+            Draft or live in one step
+          </h2>
           <p className="mt-2 text-sm leading-6 text-slate-500">
-            Saving creates a new immutable version with the name and description above. The active
-            version stays active until you choose otherwise, and the policy name never changes.
+            Both actions create a new immutable version with the name and description above; no
+            existing version is overwritten and the policy name never changes. A draft waits for
+            activation; Save and Activate makes this configuration the live policy immediately and
+            archives the current active version.
           </p>
           <dl className="mt-4 space-y-2 border-t border-slate-100 pt-4 text-xs">
             <div className="flex justify-between gap-3">
@@ -492,14 +509,34 @@ export function PolicyEditor({
             </div>
           </dl>
           {error ? (
-            <p className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs font-medium text-rose-700">
+            <p
+              role="alert"
+              className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs font-medium text-rose-700"
+            >
               {error}
             </p>
           ) : null}
           <div className="mt-5 flex flex-col gap-2">
-            <button className={buttonPrimaryClass} type="button" onClick={save} disabled={saving}>
-              {saving ? "Saving version…" : "Save as new version"}
+            <button
+              className={buttonPrimaryClass}
+              type="button"
+              onClick={() => void submit("draft")}
+              disabled={draftAction.disabled}
+            >
+              {draftAction.label}
             </button>
+            <button
+              className={buttonSecondaryClass}
+              type="button"
+              onClick={() => void submit("activate")}
+              disabled={activateAction.disabled}
+            >
+              {activateAction.label}
+            </button>
+            <p className="text-center text-[11px] leading-4 text-slate-400">
+              Save and Activate asks for confirmation: the current active version is archived and
+              this configuration goes live.
+            </p>
             <button
               className={buttonSecondaryClass}
               type="button"
@@ -511,7 +548,7 @@ export function PolicyEditor({
                 setNameError(null);
                 setDescriptionError(null);
               }}
-              disabled={saving}
+              disabled={pending !== null}
             >
               Reset changes
             </button>
@@ -523,7 +560,9 @@ export function PolicyEditor({
 
         <section className={`${cardClass} p-5`}>
           <p className="text-xs leading-5 text-slate-500">
-            The optimizer can propose this same config shape. Accepting a candidate uses this endpoint; no `Run` record is created.
+            The optimizer can propose this same config shape. Accepting a candidate creates a draft through{" "}
+            <code className="text-[11px] text-slate-600">POST /api/policies/:id/versions</code>; it never
+            activates and no `Run` record is created.
           </p>
         </section>
       </aside>

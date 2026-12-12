@@ -9,6 +9,11 @@
  *   ascending — the pre-split dashboard's "first policy" semantics;
  * - `createPolicyVersion` inserts one immutable draft with its version name and
  *   description; the stable policy name is never written by a version create;
+ * - `createActivePolicyVersion` is the Save and Activate write: archive the
+ *   current active, insert the new version already `active`, and move the policy
+ *   pointer **in one transaction** (`save-and-activate-version`). There is no
+ *   intermediate draft: a failure rolls all three writes back and leaves the
+ *   previous active and the pointer untouched;
  * - `activateVersion` archives the current active, flips the requested version to
  *   active, and moves the policy pointer **in one transaction**, so the two
  *   sources of truth cannot disagree. Version metadata and the stable policy name
@@ -57,6 +62,22 @@ export interface NewPolicyVersion {
   metrics: unknown;
 }
 
+/**
+ * The insert for a version that becomes active immediately (`save-and-activate`).
+ *
+ * There is no `status` field: the create-and-activate transaction writes
+ * `active` itself, so no caller can create an "active insert" that is not the
+ * active version, and the draft path (`createPolicyVersion`) keeps its status
+ * parameter.
+ */
+export type NewActivePolicyVersion = Omit<NewPolicyVersion, "status">;
+
+/** What the create-and-activate transaction wrote: the new active version and the policy. */
+export interface CreatedActivePolicyVersion {
+  version: PolicyVersionRecord;
+  policy: PolicyRecord;
+}
+
 /** The deterministic baseline the seed writes once. */
 export interface BaselineSeedInput {
   policyId: string;
@@ -94,6 +115,11 @@ export interface ControlStore {
   getPolicyRef(id: string): Promise<PolicyRef | null>;
   getVersionRef(id: string): Promise<PolicyVersionRef | null>;
   createPolicyVersion(input: NewPolicyVersion): Promise<PolicyVersionRecord>;
+  /**
+   * Create one version already `active`, archive the current active, and move the
+   * policy pointer in one transaction. Nothing is written when it fails.
+   */
+  createActivePolicyVersion(input: NewActivePolicyVersion): Promise<CreatedActivePolicyVersion>;
   /** Archive the active version, activate `versionId`, move the pointer. */
   activateVersion(policyId: string, versionId: string): Promise<PolicyRecord>;
   /** Create the baseline once; verify and leave an existing one untouched. */
@@ -110,6 +136,13 @@ export interface PrismaControlStoreOptions {
   /** `CONTROL_DATABASE_URL`; `undefined` keeps the store unconfigured. */
   controlDatabaseUrl: string | undefined;
   logger?: ControlStoreLogger;
+  /**
+   * Test seam: resolve the Prisma client. Defaults to the generated
+   * `#prisma/control` client over `controlDatabaseUrl`; the store contract test
+   * supplies a scripted client so the transaction statements and the rollback
+   * policy are asserted without a database.
+   */
+  connect?: () => Promise<PrismaClient>;
 }
 
 function describeError(error: unknown): string {
@@ -124,7 +157,7 @@ function describeError(error: unknown): string {
  * `503 STORE_UNAVAILABLE`.
  */
 export function createPrismaControlStore(options: PrismaControlStoreOptions): ControlStore {
-  const { controlDatabaseUrl, logger } = options;
+  const { controlDatabaseUrl, logger, connect } = options;
 
   let client: PrismaClient | undefined;
   let loading: Promise<PrismaClient> | undefined;
@@ -133,15 +166,18 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
     if (client !== undefined) {
       return client;
     }
-    if (controlDatabaseUrl === undefined || controlDatabaseUrl.length === 0) {
-      throw new Error("CONTROL_DATABASE_URL is not set");
+    if (connect === undefined) {
+      if (controlDatabaseUrl === undefined || controlDatabaseUrl.length === 0) {
+        throw new Error("CONTROL_DATABASE_URL is not set");
+      }
     }
     if (loading === undefined) {
       loading = (async () => {
+        if (connect !== undefined) {
+          return connect();
+        }
         const { PrismaClient: ControlClient } = await import("#prisma/control");
-        const created = new ControlClient({ datasourceUrl: controlDatabaseUrl });
-        client = created;
-        return created;
+        return new ControlClient({ datasourceUrl: controlDatabaseUrl });
       })();
       // Do not cache a failed load: the next request retries the import instead
       // of failing forever with a stale rejection.
@@ -149,7 +185,8 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
         loading = undefined;
       });
     }
-    return loading;
+    client = await loading;
+    return client;
   }
 
   function asPolicy(policy: unknown): PolicyRecord {
@@ -245,6 +282,51 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
         },
       });
       return asVersion(version);
+    },
+
+    /**
+     * Save and Activate (`save-and-activate-version`): one control transaction.
+     *
+     * The order is the one the lifecycle needs: archive whatever is active, insert
+     * the new version already `active`, then point the policy at it. There is no
+     * intermediate draft and no second write; if any statement fails, Postgres
+     * rolls the transaction back, so the previous active version and the pointer
+     * are exactly as they were.
+     *
+     * The insert writes `status: "active"` itself — `NewActivePolicyVersion` has no
+     * status field — so the only way this method can leave the policy is with one
+     * active version, the one it just created.
+     */
+    async createActivePolicyVersion(
+      input: NewActivePolicyVersion,
+    ): Promise<CreatedActivePolicyVersion> {
+      const prisma = await load();
+      const created = await prisma.$transaction(async (transaction) => {
+        await transaction.policyVersion.updateMany({
+          where: { policyId: input.policyId, status: "active" },
+          data: { status: "archived" },
+        });
+        const version = await transaction.policyVersion.create({
+          data: {
+            id: input.id,
+            policyId: input.policyId,
+            version: input.version,
+            name: input.name,
+            description: input.description,
+            config: input.config as Prisma.InputJsonValue,
+            configHash: input.configHash,
+            status: "active",
+            metrics: input.metrics as Prisma.InputJsonValue,
+          },
+        });
+        const policy = await transaction.policy.update({
+          where: { id: input.policyId },
+          data: { activeVersionId: input.id },
+          include: POLICY_INCLUDE,
+        });
+        return { version, policy };
+      });
+      return { version: asVersion(created.version), policy: asPolicy(created.policy) };
     },
 
     async activateVersion(policyId: string, versionId: string): Promise<PolicyRecord> {

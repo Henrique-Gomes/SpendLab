@@ -84,7 +84,8 @@ describe("policy version editor page", () => {
     expect(html).toContain('value="Tighter cap"');
     expect(html).toContain('aria-label="Version description"');
     expect(html).toContain("Lowered the per-transaction cap.");
-    expect(html).toContain("Save as new version");
+    expect(html).toContain("Save as new draft");
+    expect(html).toContain("Save and Activate");
   });
 
   it("shows the stable policy name as read-only context", async () => {

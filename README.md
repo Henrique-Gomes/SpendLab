@@ -128,7 +128,7 @@ npm run clickhouse:bootstrap   # safe to run any number of times
 4. Optimizer: select knobs, pick the target and the bad-approval measure, set the caps, run the search, inspect the target cut, the diff, and the flips.
 5. Accept the candidate as a draft from the optimizer.
 6. Re-run the simulator with the draft against v1.
-7. Activate the draft; the dashboard and simulator default to it.
+7. Activate the draft — or save and activate from the version editor in one confirmed step; the dashboard and simulator default to the new active version.
 8. Reset: counts, analytics rows, the fingerprint, and the active `pv_baseline` policy return to the seeded baseline after a drain.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run — target manual approvals, measure rate — reaches 20.4% review with lower bad approvals and an unchanged deny rate.
@@ -176,7 +176,7 @@ No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt 
 
 ## API
 
-The paths and payloads of the pre-split API are unchanged except for version metadata: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, and the policy-level rename (`PATCH /api/policies/:id`) was removed. Simopt serves the API behind the Next rewrites.
+The paths and payloads of the pre-split API are unchanged except for version metadata: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, the policy-level rename (`PATCH /api/policies/:id`) was removed, and `POST /api/policies/:id/versions/activate` is the editor's Save and Activate action — the same payload with a different control transaction; the draft path and existing-draft activation are unchanged. Simopt serves the API behind the Next rewrites.
 
 | Endpoint | Owner | Purpose |
 | --- | --- | --- |
@@ -189,7 +189,8 @@ The paths and payloads of the pre-split API are unchanged except for version met
 | `POST /api/data/reset` | simopt | Orchestrated sandbox reset across services |
 | `GET /api/policies`, `/api/policies/:id` | simopt | Policy versions |
 | `POST /api/policies/:id/versions` | simopt | Save a named draft version `{ config, name, description? }` (policy editor or optimizer accept) |
-| `POST /api/policies/:id/activate` | simopt | Activate a draft; archives the previous active |
+| `POST /api/policies/:id/versions/activate` | simopt | Save and Activate: the same payload, creating one version already active, archiving the previous active, and moving the pointer in one transaction |
+| `POST /api/policies/:id/activate` | simopt | Activate an existing draft; archives the previous active |
 | `GET /api/policies/:id/compare?from=&to=` | simopt | Structural diff |
 | `POST /api/simulate` | simopt | Full replay; metrics + compact decisions + flips |
 | `GET /api/evaluate` | simopt | One stored transaction's full check list |

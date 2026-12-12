@@ -38,13 +38,14 @@ function makeRecord(overrides: Partial<PolicyRecord> = {}): PolicyRecord {
 
 interface ControlCalls {
   created: unknown[];
+  createdActive: unknown[];
   activated: { policyId: string; versionId: string }[];
 }
 
 function makeControl(
   overrides: Partial<ControlStore> = {},
 ): { control: ControlStore; calls: ControlCalls } {
-  const calls: ControlCalls = { created: [], activated: [] };
+  const calls: ControlCalls = { created: [], createdActive: [], activated: [] };
   const record = makeRecord();
   const control: ControlStore = {
     configured: true,
@@ -84,6 +85,27 @@ function makeControl(
         configHash: input.configHash,
         metrics: input.metrics,
       });
+    },
+    async createActivePolicyVersion(input) {
+      calls.createdActive.push(input);
+      const version = makePolicyVersion({
+        id: input.id,
+        version: input.version,
+        status: "active",
+        name: input.name,
+        description: input.description,
+        config: input.config,
+        configHash: input.configHash,
+        metrics: input.metrics,
+      });
+      return {
+        version,
+        policy: makeRecord({
+          activeVersionId: version.id,
+          activeVersion: version,
+          versions: [version, ...record.versions],
+        }),
+      };
     },
     async activateVersion(policyId, versionId) {
       calls.activated.push({ policyId, versionId });
@@ -286,6 +308,171 @@ describe("createPolicyVersion", () => {
       }),
     ).rejects.toBeInstanceOf(Error);
     expect(calls.created).toHaveLength(0);
+  });
+});
+
+describe("createActiveVersion (Save and Activate)", () => {
+  it("creates one version already active, with the same metadata, hash, and metrics", async () => {
+    const { control, calls } = makeControl();
+    let sequence = 0;
+    const service = createPolicyService({
+      control,
+      analytics: makeAnalytics(),
+      newVersionId: () => `pv_active_${++sequence}`,
+    });
+
+    const created = await service.createActiveVersion({
+      policyId: "pol_corp_spend",
+      config: defaultPolicyConfig,
+      name: "  Live cap  ",
+      description: "  Applied to the live policy.  ",
+    });
+
+    expect(created.version).toMatchObject({
+      id: "pv_active_1",
+      policyId: "pol_corp_spend",
+      version: 2,
+      status: "active",
+      name: "Live cap",
+      description: "Applied to the live policy.",
+      configHash: hashConfig(defaultPolicyConfig),
+    });
+    expect(created.version.metrics).toMatchObject({
+      total: 2,
+      allow: 2,
+      badApprovals: 1,
+      labeled: 2,
+      unknown: 0,
+    });
+    // The policy points at the new version; the previous active is still in the
+    // history with its own data.
+    expect(created.policy.activeVersionId).toBe("pv_active_1");
+    expect(created.policy.activeVersion?.id).toBe("pv_active_1");
+    expect(created.policy.versions.map((version) => version.id)).toContain("pv_baseline");
+
+    // No draft path ran, and the insert carries no status: the store writes
+    // `active` itself.
+    expect(calls.created).toHaveLength(0);
+    expect(calls.createdActive).toHaveLength(1);
+    const inserted = calls.createdActive[0] as Record<string, unknown>;
+    expect(inserted).toMatchObject({
+      id: "pv_active_1",
+      policyId: "pol_corp_spend",
+      version: 2,
+      name: "Live cap",
+      description: "Applied to the live policy.",
+      configHash: hashConfig(defaultPolicyConfig),
+    });
+    expect(inserted).not.toHaveProperty("status");
+  });
+
+  it("stores an omitted description as null", async () => {
+    const { control, calls } = makeControl();
+    const service = createPolicyService({
+      control,
+      analytics: makeAnalytics(),
+      newVersionId: () => "pv_live",
+    });
+
+    const created = await service.createActiveVersion({
+      policyId: "pol_corp_spend",
+      config: defaultPolicyConfig,
+      name: "Live",
+    });
+
+    expect(created.version.description).toBeNull();
+    expect((calls.createdActive[0] as { description: string | null }).description).toBeNull();
+  });
+
+  it("rejects invalid version metadata before reading the store or analytics", async () => {
+    const { control, calls } = makeControl();
+    let reads = 0;
+    const service = createPolicyService({
+      control,
+      analytics: makeAnalytics({
+        async loadFeatureRows() {
+          reads += 1;
+          return { meta: makeFeatureMeta(), rows: [] };
+        },
+      }),
+    });
+
+    await expect(
+      service.createActiveVersion({
+        policyId: "pol_corp_spend",
+        config: defaultPolicyConfig,
+        name: "   ",
+      }),
+    ).rejects.toThrow("INVALID_VERSION_NAME");
+    await expect(
+      service.createActiveVersion({
+        policyId: "pol_corp_spend",
+        config: defaultPolicyConfig,
+        name: "Live",
+        description: "d".repeat(501),
+      }),
+    ).rejects.toThrow("INVALID_VERSION_DESCRIPTION");
+
+    expect(calls.created).toHaveLength(0);
+    expect(calls.createdActive).toHaveLength(0);
+    expect(reads).toBe(0);
+  });
+
+  it("rejects an unknown policy without creating anything", async () => {
+    const { control, calls } = makeControl({
+      async getPolicyRef() {
+        return null;
+      },
+    });
+    const service = createPolicyService({ control, analytics: makeAnalytics() });
+
+    await expect(
+      service.createActiveVersion({
+        policyId: "pol_missing",
+        config: defaultPolicyConfig,
+        name: "Live",
+      }),
+    ).rejects.toThrow("POLICY_NOT_FOUND");
+    expect(calls.createdActive).toHaveLength(0);
+    expect(calls.activated).toHaveLength(0);
+  });
+
+  it("propagates a store failure without falling back to a draft or activation", async () => {
+    const { control, calls } = makeControl({
+      async createActivePolicyVersion() {
+        throw new Error("transaction failed");
+      },
+    });
+    const service = createPolicyService({ control, analytics: makeAnalytics() });
+
+    await expect(
+      service.createActiveVersion({
+        policyId: "pol_corp_spend",
+        config: defaultPolicyConfig,
+        name: "Live",
+      }),
+    ).rejects.toThrow("transaction failed");
+    expect(calls.created).toHaveLength(0);
+    expect(calls.activated).toHaveLength(0);
+  });
+
+  it("keeps the draft path a draft: createVersion never goes through the active transaction", async () => {
+    const { control, calls } = makeControl();
+    const service = createPolicyService({
+      control,
+      analytics: makeAnalytics(),
+      newVersionId: () => "pv_draft_only",
+    });
+
+    const version = await service.createVersion({
+      policyId: "pol_corp_spend",
+      config: defaultPolicyConfig,
+      name: "Draft only",
+    });
+
+    expect(version.status).toBe("draft");
+    expect(calls.created).toHaveLength(1);
+    expect(calls.createdActive).toHaveLength(0);
   });
 });
 

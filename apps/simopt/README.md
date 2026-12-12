@@ -150,9 +150,13 @@ keeps "at most one active version per policy" true: activation sets the pointer,
 flips the draft to `active`, and archives the previous active in one
 transaction, so the pointer and the one `active` row cannot disagree. New
 versions are drafts, archived versions are terminal, and activating the already
-active version changes nothing. The columns were carried over from the pre-split
-`prisma/schema.prisma` unchanged so the policy handlers ported in task 4.7 keep
-the same contract.
+active version changes nothing. Save and Activate
+(`POST /api/policies/:id/versions/activate`) uses the same invariant in a single
+transaction: it archives the current active, inserts the new version already
+`active`, and points the policy at it, so the editor's combined action never
+creates a draft and never leaves a partial write. The columns were carried over
+from the pre-split `prisma/schema.prisma` unchanged so the policy handlers ported
+in task 4.7 keep the same contract.
 
 The control store holds no transactions, master data, feature rows, dataset
 metadata, decisions, approval requests, or outcome events: those belong to
@@ -655,13 +659,29 @@ The detail route is `200 { policy }` or `404 POLICY_NOT_FOUND`. Both answer
 Body `{ "config": <policy config>, "name": string, "description"?: string }`.
 The configuration is the fixed `@spendlab/domain/policy` schema; the version name
 is required (trimmed, 1–80 characters) and the optional description is trimmed
-and limited to 500 characters (an empty one is stored as `null`). An invalid body
-is `400 INVALID_PAYLOAD` with the Zod issues in `details`, and an unknown policy
-is `404 POLICY_NOT_FOUND`. The route computes the full-dataset metrics from the
-analytics rows, creates one immutable draft with the next version number, the
-version metadata, the SHA-256 config hash, and returns `201 { version }`. Saving
-never touches an existing version, never activates the draft, and never writes
-the stable policy name. The config hash excludes the version metadata.
+and limited to 500 characters (an empty one, an explicit `null`, and an omitted
+field are all stored as `null`). An invalid body is `400 INVALID_PAYLOAD` with the
+Zod issues in `details`, and an unknown policy is `404 POLICY_NOT_FOUND`. The route
+computes the full-dataset metrics from the analytics rows, creates one immutable
+draft with the next version number, the version metadata, the SHA-256 config hash,
+and returns `201 { version }`. Saving never touches an existing version, never
+activates the draft, and never writes the stable policy name. The config hash
+excludes the version metadata.
+
+### `POST /api/policies/:id/versions/activate`
+
+Body: exactly the same `{ "config": ..., "name": string, "description"?: string }`
+as the draft route, with the same validation, metrics, and error mapping
+(`400 INVALID_PAYLOAD`, `404 POLICY_NOT_FOUND`, `503 STORE_UNAVAILABLE` when
+`CONTROL_DATABASE_URL` or `CLICKHOUSE_URL` is unset). This is the fixed-form
+editor's **Save and Activate** action (`save-and-activate-version`). It answers
+`201 { version, policy }` and, in one `db-control` transaction, archives the
+current active version, inserts the new version already `active`, and moves
+`Policy.activeVersionId` to it. The metrics are computed before the transaction;
+there is no intermediate draft, no existing version is modified, and a failure
+(`500 VERSION_ACTIVATE_FAILED`) leaves no version and no pointer change. The draft
+route and `POST /api/policies/:id/activate` are unchanged, and the optimizer accept
+still creates a draft that never activates on its own.
 
 ### `POST /api/policies/:id/activate`
 

@@ -92,6 +92,9 @@ function makeControl(options: { created?: boolean; error?: Error } = {}): FakeCo
     async createPolicyVersion() {
       return version;
     },
+    async createActivePolicyVersion() {
+      return { version, policy: record };
+    },
     async activateVersion() {
       return record;
     },

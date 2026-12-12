@@ -76,6 +76,9 @@ export const POLICY_READ_FAILED = "POLICY_READ_FAILED";
 /** Saving a draft failed: 500. */
 export const VERSION_CREATE_FAILED = "VERSION_CREATE_FAILED";
 
+/** Saving and activating a version failed: 500. */
+export const VERSION_ACTIVATE_FAILED = "VERSION_ACTIVATE_FAILED";
+
 /** Activation failed: 500. */
 export const ACTIVATION_FAILED = "ACTIVATION_FAILED";
 

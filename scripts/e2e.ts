@@ -32,6 +32,9 @@
  *   POST   /api/policies/:id/versions           a named editor version; assert its metadata
  *   PATCH  /api/policies/:id                    404: the policy-level rename is gone
  *   POST   /api/policies/:id/activate           activate the named version; policy name unchanged
+ *   POST   /api/policies/:id/versions/activate  Save and Activate: one new active version, previous archived
+ *   GET    /api/policies, /api/data/summary     the dashboard/simulator default to the new active version
+ *   POST   /api/policies/:id/versions           the draft path after Save and Activate still does not activate
  *   POST   /api/data/reset                      back to the seeded baseline metadata
  *   GET    /api/policies, /api/health           the baseline is active again
  *   POST   /api/simulate                        the restored baseline is the seeded one
@@ -85,6 +88,10 @@ const OPTIMIZER_VERSION_NAME = "Optimizer candidate";
 const OPTIMIZER_VERSION_DESCRIPTION = "Accepted optimizer candidate";
 const EDITOR_VERSION_NAME = "Named editor draft";
 const EDITOR_VERSION_DESCRIPTION = "A version created through the editor API.";
+/** The Save and Activate step (`save-and-activate-version`). */
+const SAVE_ACTIVATE_VERSION_NAME = "Save and activate";
+const SAVE_ACTIVATE_VERSION_DESCRIPTION = "Applied to the live policy in one step.";
+const POST_ACTIVATE_DRAFT_NAME = "Draft after save and activate";
 
 /** The documented baseline numbers (57.9% review, 11.8% bad, 6.1% deny, $212,072). */
 const BASELINE_REVIEW_RATE = 0.579;
@@ -102,11 +109,13 @@ type ErrorBody = { error?: { code?: string; message?: string } };
 interface RequestOptions extends Omit<RequestInit, "signal"> {
   /** Abort the request after this many milliseconds. */
   timeoutMs?: number;
+  /** Assert the success status (201 for a create, 200 for a read). */
+  expectStatus?: number;
 }
 
 /** One JSON request through the web proxy; throws with the service envelope on failure. */
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { timeoutMs = REQUEST_TIMEOUT_MS, ...init } = options;
+  const { timeoutMs = REQUEST_TIMEOUT_MS, expectStatus, ...init } = options;
   const response = await fetch(`${base}${path}`, {
     ...init,
     headers: { "content-type": "application/json", ...(init.headers ?? {}) },
@@ -125,6 +134,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     throw new Error(
       `${path} -> ${response.status} ${payload?.error?.code ?? ""} ${payload?.error?.message ?? ""}`.trim(),
     );
+  }
+  if (expectStatus !== undefined && response.status !== expectStatus) {
+    throw new Error(`${path} -> ${response.status}, expected ${expectStatus}`);
   }
   if (payload === undefined) {
     throw new Error(`${path} -> ${response.status} with an empty body`);
@@ -849,7 +861,132 @@ async function main() {
     `${activatedSummary.policy?.name} · ${activatedSummary.policy?.activeVersion?.name}`,
   );
 
-  // 12. Final reset: the dataset **and** the baseline policy come back, so the
+  // 12. Save and Activate (`save-and-activate-version`): the editor's combined
+  //     action validates the same version-create payload, creates one new version
+  //     already active, archives the previous active, and moves the policy pointer
+  //     in one control transaction. The dashboard and simulator default to it.
+  const saveAndActivateConfig = optimization.candidate.config;
+  const beforeSaveAndActivate = await request<PolicyBody>(policyPath);
+  const previousActiveId = beforeSaveAndActivate.policy.activeVersionId;
+  const previousVersionCount = beforeSaveAndActivate.policy.versions.length;
+
+  // A rejected payload and an unknown policy create nothing and move no pointer.
+  const invalidSaveAndActivate = await failure(`${policyPath}/versions/activate`, {
+    method: "POST",
+    body: JSON.stringify({ config: saveAndActivateConfig, name: "   " }),
+  });
+  assert.equal(invalidSaveAndActivate.status, 400, "Save and Activate accepted an empty version name");
+  assert.equal(invalidSaveAndActivate.code, "INVALID_PAYLOAD");
+  const unknownSaveAndActivate = await failure("/api/policies/pol_missing/versions/activate", {
+    method: "POST",
+    body: JSON.stringify({ config: saveAndActivateConfig, name: SAVE_ACTIVATE_VERSION_NAME }),
+  });
+  assert.equal(unknownSaveAndActivate.status, 404);
+  assert.equal(unknownSaveAndActivate.code, "POLICY_NOT_FOUND");
+  const afterFailedSaves = await request<PolicyBody>(policyPath);
+  assert.equal(
+    afterFailedSaves.policy.activeVersionId,
+    previousActiveId,
+    "a failed Save and Activate moved the active pointer",
+  );
+  assert.equal(
+    afterFailedSaves.policy.versions.length,
+    previousVersionCount,
+    "a failed Save and Activate created a version",
+  );
+  log(
+    "Save and Activate failures",
+    "400 INVALID_PAYLOAD, 404 POLICY_NOT_FOUND · no version, no pointer change",
+  );
+
+  const live = await request<{ version: VersionRow; policy: PolicyRow }>(
+    `${policyPath}/versions/activate`,
+    {
+      method: "POST",
+      expectStatus: 201,
+      body: JSON.stringify({
+        config: saveAndActivateConfig,
+        name: `  ${SAVE_ACTIVATE_VERSION_NAME}  `,
+        description: SAVE_ACTIVATE_VERSION_DESCRIPTION,
+      }),
+    },
+  );
+  assert.equal(live.version.status, "active", "Save and Activate did not create an active version");
+  assert.equal(live.version.version, editorDraft.version.version + 1);
+  assert.equal(live.version.name, SAVE_ACTIVATE_VERSION_NAME, "the new version name was not trimmed/stored");
+  assert.equal(live.version.description, SAVE_ACTIVATE_VERSION_DESCRIPTION);
+  assert.equal(live.policy.activeVersionId, live.version.id, "the policy pointer is not the new version");
+  assert.equal(live.policy.name, BASELINE_POLICY_NAME, "Save and Activate changed the stable policy name");
+  // Exactly one active version, and the previous active is archived in the same write.
+  assert.deepEqual(
+    live.policy.versions.filter((version) => version.status === "active").map((version) => version.id),
+    [live.version.id],
+    "Save and Activate did not leave exactly one active version",
+  );
+  assert.equal(
+    live.policy.versions.find((version) => version.id === editorDraft.version.id)?.status,
+    "archived",
+    "Save and Activate did not archive the previous active version",
+  );
+  // One new version and nothing else: no intermediate draft, no rewritten version.
+  assert.equal(live.policy.versions.length, previousVersionCount + 1, "Save and Activate wrote more than one version");
+  const untouchedPrevious = live.policy.versions.find((version) => version.id === editorDraft.version.id);
+  assert.equal(untouchedPrevious?.name, EDITOR_VERSION_NAME, "Save and Activate rewrote the previous version");
+  assert.equal(
+    untouchedPrevious?.description,
+    EDITOR_VERSION_DESCRIPTION,
+    "Save and Activate rewrote the previous version description",
+  );
+  assert.equal(
+    untouchedPrevious?.configHash,
+    editorDraft.version.configHash,
+    "Save and Activate rewrote the previous version configuration",
+  );
+  log(
+    `saved and activated v${live.version.version}`,
+    `${live.version.name} · previous active archived · policy name unchanged`,
+  );
+
+  // The dashboard (summary) and the simulator (the active pointer of the policy
+  // list, which is how the simulator picks its default) follow the new version.
+  const liveSummary = await request<SummaryBody>("/api/data/summary");
+  assert.equal(liveSummary.policy?.name, BASELINE_POLICY_NAME);
+  assert.equal(liveSummary.policy?.activeVersion?.id, live.version.id, "the dashboard is not on the new active version");
+  assert.equal(liveSummary.policy?.activeVersion?.name, SAVE_ACTIVATE_VERSION_NAME);
+  assert.equal(liveSummary.policy?.activeVersion?.description, SAVE_ACTIVATE_VERSION_DESCRIPTION);
+  const liveListed = await request<PoliciesBody>("/api/policies");
+  const liveListedPolicy = liveListed.policies.find((policy) => policy.id === BASELINE_POLICY_ID);
+  assert.equal(
+    liveListedPolicy?.activeVersionId,
+    live.version.id,
+    "the simulator default is not the new active version",
+  );
+  log(
+    "dashboard and simulator default",
+    `${liveSummary.policy?.activeVersion?.id} · ${liveListedPolicy?.activeVersionId}`,
+  );
+
+  // The draft path is unchanged: a version saved after Save and Activate is a
+  // draft and does not move the pointer.
+  const postActivateDraft = await request<{ version: VersionRow }>(`${policyPath}/versions`, {
+    method: "POST",
+    expectStatus: 201,
+    body: JSON.stringify({ config: saveAndActivateConfig, name: POST_ACTIVATE_DRAFT_NAME }),
+  });
+  assert.equal(postActivateDraft.version.status, "draft", "the draft path created an active version");
+  const afterDraft = await request<PolicyBody>(policyPath);
+  assert.equal(
+    afterDraft.policy.activeVersionId,
+    live.version.id,
+    "saving a draft activated it after Save and Activate",
+  );
+  assert.equal(
+    afterDraft.policy.versions.find((version) => version.id === postActivateDraft.version.id)?.status,
+    "draft",
+  );
+  log("draft path after Save and Activate", `${postActivateDraft.version.id} stays a draft`);
+
+  // 13. Final reset: the dataset **and** the baseline policy come back, so the
   //     activated versions must be gone, `pv_baseline` active, the stable policy
   //     name unchanged, and the baseline version metadata restored.
   await reset("final");
