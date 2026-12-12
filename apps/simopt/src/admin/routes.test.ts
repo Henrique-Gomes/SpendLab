@@ -39,7 +39,14 @@ const DRAIN: DrainSummary = {
 
 const RESET: ResetSummary = {
   ok: true,
-  cleared: { purgedEvents: 30_010, featureRows: 30_010, processedEvents: 30_010, drafts: 2 },
+  cleared: {
+    purgedEvents: 30_010,
+    featureRows: 30_010,
+    processedEvents: 30_010,
+    drafts: 2,
+    versions: 3,
+    baselineRestored: true,
+  },
   ledger: {
     dataset: {
       seed: 1337,

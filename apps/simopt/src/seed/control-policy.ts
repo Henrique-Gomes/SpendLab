@@ -44,23 +44,30 @@ import { evaluatePolicy, type PolicyContext } from "@spendlab/domain/evaluator";
 import { computeMetrics, type Metrics } from "@spendlab/domain/metrics";
 import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import { hashConfig } from "@spendlab/domain/hash";
+import {
+  BASELINE_POLICY_DESCRIPTION,
+  BASELINE_POLICY_ID,
+  BASELINE_POLICY_NAME,
+  BASELINE_VERSION_ID,
+  BASELINE_VERSION_NOTE,
+  BASELINE_VERSION_NUMBER,
+} from "../policies/baseline.js";
 import type { ControlStore } from "../policies/store.js";
 import { loadLabeledRows } from "../sim/labels.js";
 import type { AnalyticsReader } from "../sim/types.js";
 import { toScoredRow } from "../sim/view.js";
 
-/** The pre-split policy identity; the dashboard and e2e resolve it by id. */
-export const BASELINE_POLICY_ID = "pol_corp_spend";
-/** The documented policy name. */
-export const BASELINE_POLICY_NAME = "Corporate spend policy";
-/** The documented policy description. */
-export const BASELINE_POLICY_DESCRIPTION = "Baseline policy for corporate spend.";
-/** The pre-split baseline version id. */
-export const BASELINE_VERSION_ID = "pv_baseline";
-/** The baseline is version 1, as it was in the pre-split seed. */
-export const BASELINE_VERSION_NUMBER = 1;
-/** The note the pre-split seed stored on the baseline version. */
-export const BASELINE_VERSION_NOTE = "Seeded baseline";
+// The identity lives in `src/policies/baseline.ts` because the control reset
+// (`src/admin/control.ts`) restores it without loading the seed; re-exported
+// here so the seed stays the single documented reference for callers/tests.
+export {
+  BASELINE_POLICY_DESCRIPTION,
+  BASELINE_POLICY_ID,
+  BASELINE_POLICY_NAME,
+  BASELINE_VERSION_ID,
+  BASELINE_VERSION_NOTE,
+  BASELINE_VERSION_NUMBER,
+} from "../policies/baseline.js";
 
 /** What the seed wrote, or verified, for one run. */
 export interface BaselinePolicySeedSummary {

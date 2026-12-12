@@ -70,24 +70,35 @@ Next.js 16.5 App Router · React 19 · TypeScript strict · Fastify · Prisma 6 
 
 ## Status
 
-The split is being implemented in phases from `openspec/changes/split-ledger-and-simopt/tasks.md`. Until the workspace phase lands, the code still lives in `src/` and `prisma/` at the repo root and the root scripts are the single-package ones. Do not add new code to the pre-split layout or reintroduce Prisma in the web app; move existing code as the phases direct.
+The split is implemented in phases from `openspec/changes/split-ledger-and-simopt/tasks.md`; phases 1–6 and task 7.1 are done, and tasks 7.2–7.4 (seed parity and demo numbers, determinism and loss, final validation) remain before the change is archived. The code lives in the workspaces: `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the three Prisma chains under `prisma/`. There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
 
 ## Commands
 
-Current single-package commands:
+Run everything from the repository root. Root scripts cover every workspace; the `db:*` commands delegate to the workspace that owns the store.
 
 ```bash
-npm run dev
-npm run verify       # lint + unit tests + build
-npm run e2e          # requires a running app; resets the DB
-npm run db:migrate
-npm run db:seed
+npm run dev                      # web UI dev server (:3000)
+npm run start                    # web UI production server (:3000)
+npm run dev:ledger               # ledger dev server (:4010)
+npm run start:ledger             # ledger production server (:4010)
+npm run dev:simopt               # simulator/optimizer dev server (:4020)
+npm run start:simopt             # simulator/optimizer production server (:4020)
+npm run build                    # production build: web + ledger + simopt
+npm run lint                     # ESLint across every workspace and script
+npm run typecheck                # tsc across every workspace
+npm run test                     # Vitest across every workspace
+npm run verify                   # lint + tests + production build
+npm run e2e                      # golden path against the running stack (BASE_URL, default :3000)
+npm run db:generate              # ledger, control, and analytics Prisma clients
+npm run db:migrate               # the three migration chains, in that order
+npm run db:seed                  # ledger seed (alias of db:seed:ledger)
+npm run db:seed:simopt           # baseline policy; after db:seed:ledger and a drain
 openspec list --specs
 openspec validate --all
 docker compose up --build
 ```
 
-Workspace commands (per-workspace scripts, per-service migrate and seed, and the four-database compose) land in phases 2 and 6. Do not claim them before the workspace exists.
+Per-store: `db:{generate,migrate}:{ledger,control,analytics}` and `db:seed:ledger`. Init order is fixed: migrate the three chains → `db:seed:ledger` → drain (`POST /admin/drain`) → `db:seed:simopt`; the one-shot `init` service runs exactly that. Reset (`POST /api/data/reset`) reseeds the ledger, drains synchronously, and restores the seeded baseline policy (`pv_baseline`), so drafts and activations are lost.
 
 ## Map
 
@@ -101,7 +112,11 @@ Workspace commands (per-workspace scripts, per-service migrate and seed, and the
 | `prisma/ledger` | Ledger schema and migration chain |
 | `prisma/control` | Control schema and migration chain |
 | `prisma/analytics` | Analytics schema and migration chain |
-| `scripts/e2e.ts` | Golden path with orchestrated reset and deterministic drain |
+| `scripts/e2e.ts` | Golden path against the composed stack: health via the proxy, orchestrated reset with its drain, baseline/draft replays, optimizer, activation, final baseline reset |
+| `scripts/docker-init.sh` | One-shot Compose init: three migrations → ledger seed → drain → baseline policy |
+| `docker-compose.yml` | Eight services: four stores, ledger, simopt, one-shot init, web |
+| `Dockerfile` | Four final targets (`web`, `ledger`, `simopt`, `init`) over one shared build |
+| `.env.example` | Local store URLs, service URLs/ports, and the seed/drain order (development defaults, no secrets) |
 | `openspec/specs/` | Current behavior contract, one spec per capability |
 | `openspec/changes/` | Planned changes and archived baselines |
 | `docs/` | Demo, decisions, backlog, historical research |
@@ -134,8 +149,9 @@ Workspace commands (per-workspace scripts, per-service migrate and seed, and the
 
 ## Local notes
 
-- Target compose (phase 6): `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, and `web` 3000; ledger and simopt are internal services reached through Next rewrites and publish no host ports. `docker compose up --build` runs all eight services, including the one-shot `init`.
-- Target Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`) from one shared build stage. The web target uses `apps/web/.next/standalone/apps/web/server.js`; ledger and simopt ship `dist/server.js` plus their generated Prisma clients; init carries the migrations, seeds, `tsx`, and `curl`.
-- Reset is orchestrated across ledger and simopt: purge the queue, truncate analytics and control-store drafts, truncate and reseed the ledger, republish, and drain. Drafts and activation are lost.
+- Compose: `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, and `web` 3000; ledger and simopt are internal services reached through Next rewrites and publish no host ports. `docker compose up --build` runs all eight services, including the one-shot `init` (~3–4 min on a clean volume).
+- Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`) from one shared build stage. The web target uses `apps/web/.next/standalone/apps/web/server.js`; ledger and simopt ship `dist/server.js` plus their generated Prisma clients; init carries the migrations, seeds, `tsx`, and `curl`.
+- Reset is orchestrated across ledger and simopt: purge the queue, truncate analytics, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain synchronously (~2 min for 30k rows). Drafts and activations are lost; the seeded dataset and baseline policy come back.
+- Local values live in `.env.example` (development defaults; loaded with `set -a; . ./.env.example; set +a`). Compose supplies its own values and never reads the file.
 - The old async scaffold was deleted. Do not reintroduce `Run`, `RunDecision`, snapshots, or a worker for simulation and optimization.
 - This machine's npm config omits dev dependencies; use `npm install --include=dev`.

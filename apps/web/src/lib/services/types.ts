@@ -298,6 +298,10 @@ export interface ResetSummary {
     processedEvents: number;
     /** Draft `PolicyVersion` rows removed. */
     drafts: number;
+    /** Versions removed from the baseline policy: every version except `pv_baseline`. */
+    versions: number;
+    /** True when the seeded baseline (`pv_baseline` + the policy pointer) is active again. */
+    baselineRestored: boolean;
   };
   /** The ledger's own reset: seed identity, counts, and events republished. */
   ledger: {

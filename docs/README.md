@@ -32,9 +32,36 @@ dead-letter queue, or backoff; loss is accepted and visible as lag, and the cons
 The analytics store is Postgres in this change; ClickHouse is the separate follow-up
 `adopt-clickhouse-analytics`.
 
-Status: phase 1 of the split updates only the contract and these docs. The workspace, services,
-schemas, and eight-service compose are pending; the commands in `README.md` remain the current
-single-package commands, and the command check is pending the workspace phase.
+Status: the split is implemented through phase 6 and task 7.1 — the workspaces, the three
+deployables, the four stores, the multi-target Dockerfile, the eight-service Compose stack, and the
+golden path in `scripts/e2e.ts`. Tasks 7.2–7.4 (seed parity and demo numbers, determinism and loss,
+final validation) remain before the change is archived, so
+`openspec/changes/split-ledger-and-simopt/` is still the authority for this topology.
+
+## Commands
+
+Every command runs from the repository root; root scripts cover all workspaces.
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` / `npm run start` | web UI (host port `3000`) |
+| `npm run dev:ledger` / `npm run start:ledger` | ledger service (internal `4010`) |
+| `npm run dev:simopt` / `npm run start:simopt` | simulator/optimizer service (internal `4020`) |
+| `npm run build` | production build: web + ledger + simopt |
+| `npm run lint` / `npm run typecheck` / `npm run test` | every workspace |
+| `npm run verify` | lint + tests + production build |
+| `npm run e2e` | golden path against the running stack (`BASE_URL`, default `http://localhost:3000`) |
+| `npm run db:generate` / `npm run db:migrate` | the ledger, control, and analytics Prisma chains, in that order |
+| `npm run db:seed:ledger` | deterministic 30,010-row seed through the ledger ingest path (`db:seed` is an alias) |
+| `npm run db:seed:simopt` | baseline policy, after the ledger seed and a drain |
+| `docker compose up --build` | four stores, one-shot `init`, ledger, simopt, web |
+
+Per-store commands are `db:generate:{ledger,control,analytics}` and
+`db:migrate:{ledger,control,analytics}`. Init order is fixed: migrate the three chains, seed the
+ledger, drain (`POST /admin/drain`), then seed the baseline policy; the one-shot `init` service runs
+exactly that. Reset (`POST /api/data/reset`) reseeds the ledger, drains synchronously, and restores
+the seeded baseline policy. Local values live in `.env.example`: development defaults only, as
+`KEY=value` lines to export (`set -a; . ./.env.example; set +a`), never real credentials.
 
 ## OpenSpec commands
 

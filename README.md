@@ -2,11 +2,11 @@
 
 Corporate spending policy manager: versioned policies, a deterministic simulator, and a guarded optimizer over seeded transaction history.
 
-Target topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over four Postgres stores. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
+Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over four Postgres stores. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
 
-> **Status.** This topology is the target of the active `split-ledger-and-simopt` change. The workspace, services, schemas, multi-target Dockerfile, and eight-service Compose stack exist (phase 6); `scripts/e2e.ts` still describes the pre-split golden path (phase 7.1). `apps/web` is UI-only as of task 5.4: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites. Task 1.4's check that every documented command matches `package.json` is pending.
+> **Status.** The split is implemented through phase 6 and task 7.1: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), four Postgres stores, the multi-target Dockerfile, and the eight-service Compose stack exist, and `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy, the orchestrated reset with its synchronous drain, the baseline replay, the default optimizer, accept/compare/draft replay, the activation contract, and a final reset that restores the seeded baseline policy. Remaining in the change: the seed-parity and demo-number audit (7.2), the determinism and loss audit (7.3), and the final validate/lint/test/build run before archiving (7.4). `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
 
-## Topology (target)
+## Topology
 
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
@@ -22,18 +22,16 @@ Packages and schemas:
 - `packages/domain` and `packages/optimizer` receive the pure code unchanged; npm workspaces connect the packages to the apps.
 - `prisma/ledger`, `prisma/control`, and `prisma/analytics` hold the three schemas and migration chains. `db-queue` is managed by pg-boss, not Prisma.
 
-## Ingestion (target)
+## Ingestion
 
 - The ledger commits a transaction batch, then publishes one `TransactionCreated` v1 event per transaction to `db-queue`. A publish failure does not roll back the commit or fail the request.
 - There is no outbox, relay, automatic retry, dead-letter queue, or backoff. Loss is accepted and leaves a permanent gap until a reset.
 - The simopt consumer processes ordered micro-batches and upserts one `PolicyFeatureRow` per `transactionId`, so duplicate deliveries leave one row. Unknown schema versions and invalid payloads are dropped without failing the process.
 - Simopt reports the last processed event time, processed count, feature-row count, and lag against the ledger totals in health and data-summary responses. Lag is zero once the pipeline is caught up.
 - `POST /admin/drain` processes everything currently queued and returns the processed count: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
-- Reset is orchestrated across the two services: purge queued events, truncate the analytics rows and control-store drafts, truncate and reseed the ledger, republish, and drain.
+- Reset is orchestrated across the two services: purge queued events, truncate the analytics rows, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain.
 
 ## Run
-
-> The commands below match the root and workspace `package.json`; the task 1.4 command check and the deployment-doc pass (task 6.3, including the four URLs in `.env.example`) are still pending.
 
 Docker (four stores, one-shot migrations + seed + drain + baseline, then the three deployables):
 
@@ -44,35 +42,49 @@ docker compose up --build
 
 Compose runs `db-ledger` (host 5433), `db-queue` (5434), `db-control` (5435), `db-analytics` (5436),
 `init`, `ledger`, `simopt` (neither service publishes a host port; both are reached through web's
-rewrites only), and `web` (3000). `init` applies the three migration chains, seeds the ledger through its
-ingest path, waits for simopt's health, drains the queue to zero lag, and seeds the baseline policy;
-`web` starts only after `init` exits 0 and both services are healthy. The web image bakes
-`SIMOPT_URL=http://simopt:4020` and `LEDGER_URL=http://ledger:4010` into the Next rewrites at build time
-(Compose passes both as build args) and sets the same values as runtime env for the server components.
+rewrites only), and `web` (3000). `init` applies the three migration chains, seeds the ledger through
+its ingest path, waits for simopt's health, drains the queue to zero lag, and seeds the baseline
+policy; `web` starts only after `init` exits 0 and both services are healthy. A clean init takes
+about three to four minutes; `docker compose logs -f init` follows it. The web image bakes
+`SIMOPT_URL=http://simopt:4020` and `LEDGER_URL=http://ledger:4010` into the Next rewrites at build
+time (Compose passes both as build args) and sets the same values as runtime env for the server
+components.
 
-Local development:
+Local development (stores in Docker, the three deployables on the host):
 
 ```bash
-cp .env.example .env
+cp .env.example .env       # reference values; the services do not read this file
+set -a; . ./.env; set +a   # export the four store URLs and both service URLs
 docker compose up -d db-ledger db-queue db-control db-analytics
 npm install --include=dev
-npm run db:generate
-npm run db:migrate
-npm run db:seed
-npm run dev
+npm run db:generate        # the ledger, control, and analytics Prisma clients
+npm run db:migrate         # the three migration chains
+npm run db:seed:ledger     # 30,010 deterministic rows, one event each
+npm run dev:ledger         # terminal 1: :4010
+npm run dev:simopt         # terminal 2: :4020
+curl -fsS -X POST http://127.0.0.1:4020/admin/drain   # drain to lag 0
+npm run db:seed:simopt     # baseline policy from the drained rows
+npm run dev                # terminal 3: web on :3000
 ```
 
-`db:migrate` applies the ledger, control, and analytics migration chains and `db:seed` loads the
-deterministic 30,010-row dataset through the ledger ingest path. The baseline policy seed is separate and
-runs **after** a drain, because it computes the baseline metrics from the drained analytics rows:
-`db:seed:ledger` → drain (`POST /admin/drain`) → `db:seed:simopt`. Until task 6.3 adds them to
-`.env.example`, export `LEDGER_DATABASE_URL`, `QUEUE_DATABASE_URL`, `CONTROL_DATABASE_URL`, and
-`ANALYTICS_DATABASE_URL` yourself. The web app owns no schema: `apps/web` has no Prisma dependency and its
-client `/api/*` calls are proxied by `next.config.ts` to simopt.
+The seed order is fixed — `db:seed:ledger` → drain (`POST /admin/drain`) → `db:seed:simopt` —
+because the baseline policy's stored metrics are computed from the drained analytics rows.
+`npm run db:seed` is the ledger step only. Root commands cover every workspace: `db:migrate` and the
+`db:*` commands delegate to the owning workspace, and `build`, `typecheck`, `lint`, `test`, and
+`verify` run across all of them. The web app owns no schema: `apps/web` has no Prisma dependency and
+its client `/api/*` calls are proxied by `next.config.ts` to simopt.
 
-Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds the current database; drafts and any activation are lost.
+Reset the sandbox from `/data` or `POST /api/data/reset`. Reset purges queued events, truncates the
+analytics rows, deletes every policy version except `pv_baseline` (restoring it as the active
+version), truncates and reseeds the ledger through the ingest path, republishes one event per
+transaction, and drains them synchronously — about two minutes for the 30,010-row seed outside
+containers and two to three minutes in the Compose stack, with no progress endpoint and no cancel. Drafts and activations are lost; the seeded dataset and the seeded
+baseline policy come back.
 
-Compose starts all eight services. One deviation from the pre-split wording: `ledger` and `simopt` must be running before `init` finishes, because `init` calls simopt's `POST /admin/drain`; both boot against the stores (answering 503 until the migrations land) and are healthy before `web` is allowed to start.
+Compose starts all eight services. One deviation from the pre-split wording: `ledger` and `simopt`
+must be running before `init` finishes, because `init` calls simopt's `POST /admin/drain`; both boot
+against the stores (answering 503 until the migrations land) and are healthy before `web` is allowed
+to start.
 
 ## Demo flow
 
@@ -82,14 +94,15 @@ Compose starts all eight services. One deviation from the pre-split wording: `le
 4. Accept the candidate as a draft from the optimizer.
 5. Re-run the simulator with the draft against v1.
 6. Activate the draft; the dashboard and simulator default to it.
-7. Reset: counts, analytics rows, and the fingerprint return to the seeded baseline after a drain.
+7. Reset: counts, analytics rows, the fingerprint, and the active `pv_baseline` policy return to the seeded baseline after a drain.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
 ## Labels and the risk score
 
-Transactions are not judged against a stored oracle. The seed writes append-only `OutcomeEvent`
-rows and labels are derived as of a label date with a 90-day maturation window:
+Transactions are not judged against a stored oracle. The deterministic ledger seed derives each
+label as of a label date with a 90-day maturation window and ships it in the `TransactionCreated`
+event; simopt stores it on the analytics feature row (the split removed the `OutcomeEvent` table):
 
 | `riskOutcome` | Meaning | `outcomeSource` |
 | --- | --- | --- |
@@ -115,20 +128,20 @@ Next.js 16.5 · React 19 · TypeScript · Fastify · Prisma 6 · Postgres 16 (fo
 
 ## Data
 
-Target store ownership:
+Store ownership:
 
 | Store | Tables | Purpose |
 | --- | --- | --- |
 | `db-ledger` | `Transaction`, `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the seed fingerprint is ledger-side |
 | `db-queue` | `pgboss` schema | `TransactionCreated` v1 events only |
-| `db-control` | `Policy`, `PolicyVersion`, `OutcomeEvent` | Immutable policy configs, one active version, optional metrics, and outcome-label records |
+| `db-control` | `Policy`, `PolicyVersion` | Immutable policy configs, one active version, and optional metrics |
 | `db-analytics` | `PolicyFeatureRow`, ingest watermark, dataset metadata | Live flat row per transaction; policy inputs + aggregates + risk-engine score |
 
-No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. `TransactionDecision` and `ApprovalRequest` remain schema-only: no service writes decision history or approval requests.
+No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. There is no decision-history or approval table: decisions are simulation response bodies, approvals are out of scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the root schema.
 
 ## API
 
-Target owners after the split; existing paths and payloads stay unchanged and are served by simopt behind the Next rewrites.
+The paths and payloads of the pre-split API are unchanged; simopt serves them behind the Next rewrites.
 
 | Endpoint | Owner | Purpose |
 | --- | --- | --- |
@@ -165,26 +178,44 @@ Label fields in responses:
 
 ## Commands
 
-Current root commands (they match the root `package.json`):
+Root commands (from the repository root; they cover every workspace):
 
 ```bash
+npm run dev             # web dev server (:3000)
+npm run build           # production build: web + ledger + simopt
+npm run start           # web production server (:3000)
+npm run dev:ledger      # ledger dev server (:4010)
+npm run build:ledger
+npm run start:ledger
+npm run dev:simopt      # simulator/optimizer dev server (:4020)
+npm run build:simopt
+npm run start:simopt
+npm run lint            # ESLint across every workspace, script, and config
+npm run typecheck       # tsc across every workspace
+npm run test            # Vitest across every workspace
 npm run verify          # lint + tests + production build
-npm run e2e             # reset → simulate → optimize → accept → compare → simulate → activate → reset
-npm run db:generate     # generate the ledger, control, and analytics Prisma clients
-npm run db:migrate      # apply the ledger, control, and analytics migration chains
-npm run db:seed         # deterministic 30,010-row seed through the ledger ingest path
-npm run db:seed:simopt  # baseline policy seed; run after the ledger seed and a drain
+npm run e2e             # golden path against the running stack (BASE_URL, default :3000)
+npm run db:generate     # ledger, control, and analytics Prisma clients
+npm run db:migrate      # the three migration chains
+npm run db:seed         # ledger seed (same as db:seed:ledger)
+npm run db:seed:simopt  # baseline policy; after db:seed:ledger and a drain
 openspec list --specs
 openspec validate --all
 ```
 
-There is no root `prisma/schema.prisma`, no root migrations, no `prisma.seed` config, and no `db:push`
-after task 5.4; each schema lives under `prisma/ledger`, `prisma/control`, and `prisma/analytics`, and the
-web app has neither a Prisma dependency nor a route handler of its own.
+Per-store commands, each delegating to the workspace that owns the store:
 
-Remaining for the split: `e2e` performs the orchestrated reset and an explicit drain before its
-assertions (phase 7). Task 1.4's command check against the workspace `package.json` files and task 6.3's
-deployment docs (`.env.example` with the four database URLs) are still pending.
+```bash
+npm run db:generate:ledger    npm run db:migrate:ledger    npm run db:seed:ledger
+npm run db:generate:control   npm run db:migrate:control
+npm run db:generate:analytics npm run db:migrate:analytics
+```
+
+Every command documented here exists in the root, `apps/*`, or `packages/*` `package.json` (task
+1.4's deferred command check). There is no root `prisma/schema.prisma`, no root migrations, no
+`prisma.seed` config, and no `db:push`: each schema lives under `prisma/ledger`, `prisma/control`,
+and `prisma/analytics`, and the web app has neither a Prisma dependency nor a route handler of its
+own.
 
 ## Docs
 

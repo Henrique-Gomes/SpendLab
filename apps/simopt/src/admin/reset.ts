@@ -16,9 +16,11 @@
  * 3. **Truncate analytics** (`db-analytics`): `PolicyFeatureRow`, `FeatureMeta`,
  *    and `IngestState`, so the dataset metadata and the watermark cannot survive a
  *    reseed they do not describe.
- * 4. **Clear control-store drafts** (`db-control`): `PolicyVersion` rows with
- *    `status = 'draft'`. The active baseline policy and version, and the archived
- *    history, are kept — see `src/admin/control.ts` for why.
+ * 4. **Restore the seeded baseline** (`db-control`): delete every non-baseline
+ *    version of the baseline policy (drafts and any version an activation
+ *    promoted), delete the remaining drafts of any other policy, re-activate
+ *    `pv_baseline`, and re-point `Policy.activeVersionId` at it. The policy row
+ *    and the baseline version are kept — see `src/admin/control.ts` for why.
  * 5. **Reset the ledger** (`POST /admin/reset` at `LEDGER_URL`): truncate,
  *    deterministic reseed through the ingest path, republish one event per
  *    transaction. Simopt never writes `db-ledger`; the ledger stays its only
@@ -59,7 +61,7 @@
 
 import type { LedgerClient, LedgerResetSummary } from "../ledger/client.js";
 import type { AnalyticsCleared, AnalyticsResetter } from "./analytics.js";
-import type { ControlDraftResetter } from "./control.js";
+import type { ControlResetter } from "./control.js";
 import type { DrainService, DrainSummary } from "./drain.js";
 import {
   pauseIngestion,
@@ -85,6 +87,16 @@ export interface ResetCleared {
   processedEvents: number;
   /** Draft `PolicyVersion` rows removed from `db-control`. */
   drafts: number;
+  /**
+   * Versions removed from the baseline policy: every version except the seeded
+   * `pv_baseline` (drafts and any version an activation promoted).
+   */
+  versions: number;
+  /**
+   * True when the seeded baseline is active again: `pv_baseline` is `active` and
+   * the policy points at it. False only when the baseline seed never ran.
+   */
+  baselineRestored: boolean;
 }
 
 /** `200` body of `POST /admin/reset` and `POST /api/data/reset`. */
@@ -122,8 +134,8 @@ export interface ResetServiceDeps {
   queue: Pick<QueuePurger, "purge">;
   /** Truncate `db-analytics` (step 3). */
   analytics: Pick<AnalyticsResetter, "truncate">;
-  /** Clear `db-control` drafts (step 4). */
-  control: Pick<ControlDraftResetter, "clearDrafts">;
+  /** Restore the seeded baseline in `db-control` (step 4). */
+  control: Pick<ControlResetter, "resetControl">;
   /** The ledger's reset over HTTP; throws when the ledger refuses or is down (step 5). */
   ledger: Pick<LedgerClient, "reset">;
   /** The synchronous drain of the republished stream (step 6). */
@@ -167,14 +179,23 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
       try {
         deps.logger?.info(
           { paused },
-          "resetting the sandbox: purge the queue, truncate analytics, clear drafts, reseed the ledger, drain",
+          "resetting the sandbox: purge the queue, truncate analytics, restore the baseline, reseed the ledger, drain",
         );
 
         const purgedEvents = await step("queue purge failed", () => deps.queue.purge());
         const analytics: AnalyticsCleared = await step("analytics truncate failed", () =>
           deps.analytics.truncate(),
         );
-        const drafts = await step("control draft purge failed", () => deps.control.clearDrafts());
+        const control = await step("control reset failed", () => deps.control.resetControl());
+        if (!control.baselineRestored) {
+          // Not a failure: a control store without the seeded baseline has no
+          // policy the reset could restore, and the baseline seed is the command
+          // that creates it. The summary says so instead of claiming a restore.
+          deps.logger?.warn(
+            { policy: "pol_corp_spend" },
+            "the seeded baseline policy is not in the control store; the reset cleared versions but restored no baseline",
+          );
+        }
         const ledger = await step("ledger reset failed", () => deps.ledger.reset());
         const drain = await step("drain failed", () => deps.drain.drain());
 
@@ -219,7 +240,9 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
             purgedEvents,
             featureRows: analytics.featureRows,
             processedEvents: analytics.processedEvents,
-            drafts,
+            drafts: control.drafts,
+            versions: control.versions,
+            baselineRestored: control.baselineRestored,
           },
           ledger,
           drain,
@@ -232,6 +255,8 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
             purgedEvents: summary.cleared.purgedEvents,
             featureRows: summary.cleared.featureRows,
             drafts: summary.cleared.drafts,
+            versions: summary.cleared.versions,
+            baselineRestored: summary.cleared.baselineRestored,
             fingerprint: summary.ledger.dataset.fingerprint,
             transactions: summary.ledger.dataset.transactions,
             processed: summary.drain.processed,

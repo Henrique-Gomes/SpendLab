@@ -14,6 +14,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { LedgerResetSummary } from "../ledger/client.js";
+import type { ControlResetSummary } from "./control.js";
 import type { DrainSummary } from "./drain.js";
 import type { IngestionControl } from "./ingestion.js";
 import { createResetService, ResetError } from "./reset.js";
@@ -34,6 +35,9 @@ const LEDGER_RESET: LedgerResetSummary = {
   events: { purged: 0, published: 30_010, failed: 0 },
   durationMs: 12_000,
 };
+
+/** What the control-store reset reports: two drafts gone, the baseline restored. */
+const CONTROL_RESET: ControlResetSummary = { drafts: 2, versions: 3, baselineRestored: true };
 
 const DRAIN: DrainSummary = {
   ok: true,
@@ -61,6 +65,7 @@ interface HarnessOptions {
   failControl?: Error;
   failLedger?: Error;
   failDrain?: Error;
+  control?: ControlResetSummary;
   ledger?: LedgerResetSummary;
   drain?: DrainSummary;
   startResult?: { started: false; reason: "disabled" | "failed"; detail: string };
@@ -106,10 +111,10 @@ function harness(options: HarnessOptions = {}): Harness {
       },
     },
     control: {
-      async clearDrafts(): Promise<number> {
-        calls.push("control.clearDrafts");
+      async resetControl(): Promise<ControlResetSummary> {
+        calls.push("control.resetControl");
         if (options.failControl) throw options.failControl;
-        return 3;
+        return options.control ?? CONTROL_RESET;
       },
     },
     ledger: {
@@ -149,7 +154,7 @@ describe("createResetService", () => {
       "pause",
       "queue.purge",
       "analytics.truncate",
-      "control.clearDrafts",
+      "control.resetControl",
       "ledger.reset",
       "drain.drain",
       "resume",
@@ -160,7 +165,9 @@ describe("createResetService", () => {
         purgedEvents: 30_010,
         featureRows: 30_015,
         processedEvents: 30_015,
-        drafts: 3,
+        drafts: 2,
+        versions: 3,
+        baselineRestored: true,
       },
       ledger: LEDGER_RESET,
       drain: DRAIN,
@@ -178,11 +185,34 @@ describe("createResetService", () => {
     expect(calls).toEqual([
       "queue.purge",
       "analytics.truncate",
-      "control.clearDrafts",
+      "control.resetControl",
       "ledger.reset",
       "drain.drain",
     ]);
     expect(ingestion.state).toBe("stopped");
+  });
+
+  it("reports a control store without the seeded baseline instead of failing", async () => {
+    // A reset cannot restore a baseline that was never seeded; the summary says
+    // so, and the rest of the reset still runs.
+    const { deps } = harness({ control: { drafts: 0, versions: 0, baselineRestored: false } });
+
+    const summary = await createResetService(deps).reset();
+
+    expect(summary.ok).toBe(true);
+    expect(summary.cleared.baselineRestored).toBe(false);
+  });
+
+  it("reports the restored baseline in the summary", async () => {
+    const { deps } = harness();
+
+    const summary = await createResetService(deps).reset();
+
+    expect(summary.cleared).toMatchObject({
+      drafts: 2,
+      versions: 3,
+      baselineRestored: true,
+    });
   });
 
   it("reports a null lag when the ledger peer could not be re-read", async () => {
@@ -195,7 +225,7 @@ describe("createResetService", () => {
   it.each([
     ["failQueue", "queue purge failed", "queue"],
     ["failAnalytics", "analytics truncate failed", "analytics"],
-    ["failControl", "control draft purge failed", "control"],
+    ["failControl", "control reset failed", "control"],
     ["failLedger", "ledger reset failed", "ledger"],
     ["failDrain", "drain failed", "drain"],
   ] as const)("names the failing step and resumes ingestion (%s)", async (key, label, step) => {

@@ -5,7 +5,7 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 5.2a web conversion.** `GET /health`, `GET /api/data/summary`,
+> **Status: phase 7.1 golden path.** `GET /health`, `GET /api/data/summary`,
 > `GET /api/policies`, `GET /api/policies/:id`,
 > `POST /api/policies/:id/versions`, `POST /api/policies/:id/activate`,
 > `GET /api/policies/:id/compare`, `POST /api/simulate`, `GET /api/evaluate`,
@@ -23,19 +23,15 @@ optimization, health, drain, and reset.
 > block. Policies and versions live only in `db-control`; simulation, evaluation,
 > and optimization read only `db-analytics`. The deterministic baseline policy is
 > written by `npm run db:seed:simopt` after the ledger seed and the drain. Drain
-> processes the queue synchronously; reset orchestrates both services, clears
-> drafts, and drains back to the seeded baseline.
+> processes the queue synchronously; reset orchestrates both services, deletes
+> every non-baseline policy version, restores `pv_baseline`, and drains back to
+> the seeded baseline.
 >
 > The policy, simulation, evaluation, and optimization glue lives **only** here.
-> The pre-split `apps/web/src/lib/policies.ts` and `apps/web/src/lib/sim/` files
-> are unchanged and stay until phase 5.4 removes them; nothing in simopt imports
-> them, and no behavior exists only there. The pre-split
-> `apps/web/src/lib/dataset.ts` label-coverage helper now has a service
-> counterpart: `GET /api/data/summary` reports `labels` (`labeledRows`,
-> `unknownRows`, `coverage`) and the dashboard's `stories` sample, so the
-> converted pages (`/`, `/data`, `/policies`, `/policies/:id`) read no Prisma and
-> no web lib. The compare, editor, simulator, and optimizer screens and the
-> pre-split `app/api/**` handlers stay until 5.2b/5.4.
+> The pre-split `apps/web/src/lib/policies.ts`, `apps/web/src/lib/sim/`, and
+> `app/api/**` handlers are deleted (task 5.4), so no behavior exists only in the
+> web app: every screen reads this service, and `GET /api/data/summary` serves
+> both the dashboard and the data screen (`labels`, `stories`, pipeline state).
 
 ## Environment
 
@@ -712,10 +708,10 @@ with `BASELINE_CONFIG_MISMATCH`.
 **When it runs.** Initialization order is: migrate `db-ledger`, `db-control`, and
 `db-analytics`; `npm run db:seed:ledger`; drain the published events (`POST
 /admin/drain`, or the consumer catching up); then `npm run db:seed:simopt`. The
-target `init` container (phase 6.2) runs exactly that sequence, and `scripts/e2e.ts`
-(phase 7.1) starts against the resulting baseline and relies on `POST
-/api/data/reset` preserving it — reset clears drafts only, so e2e does not need to
-reseed the policy (see *Active policy behavior*).
+Compose `init` service runs exactly that sequence, and `scripts/e2e.ts` starts
+against the resulting baseline and relies on `POST /api/data/reset` restoring it —
+reset deletes every non-baseline version and re-points the policy at `pv_baseline`,
+so e2e never reseeds the policy (see *Active policy behavior*).
 
 ### API contract suite
 
@@ -826,8 +822,12 @@ Fixed order — every step depends on the previous one:
    `IngestState`, so neither the dataset metadata nor the watermark survives a
    reseed they do not describe. `cleared.featureRows` and
    `cleared.processedEvents` report what was there.
-4. **Clear control-store drafts** (`db-control`): every `PolicyVersion` with
-   `status = 'draft'`, reported as `cleared.drafts`. See *Active policy behavior*.
+4. **Restore the seeded baseline** (`db-control`): delete every non-baseline
+   version of `pol_corp_spend` (drafts and any version an activation promoted) plus
+   the drafts of any other policy, re-activate `pv_baseline`, and re-point the
+   policy's `activeVersionId` at it, all in one transaction. Reported as
+   `cleared.drafts`, `cleared.versions`, and `cleared.baselineRestored`. See
+   *Active policy behavior*.
 5. **Reset the ledger** (`POST /admin/reset` at `LEDGER_URL`): the ledger truncates,
    reseeds the deterministic 30,010 transactions through its own ingest path, and
    republishes one event per row. Simopt never writes `db-ledger`; the ledger's
@@ -845,7 +845,8 @@ Fixed order — every step depends on the previous one:
 ```json
 {
   "ok": true,
-  "cleared": { "purgedEvents": 30010, "featureRows": 30012, "processedEvents": 30012, "drafts": 2 },
+  "cleared": { "purgedEvents": 30010, "featureRows": 30012, "processedEvents": 30012,
+               "drafts": 2, "versions": 3, "baselineRestored": true },
   "ledger": {
     "dataset": {
       "seed": 1337,
@@ -874,8 +875,10 @@ Fixed order — every step depends on the previous one:
 for the 30k dataset with the services running side by side
 (`ledger.durationMs` ≈ 11–13 s, `drain.durationMs` ≈ 77–80 s, `durationMs` ≈
 89–93 s across the verified runs; ~120 s per case when the ledger process runs
-beside the test runner). The data screen's reset control is therefore a deliberate
-blocking action, and the e2e reaches zero lag deterministically without polling.
+beside the test runner; **166–194 s** end to end through the web proxy in the
+Compose stack, per task 7.1 — still inside the proxy's 240 s `proxyTimeout`). The
+data screen's reset control is therefore a deliberate blocking action, and the e2e
+reaches zero lag deterministically without polling.
 
 **Verification** — after the drain the reset refuses to report success unless the
 store really is the baseline. A mismatch is a `500`, not a warning:
@@ -891,7 +894,7 @@ events, and the reset is judged on the state it produces.
 
 **Failures** use the stable envelope with `500 RESET_FAILED`, and the message
 names the step (`queue purge failed: …`, `analytics truncate failed: …`,
-`control draft purge failed: …`, `ledger reset failed: …`, `drain failed: …`).
+`control reset failed: …`, `ledger reset failed: …`, `drain failed: …`).
 There is no cross-store transaction and no rollback, so a failure leaves the
 stores partially reset. **Re-running the reset is the recovery path** — it starts
 by emptying what it rewrites. A reset never touches `db-ledger` directly, the old
@@ -899,24 +902,38 @@ root database, or any store outside control/analytics/queue/ledger.
 
 ### Active policy behavior
 
-Reset clears the sandbox's *experiments*, not its baseline. It deletes only
-`PolicyVersion` rows with `status = 'draft'`:
+Reset restores the sandbox's *seeded baseline*, not just a draft-free store. In one
+`db-control` transaction it deletes every version of the baseline policy except
+`pv_baseline`, deletes drafts of any other policy, sets `pv_baseline` back to
+`active`, and re-points the policy's `activeVersionId` at it:
 
-- **the active baseline policy and version survive.** The baseline is created by
+- **the seeded baseline policy and version survive.** The baseline is created by
   `npm run db:seed:simopt` (see *Baseline policy seed*), not by reset, so the reset
-  must not delete the policy it cannot recreate; the sandbox comes back at the
-  seeded baseline instead of needing a control-plane reseed;
-- **archived versions survive too** — they are the activation history the
-  compare/diff screens read, and the lifecycle treats them as terminal records;
-- a `Policy` row is never deleted. A policy whose only versions were drafts would
-  remain as a policy with no live version; that cannot happen with the seeded
-  baseline (a policy is created together with its active version, and this build
-  has no policy-create route).
+  keeps exactly the policy/version it cannot recreate;
+- **every other baseline-policy version is removed**, whatever its status: drafts
+  the optimizer accepted or the editor saved, and any version an activation
+  promoted. A reset after an activation must not leave the promoted draft active
+  (that was the pre-7.1 behavior: drafts only, so the e2e's activated draft
+  survived the reset). Activation history is experiment state and is not replayed;
+  the reset reports the removed rows as `cleared.versions` and
+  `cleared.baselineRestored: true`;
+- **drafts of any other policy are removed** by the old draft-only rule, and such a
+  policy's active version is left alone: reset cannot recreate a policy it did not
+  seed. The product has no policy-create route, so this only affects tests;
+- a `Policy` row is never deleted, and `pv_baseline`'s config, hash, metrics, note,
+  and `createdAt` are never rewritten. If the baseline seed never ran, the reset
+  clears what it can and reports `cleared.baselineRestored: false` — it does not
+  claim a restore it could not perform.
 
-The `activeVersionId` pointer cannot be disturbed: the active row is excluded by
-the `status` filter, and the pointer's FK is `ON DELETE SET NULL` anyway, so even a
-corrupt baseline pointing at a draft would end up with a `null` pointer rather than
-a dangling id.
+Order matters inside the transaction: deleting the active version fires the
+pointer's `ON DELETE SET NULL`, so the delete runs first and the pointer update
+after it; the statements are executed sequentially on one checked-out client for
+exactly that reason. A read-back in the same transaction reports whether the
+baseline really is active again.
+
+Activation itself is unchanged: unknown → 404, cross-policy/non-draft → 400,
+already-active → 200 with no write, one active version per policy, previous active
+archived in the same transaction.
 
 A reset assumes this service is the only consumer of `transaction-created`: the
 pause stops *its* loop, not another process's. A second consumer would keep
@@ -932,7 +949,9 @@ the **real ledger service** (`apps/ledger`) against a disposable `db-ledger` and
 starts the ingestion loop — so the drain, not a background poller, does every
 apply. Cases: a drain of the seeded 30,010-event backlog (`processed: 30010`,
 `batches: 16`, `lag: 0`, reference fingerprint); the product reset clearing the
-queue, analytics, and drafts, restoring the baseline, and leaving
+queue and analytics and restoring the seeded baseline **after an activation**
+(the promoted draft is deleted, `pv_baseline` is active again, and
+`cleared.versions`/`cleared.baselineRestored` report it), leaving
 `cleared.featureRows`/`FeatureMeta`/`IngestState` at 30,010 with the reference
 fingerprint; the internal reset twice more (idempotence, including a run with
 nothing left to clear); a ledger that refuses the reset (`500 RESET_FAILED` with

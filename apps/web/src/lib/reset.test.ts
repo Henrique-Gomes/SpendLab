@@ -10,7 +10,14 @@ import type { ResetSummary } from "./services/types";
 function resetSummary(overrides: Partial<ResetSummary> = {}): ResetSummary {
   return {
     ok: true,
-    cleared: { purgedEvents: 30_010, featureRows: 30_010, processedEvents: 30_010, drafts: 2 },
+    cleared: {
+      purgedEvents: 30_010,
+      featureRows: 30_010,
+      processedEvents: 30_010,
+      drafts: 2,
+      versions: 3,
+      baselineRestored: true,
+    },
     ledger: {
       dataset: {
         seed: 1337,
@@ -47,7 +54,7 @@ function resetSummary(overrides: Partial<ResetSummary> = {}): ResetSummary {
 describe("describeReset", () => {
   it("reports the restored baseline and zero lag", () => {
     expect(describeReset(resetSummary())).toBe(
-      "Reset complete in 92s: 30,010 transactions reseeded, 30,010 feature rows drained, lag 0, 2 draft versions removed.",
+      "Reset complete in 92s: 30,010 transactions reseeded, 30,010 feature rows drained, lag 0, the seeded baseline restored, 2 draft versions removed.",
     );
   });
 
@@ -57,16 +64,51 @@ describe("describeReset", () => {
     expect(message).not.toContain("lag 0");
   });
 
+  it("reports a control store that had no seeded baseline", () => {
+    const message = describeReset(
+      resetSummary({
+        cleared: {
+          purgedEvents: 0,
+          featureRows: 0,
+          processedEvents: 0,
+          drafts: 0,
+          versions: 0,
+          baselineRestored: false,
+        },
+      }),
+    );
+    expect(message).toContain("no seeded baseline to restore");
+    expect(message).not.toContain("the seeded baseline restored");
+  });
+
   it("says so when there were no drafts", () => {
     const message = describeReset(
-      resetSummary({ cleared: { purgedEvents: 0, featureRows: 0, processedEvents: 0, drafts: 0 } }),
+      resetSummary({
+        cleared: {
+          purgedEvents: 0,
+          featureRows: 0,
+          processedEvents: 0,
+          drafts: 0,
+          versions: 0,
+          baselineRestored: true,
+        },
+      }),
     );
     expect(message).toContain("no drafts to remove");
   });
 
   it("singularizes one draft", () => {
     const message = describeReset(
-      resetSummary({ cleared: { purgedEvents: 0, featureRows: 0, processedEvents: 0, drafts: 1 } }),
+      resetSummary({
+        cleared: {
+          purgedEvents: 0,
+          featureRows: 0,
+          processedEvents: 0,
+          drafts: 1,
+          versions: 1,
+          baselineRestored: true,
+        },
+      }),
     );
     expect(message).toContain("1 draft version removed");
   });

@@ -11,8 +11,9 @@
  *    spawned ledger. Its ingestion loop is never started: the drain and the reset
  *    are the only things that consume, which is what makes the counts exact;
  * 3. `POST /admin/drain` processes the seeded 30,010-event backlog;
- * 4. `POST /api/data/reset` (the product path) pauses, purges, truncates, clears
- *    drafts, resets the ledger, and drains the republished stream;
+ * 4. `POST /api/data/reset` (the product path) pauses, purges, truncates,
+ *    restores the seeded baseline policy, resets the ledger, and drains the
+ *    republished stream;
  * 5. the same reset runs again through `POST /admin/reset` (idempotence), a
  *    ledger that refuses the reset produces a 500 (the failure contract), and a
  *    re-run recovers (the documented recovery path).
@@ -281,7 +282,31 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
     );
   }
 
-  /** Control-store state after a reset: the baseline survives, drafts do not. */
+  /**
+   * The state a golden path leaves behind: the baseline was active, an accepted
+   * draft was activated (archiving the baseline), and another draft is pending.
+   * A draft-only purge would leave `pv_draft_opt` active; the reset must return
+   * `pv_baseline` instead.
+   */
+  async function seedActivatedControl(): Promise<void> {
+    await control.query('TRUNCATE TABLE "Policy", "PolicyVersion"');
+    await control.query(
+      `INSERT INTO "Policy" ("id", "name", "description")
+       VALUES ('pol_corp_spend', 'Corporate spend policy', 'Baseline policy for corporate spend.')`,
+    );
+    await control.query(
+      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "config", "configHash", "status", "note")
+       VALUES ('pv_prev_archived', 'pol_corp_spend', 1, '{"limits":{}}', 'hash-v1', 'archived', 'Previous baseline'),
+              ('pv_baseline', 'pol_corp_spend', 2, '{"limits":{}}', 'hash-v2', 'archived', 'Seeded baseline'),
+              ('pv_draft_opt', 'pol_corp_spend', 3, '{"limits":{}}', 'hash-v3', 'active', 'Optimizer candidate'),
+              ('pv_draft_manual', 'pol_corp_spend', 4, '{"limits":{}}', 'hash-v4', 'draft', 'Manual draft')`,
+    );
+    await control.query(
+      `UPDATE "Policy" SET "activeVersionId" = 'pv_draft_opt' WHERE "id" = 'pol_corp_spend'`,
+    );
+  }
+
+  /** Control-store state after a reset: the seeded baseline and nothing else. */
   async function controlState(): Promise<{
     versions: { id: string; status: string }[];
     activeVersionId: string | null;
@@ -478,11 +503,12 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
   );
 
   it(
-    "clears the queue, analytics, and drafts and restores the baseline through POST /api/data/reset",
+    "clears the queue and analytics and restores the seeded baseline through POST /api/data/reset",
     async () => {
-      // The previous case left a caught-up sandbox; add drafts and events that a
-      // reset must discard rather than ingest.
-      await seedControl();
+      // The previous case left a caught-up sandbox. Simulate what the golden path
+      // leaves behind — an activated candidate plus a pending draft — and add
+      // events that a reset must discard rather than ingest.
+      await seedActivatedControl();
       await publishStale(3);
 
       const summary = await reset("/api/data/reset");
@@ -491,7 +517,9 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
       expect(summary.cleared).toMatchObject({
         featureRows: SEEDED_TRANSACTIONS,
         processedEvents: SEEDED_TRANSACTIONS,
-        drafts: 2,
+        drafts: 1,
+        versions: 3,
+        baselineRestored: true,
       });
       expect(summary.ledger.dataset).toMatchObject({
         seed: 1337,
@@ -521,11 +549,10 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
         processedEvents: SEEDED_TRANSACTIONS,
         staleRows: 0,
       });
+      // Every sandbox version is gone: the control store is exactly the seed's
+      // one policy with `pv_baseline` active, not the activated candidate.
       expect(await controlState()).toEqual({
-        versions: [
-          { id: "pv_prev_archived", status: "archived" },
-          { id: "pv_baseline", status: "active" },
-        ],
+        versions: [{ id: "pv_baseline", status: "active" }],
         activeVersionId: "pv_baseline",
       });
     },
@@ -542,7 +569,7 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
 
       expect(summary).toMatchObject({
         ok: true,
-        cleared: { featureRows: SEEDED_TRANSACTIONS, drafts: 2 },
+        cleared: { featureRows: SEEDED_TRANSACTIONS, drafts: 2, versions: 3, baselineRestored: true },
         lag: 0,
       });
       expect(summary.ledger.dataset.fingerprint).toBe(REFERENCE_FINGERPRINT);
@@ -551,11 +578,16 @@ describeWithStores("drain and reset (Postgres ledger + control + analytics + que
         fingerprint: REFERENCE_FINGERPRINT,
         staleRows: 0,
       });
-      expect(await controlState()).toMatchObject({ activeVersionId: "pv_baseline" });
+      expect(await controlState()).toEqual({
+        versions: [{ id: "pv_baseline", status: "active" }],
+        activeVersionId: "pv_baseline",
+      });
 
       // ... and a run with nothing left to clear still restores the same state.
       const third = await reset("/admin/reset");
       expect(third.cleared.drafts).toBe(0);
+      expect(third.cleared.versions).toBe(0);
+      expect(third.cleared.baselineRestored).toBe(true);
       expect(third.lag).toBe(0);
       expect(await analyticsState()).toMatchObject({
         rows: SEEDED_TRANSACTIONS,

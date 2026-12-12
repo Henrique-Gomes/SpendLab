@@ -31,7 +31,7 @@
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import { createAnalyticsResetter } from "./admin/analytics.js";
-import { createControlDraftResetter } from "./admin/control.js";
+import { createControlResetter } from "./admin/control.js";
 import { createDrainService } from "./admin/drain.js";
 import { createQueuePurger } from "./admin/queue.js";
 import { createResetService } from "./admin/reset.js";
@@ -142,7 +142,7 @@ export function buildService(
   const analyticsResetter = createAnalyticsResetter({
     analyticsDatabaseUrl: config.analyticsDatabaseUrl,
   });
-  const controlDraftResetter = createControlDraftResetter({
+  const controlResetter = createControlResetter({
     controlDatabaseUrl: config.controlDatabaseUrl,
   });
 
@@ -164,7 +164,7 @@ export function buildService(
       analyticsReader.close(),
       queuePurger.close(),
       analyticsResetter.close(),
-      controlDraftResetter.close(),
+      controlResetter.close(),
     ]);
   });
 
@@ -193,7 +193,7 @@ export function buildService(
       ingestion,
       queue: queuePurger,
       analytics: analyticsResetter,
-      control: controlDraftResetter,
+      control: controlResetter,
       ledger: ledgerClient,
       drain,
       logger: app.log,

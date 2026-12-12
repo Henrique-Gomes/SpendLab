@@ -12,9 +12,10 @@ import { buttonPrimaryClass, cardClass, eyebrowClass } from "@/components/ui";
  *
  * It posts to the product path `/api/data/reset`, which the Next rewrite of task
  * 5.1 proxies to simopt, and simopt runs the whole two-service orchestration:
- * pause ingestion, purge the queue, truncate the analytics store, clear
- * control-store drafts, truncate/reseed/republish the ledger, drain the new
- * stream, resume ingestion — then answer with one summary (`ResetSummary`).
+ * pause ingestion, purge the queue, truncate the analytics store, delete every
+ * non-baseline policy version and restore `pv_baseline`, truncate/reseed/republish
+ * the ledger, drain the new stream, resume ingestion — then answer with one
+ * summary (`ResetSummary`).
  *
  * **It is synchronous and slow.** The drain is part of the request so the
  * response describes a clean sandbox, which costs roughly 90 seconds for the
@@ -79,9 +80,12 @@ export function ResetButton() {
       <p className={eyebrowClass}>Destructive action</p>
       <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Reset the sandbox</h2>
       <p className="mt-2 text-sm leading-6 text-slate-500">
-        Purges queued events, truncates the live feature table, clears draft policy versions, then truncates,
-        reseeds, and republishes the ledger and drains the new event stream. The baseline policy and its archived
-        versions stay. <span className="font-medium text-slate-700">Any drafts you created will be removed.</span>
+        Purges queued events, truncates the live feature table, restores the seeded baseline policy (deleting every
+        version except it), then truncates, reseeds, and republishes the ledger and drains the new event stream. The
+        baseline policy and version stay.{" "}
+        <span className="font-medium text-slate-700">
+          Any drafts you created and any activation you made will be undone.
+        </span>
       </p>
       <p className="mt-2 text-xs leading-5 text-slate-500">
         Runs across both services in one request; the drain of the republished event stream is part of it, so a reset
