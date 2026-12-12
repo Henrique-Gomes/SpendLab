@@ -9,11 +9,9 @@
 3. [`docs/architecture.md`](architecture.md) — the current topology, deployment, components, flows, data model, and API inventory as Mermaid diagrams. Explanatory orientation, not a contract.
 4. `docs/demo.md` — the current click-by-click demo.
 5. `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
-6. `docs/rollback-clickhouse.md` — how to return the analytics store to Postgres (code revert plus
-   re-drain) and the evidence that the reference rows are rebuilt exactly.
-7. `docs/decisions.md` — current decisions and rejected alternatives.
-8. `docs/backlog.md` — deferred work and revisit triggers.
-9. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
+6. `docs/decisions.md` — current decisions and rejected alternatives.
+7. `docs/backlog.md` — deferred work and revisit triggers.
+8. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
 
 `AGENTS.md` contains the operating rules for changing the code.
 
@@ -35,13 +33,12 @@ Ingestion is fire-and-forget: one event per committed transaction, no outbox, re
 dead-letter queue, or backoff; loss is accepted and visible as lag, and the consumer inserts by
 `transactionId` into ClickHouse, where `ReplacingMergeTree` + `FINAL` collapse duplicates. Simulation
 and optimization stay synchronous with no run record, progress, or cancel. The analytics store is
-ClickHouse; the split's `db-analytics` Postgres database was removed from the runtime in phase 3.3,
-and `prisma/analytics` remains only for the rollback path (`docs/rollback-clickhouse.md`).
+ClickHouse; the split's `db-analytics` Postgres database, its schema, and its volume are gone.
 
 Status: both the split and ClickHouse changes are archived. The runtime is three deployables over
-three Postgres stores plus ClickHouse, with the ClickHouse parity, reset, Compose/init switch, e2e,
-and rollback verified. The reference feature rows are rebuilt through the split's Postgres adapter in
-the rollback path (`docs/rollback-clickhouse.md`); the delivered stack remains ClickHouse.
+three Postgres stores plus ClickHouse, with the ClickHouse parity, reset, Compose/init switch, and
+e2e verified. The reference feature rows live in ClickHouse; there is no Postgres analytics store
+or rollback path.
 
 ## Commands
 
@@ -62,10 +59,9 @@ Every command runs from the repository root; root scripts cover all workspaces.
 | `npm run clickhouse:bootstrap` | create/verify the ClickHouse database, `policy_feature_rows`, and `ingest_state` (idempotent) |
 | `docker compose up --build` | three Postgres stores, ClickHouse, one-shot `init`, ledger, simopt, web |
 
-Per-store commands are `db:generate:{ledger,control,analytics}` and
-`db:migrate:{ledger,control,analytics}`; the analytics chain is rollback-only and is not part of the
-runtime. Init order is fixed: migrate the ledger and control chains, bootstrap ClickHouse, seed the
-ledger, drain (`POST /admin/drain`), then seed the baseline policy; the one-shot `init` service runs
+Per-store commands are `db:generate:{ledger,control}` and `db:migrate:{ledger,control}`. Init order
+is fixed: migrate the ledger and control chains, bootstrap ClickHouse, seed the ledger, drain
+(`POST /admin/drain`), then seed the baseline policy; the one-shot `init` service runs
 exactly that. Reset (`POST /api/data/reset`) reseeds the ledger, drains synchronously, and restores
 the seeded baseline policy. Local values live in `.env.example`: development defaults only, as
 `KEY=value` lines to export (`set -a; . ./.env.example; set +a`), never real credentials.

@@ -6,9 +6,10 @@
  * JSON they read before the split. Two adjustments are internal to the analytics
  * store's nullable columns:
  *
- * - `riskScore` is nullable in `prisma/analytics` (the event may carry none) but
- *   the response contract has always had a number; an absent score is reported as
- *   `0`, which is the report-only "no signal" value and never feeds a rule.
+ * - `riskScore` is nullable in the ClickHouse feature row (the event may carry
+ *   none) but the response contract has always had a number; an absent score is
+ *   reported as `0`, which is the report-only "no signal" value and never feeds a
+ *   rule.
  * - `labelMaturedAt` is nullable in the store; the label view resolves it
  *   (`occurredAt + 90 days` when absent), and these builders only serialize it.
  *

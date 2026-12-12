@@ -2,8 +2,8 @@
  * Plain-object fixtures for the simopt API tests.
  *
  * The route tests inject fake stores, so they never touch a generated Prisma
- * client or a database; these builders keep the row/version shapes in one place
- * and close to `prisma/analytics/schema.prisma` and `prisma/control/schema.prisma`.
+ * client or a database; these builders keep the feature-row and policy-version
+ * shapes in one place, close to their store definitions.
  * Not imported by any service module, so it never reaches the runtime bundle.
  */
 

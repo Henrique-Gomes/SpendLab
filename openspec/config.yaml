@@ -7,18 +7,19 @@ context: |
   publication, and a simulator/optimizer service (apps/simopt) that owns the
   synchronous policy, simulation, evaluation, and optimization API plus the
   ingestion consumer.
-  Four Postgres stores: db-ledger (transactions and master data), db-queue (the
-  pg-boss schema only), db-control (policies and policy versions), and
-  db-analytics (derived feature rows). Each product store has one owner; the queue
-  is shared only as transport.
+  Three Postgres stores: db-ledger (transactions and master data), db-queue (the
+  pg-boss schema only), and db-control (policies and policy versions), plus the
+  ClickHouse analytics store (derived feature rows). Each product store has one
+  owner; the queue is shared only as transport.
   Simulation and optimization are synchronous HTTP calls: no run record, progress,
   status endpoint, or cancel.
   Ingestion is fire-and-forget: the ledger commits, then publishes one
   TransactionCreated v1 event per transaction. There is no outbox, relay,
   automatic retry, dead-letter queue, or backoff. Loss is accepted, the consumer
   is idempotent by transactionId, and the watermark and lag are observable.
-  The analytics store is Postgres in this change. ClickHouse is the separate
-  follow-up change `adopt-clickhouse-analytics` and must not be specified here.
+  The analytics store is ClickHouse (`policy_feature_rows` plus `ingest_state`,
+  read with `FINAL`). Do not reintroduce a Postgres analytics store or its
+  migration chain.
   The policy editor is a fixed form; no generic condition/rule builder.
   Outcome labels (riskOutcome, riskType, outcomeSource, labelMaturedAt) never enter
   PolicyContext or the evaluator. riskScore is a report-only decision-time input and is
@@ -35,6 +36,6 @@ rules:
     - Never specify async simulation or optimization: no run record, progress or status endpoint, or cancel.
     - Ingestion may use a queue: one `TransactionCreated` v1 event per committed transaction, published fire-and-forget. Never specify an outbox, relay, automatic retry, dead-letter queue, or automatic backoff; loss is accepted and surfaces as ingest lag.
     - Never specify dataset snapshots, files, `datasetVersion`, READY/v2 promotion, or per-row versions; the live feature row with `asOf` and `featureVersion` cutoff is the model.
-    - Keep the analytics store in Postgres for this change; ClickHouse and other columnar engines belong to `adopt-clickhouse-analytics`.
+    - Keep the analytics store in ClickHouse (`policy_feature_rows` plus `ingest_state`); do not reintroduce a Postgres analytics store or its migration chain.
     - Keep the three deployables (web, ledger, simopt) and the four stores; do not add a service or store without a change.
     - Use the current code and seed numbers, not historical docs.

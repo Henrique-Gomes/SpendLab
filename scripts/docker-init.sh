@@ -5,8 +5,7 @@
 # Product seed order, exactly:
 #
 #   1. apply the two Prisma migration chains: db-ledger and db-control. The
-#      analytics store is ClickHouse, so there is no Postgres analytics migration
-#      (`prisma/analytics` is retained for the task 4.3 rollback only)
+#      analytics store is ClickHouse, so there is no Postgres analytics migration.
 #   2. bootstrap ClickHouse: create the database, the `policy_feature_rows` table,
 #      and the `ingest_state` table, idempotently (the same command an operator
 #      runs)
@@ -85,7 +84,7 @@ printf '%s' "$seed_output" | grep -q '"fingerprintVerified": true' ||
   die "ledger seed did not verify the reference fingerprint"
 
 # 4. Simopt boots as soon as its stores answer; its health is 200 only once the
-#    control and analytics migrations exist. Wait instead of racing the drain.
+#    control migration exists. Wait instead of racing the drain.
 log "waiting for simopt health at ${SIMOPT_URL}/health (up to ${HEALTH_WAIT_SECONDS}s)"
 WAITED=0
 while ! curl -fsS --max-time 5 "${SIMOPT_URL}/health" >/dev/null 2>&1; do

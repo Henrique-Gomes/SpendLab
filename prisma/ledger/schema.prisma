@@ -3,7 +3,7 @@
 // Owner: apps/ledger. This chain holds transaction intake and the master data it
 // references (departments, employees, merchants), plus the deterministic seed
 // metadata. Policy, policy-version, decision, approval, feature-row, and
-// analytics tables belong to other stores (prisma/control, prisma/analytics) and
+// analytics tables belong to other stores (prisma/control and ClickHouse) and
 // MUST NOT be added here.
 //
 // `Transaction` carries the fields the `TransactionCreated` v1 event needs:

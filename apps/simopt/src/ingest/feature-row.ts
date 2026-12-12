@@ -16,9 +16,10 @@
  * parity value — and the pipeline replaces it before the transaction commits, so
  * no reader can observe it.
  *
- * The row shape mirrors `prisma/analytics/schema.prisma` exactly; the store
- * binds it to the generated Prisma types with `satisfies`, so a schema change
- * fails the type check instead of drifting silently.
+ * The row shape mirrors the ClickHouse feature row (`clickhouse/ddl.ts`, mapped
+ * by `clickhouse/mapper.ts`) exactly; the store binds it to the ClickHouse types
+ * with `satisfies`, so a schema change fails the type check instead of drifting
+ * silently.
  */
 
 import {

@@ -6,10 +6,6 @@
   "type": "module",
   "main": "./dist/server.js",
   "imports": {
-    "#prisma/analytics": {
-      "types": "./generated/analytics/index.d.ts",
-      "default": "./generated/analytics/index.js"
-    },
     "#prisma/control": {
       "types": "./generated/control/index.d.ts",
       "default": "./generated/control/index.js"
@@ -21,10 +17,7 @@
     "bundle": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node22 --sourcemap --outfile=dist/server.js --external:fastify --external:pg --external:pg-boss --external:zod --external:@prisma/client --external:@clickhouse/client --external:#prisma --external:#prisma/*",
     "typecheck": "npm run db:generate && tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
-    "db:generate": "npm run db:generate:analytics && npm run db:generate:control",
-    "db:generate:analytics": "prisma generate --schema ../../prisma/analytics/schema.prisma",
-    "db:migrate:analytics": "prisma migrate deploy --schema ../../prisma/analytics/schema.prisma",
-    "db:migrate:analytics:dev": "prisma migrate dev --schema ../../prisma/analytics/schema.prisma",
+    "db:generate": "npm run db:generate:control",
     "db:generate:control": "prisma generate --schema ../../prisma/control/schema.prisma",
     "db:migrate:control": "prisma migrate deploy --schema ../../prisma/control/schema.prisma",
     "db:migrate:control:dev": "prisma migrate dev --schema ../../prisma/control/schema.prisma",

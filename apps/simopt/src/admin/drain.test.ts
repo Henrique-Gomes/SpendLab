@@ -228,10 +228,10 @@ describe("createDrainService", () => {
     const consumer = scriptedConsumer({ outcomes: [] });
     const { drain } = buildDrain({
       consumer,
-      stats: new Error("ANALYTICS_DATABASE_URL is not set"),
+      stats: new Error("CLICKHOUSE_URL is not set"),
     });
 
-    await expect(drain.drain()).rejects.toThrow("ANALYTICS_DATABASE_URL is not set");
+    await expect(drain.drain()).rejects.toThrow("CLICKHOUSE_URL is not set");
   });
 
   it("reports lag from the row count versus the ledger and clamps a surplus to zero", async () => {

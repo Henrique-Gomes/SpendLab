@@ -9,14 +9,12 @@
 #   ledger  The bundled `apps/ledger/dist/server.js`, its generated Prisma client
 #           (`apps/ledger/generated`), the package `imports` aliases that resolve
 #           `#prisma`, and the runtime externals (fastify, pg, pg-boss).
-#   simopt  The same shape for `apps/simopt`: bundled `dist/server.js`, both
-#           generated clients (`apps/simopt/generated/{control,analytics}`),
+#   simopt  The same shape for `apps/simopt`: bundled `dist/server.js`, the
+#           generated control client (`apps/simopt/generated/control`),
 #           `#prisma/*` aliases, and the runtime externals (fastify, pg, pg-boss,
 #           zod, @clickhouse/client). The service writes and reads the analytics
 #           store through `@clickhouse/client` (external, so it must resolve from
-#           node_modules at runtime). The generated Prisma analytics client stays
-#           in the image only because `prisma/analytics` is retained for the task
-#           4.3 rollback; nothing in the running service imports it.
+#           node_modules at runtime).
 #   init    One-shot migrations + seeds: the Prisma CLI (migrations), `tsx` (the
 #           seed entrypoints and the ClickHouse bootstrap run TypeScript sources),
 #           the generated clients, `curl` to wait for simopt and to call
@@ -68,12 +66,9 @@ ARG LEDGER_URL=http://ledger:4010
 
 # The per-workspace typecheck regenerates the Prisma clients inside this build.
 # Placeholders make the build independent of any local env file; they are scoped
-# to this RUN and never reach a final image. `ANALYTICS_DATABASE_URL` is only
-# here because `prisma/analytics` is still generated (retained for the task 4.3
-# rollback); no runtime image reads a Postgres analytics URL.
+# to this RUN and never reach a final image.
 RUN LEDGER_DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build \
     CONTROL_DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build \
-    ANALYTICS_DATABASE_URL=postgresql://build:build@127.0.0.1:5432/build \
     SIMOPT_URL="${SIMOPT_URL}" \
     LEDGER_URL="${LEDGER_URL}" \
     npm run build
@@ -146,9 +141,9 @@ EXPOSE 4010
 CMD ["node", "apps/ledger/dist/server.js"]
 
 # ---------------------------------------------------------------------------
-# Simopt runtime: same pattern, with both generated clients, zod, and the
-# ClickHouse client (the analytics store since adopt-clickhouse-analytics phase
-# 2; the bundle leaves it external, so it must be installed here).
+# Simopt runtime: same pattern, with its generated control client, zod, and the
+# ClickHouse client (the analytics store; the bundle leaves it external, so it
+# must be installed here).
 # ---------------------------------------------------------------------------
 FROM node:22-alpine AS simopt
 

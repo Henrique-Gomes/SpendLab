@@ -98,7 +98,6 @@ flowchart TB
         V2["queue-data"]
         V3["control-data"]
         V4["clickhouse-data"]
-        V5["analytics-data<br/>declared, mounted by no service<br/>rollback path only"]
     end
 
     V1 --- DBL
@@ -148,7 +147,7 @@ holds.
 | --- | --- | --- |
 | `web` | Next standalone output (`apps/web/.next/standalone`) plus the static and public trees | Compose `web` |
 | `ledger` | `apps/ledger/dist/server.js`, its generated Prisma client, the `#prisma` import aliases, and the runtime externals (`fastify`, `pg`, `pg-boss`) | Compose `ledger` |
-| `simopt` | `apps/simopt/dist/server.js`, both generated clients, the `#prisma/*` aliases, and the runtime externals (`fastify`, `pg`, `pg-boss`, `zod`, `@clickhouse/client`) | Compose `simopt` |
+| `simopt` | `apps/simopt/dist/server.js`, its generated control client, the `#prisma/*` aliases, and the runtime externals (`fastify`, `pg`, `pg-boss`, `zod`, `@clickhouse/client`) | Compose `simopt` |
 | `init` | The Prisma CLI, the seeds, the ClickHouse bootstrap, `tsx`, `curl`, and `@clickhouse/client` | Compose `init` |
 
 All four come from one shared build stage (`deps` → `base` → `build`), so the Next build and the two
@@ -156,9 +155,7 @@ esbuild bundles share one dependency install. The web rewrites are compiled into
 `SIMOPT_URL` and `LEDGER_URL` are Compose build args **and** runtime env, because the build needs them
 for `routes-manifest.json` and the server components read them per request.
 
-`analytics-data` is still declared in Compose but **no service mounts it**: `prisma/analytics` and the
-volume exist only for the verified rollback described in [`rollback-clickhouse.md`](rollback-clickhouse.md).
-`docker compose up` neither creates nor starts anything for it.
+There is no Postgres analytics schema or volume: ClickHouse owns the analytics store.
 
 Sources: [`docker-compose.yml`](../docker-compose.yml), [`Dockerfile`](../Dockerfile),
 [`scripts/docker-init.sh`](../scripts/docker-init.sh).
@@ -668,8 +665,7 @@ Notes on the model:
 - Labels (`risk_outcome`, `risk_type`, `outcome_source`, `label_matured_at`) and the report-only
   risk-engine fields are stored on the feature row for metrics. They never enter `PolicyContext` or
   the evaluator.
-- There is no `db-analytics` store in this model. `prisma/analytics` exists only for the rollback path
-  in [`rollback-clickhouse.md`](rollback-clickhouse.md).
+- There is no `db-analytics` store in this model: ClickHouse owns the analytics tables.
 
 ## Current API inventory
 
@@ -771,11 +767,10 @@ and a service boundary a non-TypeScript port could later replace one side of.
 
 Intermediate state, also historical: the split shipped four Postgres stores, with `db-analytics` on
 host port 5436 holding `PolicyFeatureRow`. `adopt-clickhouse-analytics` replaced that store with
-ClickHouse and removed the service and port; `prisma/analytics` remains only for the verified rollback.
+ClickHouse and removed the service, the port, and the Postgres schema.
 
 Links: [`openspec/changes/archive/2026-12-12-split-ledger-and-simopt/`](../openspec/changes/archive/2026-12-12-split-ledger-and-simopt),
-[`openspec/changes/archive/2026-12-12-adopt-clickhouse-analytics/`](../openspec/changes/archive/2026-12-12-adopt-clickhouse-analytics),
-[`rollback-clickhouse.md`](rollback-clickhouse.md).
+[`openspec/changes/archive/2026-12-12-adopt-clickhouse-analytics/`](../openspec/changes/archive/2026-12-12-adopt-clickhouse-analytics).
 
 ## Future options
 

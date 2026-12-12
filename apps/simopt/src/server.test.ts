@@ -14,7 +14,6 @@ const UNCONFIGURED: SimoptConfig = {
   host: "127.0.0.1",
   port: 0,
   controlDatabaseUrl: undefined,
-  analyticsDatabaseUrl: undefined,
   queueDatabaseUrl: undefined,
   ledgerUrl: undefined,
 };

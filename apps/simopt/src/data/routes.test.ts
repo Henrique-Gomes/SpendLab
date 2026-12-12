@@ -324,7 +324,7 @@ describe("GET /api/data/summary", () => {
     const ledger = fakeLedger();
     const policies = fakePolicies();
     const app = buildApp(
-      fakeStats(STATS, new Error("ANALYTICS_DATABASE_URL is not set")),
+      fakeStats(STATS, new Error("CLICKHOUSE_URL is not set")),
       ledger,
       policies,
     );
@@ -335,7 +335,7 @@ describe("GET /api/data/summary", () => {
     expect(response.json()).toEqual({
       error: {
         code: "STORE_UNAVAILABLE",
-        message: "analytics store unavailable: ANALYTICS_DATABASE_URL is not set",
+        message: "analytics store unavailable: CLICKHOUSE_URL is not set",
       },
     } satisfies ErrorEnvelope);
     expect(ledger.reads).toBe(0);
@@ -372,7 +372,7 @@ describe("GET /api/data/summary", () => {
   it("returns 503 with the stable envelope when the analytics store cannot be read", async () => {
     const ledger = fakeLedger();
     const policies = fakePolicies();
-    const app = buildApp(fakeStats(new Error("ANALYTICS_DATABASE_URL is not set")), ledger, policies);
+    const app = buildApp(fakeStats(new Error("CLICKHOUSE_URL is not set")), ledger, policies);
 
     const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
 
@@ -380,7 +380,7 @@ describe("GET /api/data/summary", () => {
     expect(response.json()).toEqual({
       error: {
         code: "STORE_UNAVAILABLE",
-        message: "analytics store unavailable: ANALYTICS_DATABASE_URL is not set",
+        message: "analytics store unavailable: CLICKHOUSE_URL is not set",
       },
     } satisfies ErrorEnvelope);
     // Nothing is reported that the store did not answer for.

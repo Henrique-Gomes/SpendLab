@@ -7,9 +7,8 @@ name: spendlab
 #
 # ClickHouse is the analytics store since phase 2 of
 # `adopt-clickhouse-analytics`: the consumer writes `policy_feature_rows` in
-# batches and every read uses `FINAL`. Phase 3.3 removed the `db-analytics`
-# Postgres service from the runtime — its schema (`prisma/analytics`) and named
-# volume are kept for the task 4.3 rollback only, and no service depends on them.
+# batches and every read uses `FINAL`. The `db-analytics` Postgres service, its
+# schema, and its volume are gone; nothing depends on them.
 #
 # Startup graph:
 #   db-ledger / db-queue / db-control / clickhouse  healthy
@@ -255,9 +254,4 @@ volumes:
   ledger-data:
   queue-data:
   control-data:
-  # Retained for the task 4.3 rollback only: the Postgres analytics schema
-  # (`prisma/analytics`) stays in the tree so a rollback can restore the adapter
-  # and re-drain into it. No service mounts this volume, so `docker compose up`
-  # neither creates nor starts anything for it.
-  analytics-data:
   clickhouse-data:

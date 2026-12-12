@@ -22,10 +22,7 @@
  *   run the two-service reset (`src/admin/reset.ts`), which truncates the
  *   ClickHouse tables.
  *
- * There is no `db-analytics` Postgres read path after task 2.2. The Compose
- * service and its volume stay until task 3.3; `ANALYTICS_DATABASE_URL` is still
- * parsed so an existing deployment's environment keeps booting, but nothing in
- * this service reads it.
+ * The analytics store is ClickHouse; there is no Postgres analytics read path.
  *
  * The ledger is a peer service, not a store: simopt reads its transaction totals
  * over HTTP at `LEDGER_URL` to compute lag, calls its `POST /admin/reset` during

@@ -6,7 +6,7 @@
 //
 // Nothing else belongs here. Transactions, master data, and seed metadata are
 // db-ledger (prisma/ledger); feature rows, dataset metadata, and the ingest
-// watermark are db-analytics (prisma/analytics); decisions, approval requests,
+// watermark live in ClickHouse; decisions, approval requests,
 // and outcome events are not stored at all — decisions are simulation response
 // bodies, approvals are out of scope for this build, and outcome labels travel
 // in the `TransactionCreated` v1 payload and are persisted on the analytics

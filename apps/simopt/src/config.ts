@@ -21,9 +21,6 @@ export const DEFAULT_HOST = "127.0.0.1";
 /** Environment variable holding the control database URL (db-control). */
 export const CONTROL_DATABASE_URL_VAR = "CONTROL_DATABASE_URL";
 
-/** Environment variable holding the analytics database URL (db-analytics). */
-export const ANALYTICS_DATABASE_URL_VAR = "ANALYTICS_DATABASE_URL";
-
 /** Environment variable holding the queue database URL (db-queue, transport only). */
 export const QUEUE_DATABASE_URL_VAR = "QUEUE_DATABASE_URL";
 
@@ -44,15 +41,6 @@ export interface SimoptConfig {
   port: number;
   /** db-control connection string; undefined when unset or empty. */
   controlDatabaseUrl: string | undefined;
-  /**
-   * The old Postgres analytics connection string.
-   *
-   * @deprecated Since `adopt-clickhouse-analytics` task 2.2 nothing in simopt
-   * reads `db-analytics`: the analytics store is ClickHouse. The field is still
-   * parsed so an existing deployment's environment keeps booting, and Compose
-   * keeps the service until task 3.3 removes it.
-   */
-  analyticsDatabaseUrl?: string | undefined;
   /** db-queue connection string; undefined when unset or empty. */
   queueDatabaseUrl: string | undefined;
   /** Ledger service base URL (`LEDGER_URL`); undefined when unset or empty. */
@@ -88,7 +76,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SimoptConfig {
     host: env.HOST?.trim() || DEFAULT_HOST,
     port: readPort(env, DEFAULT_PORT),
     controlDatabaseUrl: readUrl(env, CONTROL_DATABASE_URL_VAR),
-    analyticsDatabaseUrl: readUrl(env, ANALYTICS_DATABASE_URL_VAR),
     queueDatabaseUrl: readUrl(env, QUEUE_DATABASE_URL_VAR),
     ledgerUrl: readUrl(env, LEDGER_URL_VAR),
     clickhouse: loadClickHouseSettings(env),
