@@ -25,6 +25,25 @@ const nextConfig: NextConfig = {
   output: "standalone",
   // Workspace packages ship TypeScript sources; compile them with the app.
   transpilePackages: ["@spendlab/domain", "@spendlab/optimizer"],
+  experimental: {
+    /**
+     * Bound for the external-rewrite proxy, in milliseconds.
+     *
+     * Next defaults this to **30 s** (`proxyTimeout || 30000` in
+     * `next/dist/server/lib/router-utils/proxy-request.js`), and it is an idle
+     * socket timeout: a proxied request that produces no bytes for 30 s is
+     * aborted with a plain-text `500`. The product reset is exactly that shape —
+     * `POST /api/data/reset` is synchronous, drains the republished event stream
+     * before it answers, and takes roughly two minutes for the 30,010-row seed
+     * (measured: 120 s through this proxy — 14 s ledger reseed, 106 s drain) — so
+     * the default would cut a healthy reset in half. Four minutes covers a slower
+     * machine while still bounding a hung upstream. It is the *only* timeout on
+     * that path: the client component sets none, and neither do the server-side
+     * service helpers (which never call the reset). See
+     * `src/components/reset-button.tsx`.
+     */
+    proxyTimeout: 240_000,
+  },
   turbopack: {
     rules: {
       "*.css": {

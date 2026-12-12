@@ -228,6 +228,92 @@ export interface DataSummaryBody {
 }
 
 /* -------------------------------------------------------------------------- */
+/* simopt: sandbox reset                                                       */
+/* -------------------------------------------------------------------------- */
+
+/** The ledger's dataset identity after its own reset. */
+export interface LedgerResetDataset {
+  seed: number | null;
+  featureVersion: string | null;
+  /** Deterministic fingerprint of the committed rows (the seed contract). */
+  fingerprint: string;
+  transactions: number;
+  employees: number;
+  merchants: number;
+  departments: number;
+  totalAmountCents: number;
+  /** ISO 8601 seed time. */
+  seededAt: string | null;
+  /** ISO 8601 newest transaction occurrence time. */
+  lastTransactionAt: string | null;
+}
+
+/** What the ledger's reset purged and republished. */
+export interface LedgerResetEvents {
+  /** Events the queue held before the ledger purged it. */
+  purged: number;
+  /** Events the reseed published; one per accepted transaction. */
+  published: number;
+  /** Events the reseed could not publish; the ledger fails its own reset above 0. */
+  failed: number;
+}
+
+/** The synchronous drain of the republished event stream (`POST /admin/drain`). */
+export interface ResetDrainSummary {
+  ok: true;
+  /** Events applied to the analytics store by this drain. */
+  processed: number;
+  /** Jobs fetched from the queue (processed + dropped). */
+  received: number;
+  /** Events dropped as unknown-version or invalid; each leaves a gap. */
+  dropped: number;
+  /** Non-empty micro-batches fetched. */
+  batches: number;
+  /** Rows in the analytics feature table after the drain. */
+  featureRows: number;
+  /** Analytics fingerprint after the drain; `null` for an empty store. */
+  fingerprint: string | null;
+  /** Undrained events after the drain: `0` when caught up, `null` when the ledger is unknown. */
+  lag: number | null;
+  durationMs: number;
+}
+
+/**
+ * `POST /api/data/reset` — simopt's orchestrated reset (task 5.3).
+ *
+ * The browser posts this through the Next rewrite, so it is the product action
+ * on the data screen. It is synchronous by contract: the response *is* the
+ * outcome, there is no run id, progress, status URL, or cancel, and the call
+ * takes roughly 90 seconds (seed plus a full drain).
+ */
+export interface ResetSummary {
+  ok: true;
+  /** What the reset removed before the ledger reseeded. */
+  cleared: {
+    /** Jobs the queue purge removed. */
+    purgedEvents: number;
+    /** `PolicyFeatureRow` rows removed from the analytics store. */
+    featureRows: number;
+    /** `processedEventCount` the truncated watermark had counted. */
+    processedEvents: number;
+    /** Draft `PolicyVersion` rows removed. */
+    drafts: number;
+  };
+  /** The ledger's own reset: seed identity, counts, and events republished. */
+  ledger: {
+    dataset: LedgerResetDataset;
+    events: LedgerResetEvents;
+    durationMs: number;
+  };
+  /** The drain of the republished stream. */
+  drain: ResetDrainSummary;
+  /** Pipeline lag after the drain: `0` when the reset restored the baseline. */
+  lag: number | null;
+  /** Wall-clock time the whole reset took. */
+  durationMs: number;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Health                                                                      */
 /* -------------------------------------------------------------------------- */
 

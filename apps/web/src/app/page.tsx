@@ -5,6 +5,7 @@ import { getDataSummary, getPolicy } from "@/lib/services";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
+import { pipelinePanel } from "@/lib/pipeline";
 import {
   EmptyState,
   MetricCard,
@@ -57,6 +58,10 @@ export default async function DashboardPage() {
   const labels = summary.labels;
   const ledger = summary.ledger;
   const stories = summary.stories;
+  // The dataset block's pipeline state (task 5.3): zero lag after a drain, the
+  // undrained count while ingestion is behind, unmeasured when the ledger is
+  // unreachable. The data screen renders the full panel.
+  const pipeline = pipelinePanel(summary);
   const partiallyLabeled = labels !== null && labels.coverage < 1;
 
   /** A ledger total, or an em dash when the ledger is unknown. */
@@ -199,6 +204,23 @@ export default async function DashboardPage() {
               <div className="flex items-center justify-between gap-3">
                 <span>Feature rows</span>
                 <span className={monoClass}>{number(summary.featureRows)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span>Ingest lag</span>
+                {/* The dashboard's pipeline state: zero after a drain, the
+                    undrained count while ingestion is behind, and "unmeasured"
+                    when the ledger could not be read (never a false zero). */}
+                <span
+                  className={`tabular-nums font-semibold ${
+                    pipeline.status === "caught-up" || pipeline.status === "empty"
+                      ? "text-slate-700"
+                      : pipeline.status === "unmeasured"
+                        ? "text-slate-400"
+                        : "text-amber-700"
+                  }`}
+                >
+                  {pipeline.lag === null ? "unmeasured" : number(pipeline.lag)}
+                </span>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span>Fingerprint</span>

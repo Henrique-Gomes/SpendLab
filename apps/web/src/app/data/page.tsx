@@ -1,22 +1,35 @@
 import { CalibrationPanel } from "@/components/calibration-panel";
 import type { Calibration } from "@spendlab/domain/calibration";
-import { getDataSummary, listPolicies } from "@/lib/services";
+import { getDataSummary, getSimoptHealth, listPolicies } from "@/lib/services";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
+import { pipelinePanel } from "@/lib/pipeline";
+import { PipelinePanel } from "@/components/pipeline-panel";
 import { ResetButton } from "@/components/reset-button";
 import { MetricCard, PageHeader, cardClass, eyebrowClass, monoClass } from "@/components/ui";
 
 export const dynamic = "force-dynamic";
 
 export default async function DataPage() {
-  // Two service reads: the dataset read model (analytics metadata, label
-  // coverage, ledger totals, pipeline state) and the policy versions the control
-  // store holds. The web app has no database of its own after the split.
-  const [summary, policies] = await Promise.all([getDataSummary(), listPolicies()]);
+  // Three service reads: the dataset read model (analytics metadata, label
+  // coverage, ledger totals, pipeline state), the policy versions the control
+  // store holds, and simopt's own health for the queue probe the summary does not
+  // expose. The web app has no database of its own after the split.
+  //
+  // Health is supplementary: the summary already fails when the analytics or
+  // control store is unreadable, so a health failure (a transport hiccup, a body
+  // an intermediary replaced) degrades the panel's store strip instead of
+  // failing the page.
+  const [summary, policies, health] = await Promise.all([
+    getDataSummary(),
+    listPolicies(),
+    getSimoptHealth().catch(() => null),
+  ]);
 
   const meta = summary.dataset;
   const labels = summary.labels;
   const ledger = summary.ledger;
+  const pipeline = pipelinePanel(summary, health);
   const versionCount = policies.reduce((total, policy) => total + policy.versions.length, 0);
   const partiallyLabeled = labels !== null && labels.coverage < 1;
 
@@ -53,6 +66,8 @@ export default async function DataPage() {
           detail={`${number(policies.length)} policy`}
         />
       </div>
+
+      <PipelinePanel view={pipeline} className="mt-6" />
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[1.2fr_0.8fr]">
         <section className={`${cardClass} p-6`}>
