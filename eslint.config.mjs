@@ -31,8 +31,10 @@ const eslintConfig = defineConfig([
     "**/dist/**",
     "**/coverage/**",
     "**/*.tsbuildinfo",
-    // Ledger Prisma client output (`npm run db:generate:ledger`):
+    // Prisma client output (`npm run db:generate:ledger`,
+    // `npm run db:generate:analytics`):
     "apps/ledger/generated/**",
+    "apps/simopt/generated/**",
   ]),
 ]);
 

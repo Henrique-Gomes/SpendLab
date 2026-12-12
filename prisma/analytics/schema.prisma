@@ -1,0 +1,143 @@
+// Analytics store schema — db-analytics.
+//
+// Owner: apps/simopt. This chain holds the derived feature rows that simulation
+// and optimization read, the dataset metadata that names the feature version and
+// fingerprint, and the ingest watermark that reports pipeline health and lag.
+// Policy, policy-version, decision, approval, transaction, and master-data
+// tables belong to other stores (prisma/control, prisma/ledger) and MUST NOT be
+// added here.
+//
+// `PolicyFeatureRow` is self-contained: it carries every policy input the
+// evaluator needs (identity, time, amount, employee/department and merchant
+// attributes, time features, spend aggregates, velocity/duplicate counts,
+// z-score, new-merchant and country-mismatch flags, story flag) plus the
+// report-only risk-engine fields and the derived outcome label fields. It has no
+// foreign key to the ledger: db-analytics is a separate store that the ledger
+// cannot be joined against, and the consumer builds the whole row from the
+// `TransactionCreated` v1 payload plus previously persisted rows.
+
+generator client {
+  provider = "prisma-client-js"
+  // Dedicated analytics client. It never shares the root client
+  // (node_modules/@prisma/client) or the ledger client
+  // (apps/ledger/generated/prisma), so the chains cannot drift. Import it
+  // through the `#prisma/analytics` package-imports alias declared in
+  // apps/simopt/package.json.
+  output   = "../../apps/simopt/generated/analytics"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("ANALYTICS_DATABASE_URL")
+}
+
+// One live feature row per delivered transaction, keyed by `transactionId`.
+// There is deliberately no relation to a ledger table: the row is the analytics
+// store's own copy, the consumer upserts by the primary key so duplicate
+// deliveries leave one row, and a missing event is a permanent gap (never a
+// placeholder row).
+model PolicyFeatureRow {
+  transactionId String @id
+
+  // Feature version + occurrence time are the read cutoff: simulation and
+  // optimization select rows by feature version and an `occurredAt` range.
+  featureVersion String
+  occurredAt     DateTime
+
+  // Transaction identity and amount.
+  amountCents Int
+  currency    String @default("USD")
+
+  // Employee and department attributes (denormalized from the event payload).
+  employeeId      String
+  employeeName    String
+  departmentId    String
+  departmentName  String
+  seniority       String
+  employeeCountry String
+
+  // Merchant attributes (denormalized from the event payload).
+  merchantId       String
+  merchantName     String
+  merchantCategory String
+  merchantCountry  String
+  approvedVendor   Boolean
+
+  // Time features.
+  hourOfDay Int
+  dayOfWeek Int
+  isWeekend Boolean
+
+  // Spend aggregates. Each includes the current transaction's amount.
+  employeeDailySpendCents           Int
+  employeeMonthlySpendCents         Int
+  departmentMonthlySpendCents       Int
+  employeeCategoryMonthlySpendCents Int
+
+  // Velocity and duplicate counts. Prior rows only, current row excluded.
+  employeeTxnCount24h         Int
+  employeeTxnCount7d          Int
+  employeeMerchantTxnCount30d Int
+  duplicateCount48h           Int
+
+  // Behavior features.
+  amountZscore    Float
+  isNewMerchant   Boolean
+  countryMismatch Boolean
+  isStory         Boolean @default(false)
+
+  // Derived outcome label fields. They travel in the event payload and are
+  // persisted for metrics and optimizer scoring only; they never enter
+  // `PolicyContext` or the evaluator.
+  riskOutcome    String    @default("unknown")
+  riskType       String    @default("none")
+  outcomeSource  String    @default("pending")
+  labelMaturedAt DateTime?
+
+  // Decision-time risk-engine score: report-only. Never read by a policy rule,
+  // and absent when the payload carried no score.
+  riskScore         Int?
+  riskEngineVersion String?
+  riskScoreAsOf     DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([featureVersion, occurredAt])
+  @@index([occurredAt])
+  @@index([employeeId, occurredAt])
+  @@index([merchantId, occurredAt])
+  @@index([departmentId])
+  @@index([merchantCategory])
+  @@index([amountCents])
+}
+
+// Dataset metadata for the live analytics store. A single row with id
+// `current`, written by the pipeline when it catches up; the `fingerprint` is
+// the ledger-side deterministic fingerprint the event stream reproduces.
+model FeatureMeta {
+  id                String    @id
+  featureVersion    String
+  fingerprint       String
+  seed              Int
+  rowCount          Int
+  lastTransactionAt DateTime?
+  labelAsOf         DateTime?
+  riskEngineVersion String?
+  calibration       Json?
+  updatedAt         DateTime  @default(now()) @updatedAt
+}
+
+// Ingest watermark and counters for the pipeline health/summary. A single row
+// with id `current`: `lastProcessedEventAt` is the watermark (the newest event
+// publication time the consumer has fully processed), `processedEventCount` is
+// the number of processed events, `lastEventId` traces the last event, and
+// `updatedAt` is the write time. Lag is derived from this row against the
+// ledger totals exposed by the ledger service; the analytics store never reads
+// db-ledger directly.
+model IngestState {
+  id                   String    @id
+  lastProcessedEventAt DateTime?
+  processedEventCount  Int       @default(0)
+  lastEventId          String?
+  updatedAt            DateTime  @default(now()) @updatedAt
+}

@@ -26,6 +26,8 @@
     "db:generate:ledger": "npm run db:generate --workspace apps/ledger",
     "db:migrate:ledger": "npm run db:migrate --workspace apps/ledger",
     "db:seed:ledger": "npm run db:seed --workspace apps/ledger",
+    "db:generate:analytics": "npm run db:generate:analytics --workspace apps/simopt",
+    "db:migrate:analytics": "npm run db:migrate:analytics --workspace apps/simopt",
     "test": "vitest run",
     "pretest": "npm run db:generate:ledger",
     "test:watch": "vitest",
