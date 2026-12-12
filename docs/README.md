@@ -6,13 +6,14 @@
 
 1. `openspec/specs/` — how the system behaves today. Authoritative.
 2. `openspec/changes/` — planned changes and their delta specs. While a change is in flight, its delta specs are the target; `openspec/specs/` stays the current behavior until the change is archived.
-3. `docs/demo.md` — the current click-by-click demo.
-4. `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
-5. `docs/rollback-clickhouse.md` — how to return the analytics store to Postgres (code revert plus
+3. [`docs/architecture.md`](architecture.md) — the current topology, deployment, components, flows, data model, and API inventory as Mermaid diagrams. Explanatory orientation, not a contract.
+4. `docs/demo.md` — the current click-by-click demo.
+5. `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
+6. `docs/rollback-clickhouse.md` — how to return the analytics store to Postgres (code revert plus
    re-drain) and the evidence that the reference rows are rebuilt exactly.
-6. `docs/decisions.md` — current decisions and rejected alternatives.
-7. `docs/backlog.md` — deferred work and revisit triggers.
-8. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
+7. `docs/decisions.md` — current decisions and rejected alternatives.
+8. `docs/backlog.md` — deferred work and revisit triggers.
+9. `docs/research/` — historical research, comparisons, and scale notes. Not authoritative.
 
 `AGENTS.md` contains the operating rules for changing the code.
 
@@ -85,6 +86,7 @@ openspec view               # dashboard
 
 | File | Purpose |
 | --- | --- |
+| [`architecture.md`](architecture.md) | Current topology, deployment, components, ingestion and behavior flows, data model, and the API inventory as committed Mermaid diagrams; links the specs, schemas, and route sources |
 | `demo.md` | Three-minute demo script using the current seed and optimizer result |
 | `labels.md` | Outcome-event labels, the 90-day window, the risk-engine score, and assumptions |
 | `decisions.md` | Current decisions, rejected alternatives, and upgrade paths |

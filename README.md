@@ -2,7 +2,7 @@
 
 Corporate spending policy manager: versioned policies, a deterministic simulator, and a guarded optimizer over seeded transaction history.
 
-Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over three Postgres stores and the ClickHouse analytics store. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
+Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over three Postgres stores and the ClickHouse analytics store. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible. The diagrams for all of it — containers, deployment, components, ingestion, evaluation, simulation, optimizer, policy lifecycle, and the data model, plus the API inventory — are in [`docs/architecture.md`](docs/architecture.md).
 
 > **Status.** The split is implemented and archived: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), three Postgres stores plus ClickHouse, the multi-target Dockerfile, and the eight-service Compose stack. `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy, the orchestrated reset with its synchronous drain, the baseline replay, the default optimizer, accept/compare/draft replay, the activation contract, and a final reset that restores the seeded baseline policy. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
 >
@@ -295,7 +295,8 @@ route handler of its own.
 ## Docs
 
 - `openspec/specs/` — current behavior contract; start here.
-- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` holds the ClickHouse change in flight.
+- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` is archived under `openspec/changes/archive/`.
+- [`docs/architecture.md`](docs/architecture.md) — current diagrams (containers, deployment, components, ingestion, evaluation, simulation, optimizer, lifecycle, data model) and the API inventory; explanatory, not a contract.
 - `docs/demo.md` — current demo script.
 - `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
 - `docs/rollback-clickhouse.md` — returning the analytics store to Postgres, with the verified evidence.

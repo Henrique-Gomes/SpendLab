@@ -121,6 +121,7 @@ Per-store: `db:{generate,migrate}:{ledger,control,analytics}` and `db:seed:ledge
 | `openspec/specs/` | Current behavior contract, one spec per capability |
 | `openspec/changes/` | Planned changes and archived baselines |
 | `docs/` | Demo, decisions, backlog, historical research |
+| [`docs/architecture.md`](docs/architecture.md) | Current Mermaid diagrams — containers, deployment, components, ingestion, evaluation, simulation, optimizer, policy lifecycle, data model — plus the API inventory. Explanatory: links the specs, schemas, and route sources; not a contract |
 
 ## Evaluation
 
