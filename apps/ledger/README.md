@@ -3,12 +3,13 @@
 Fastify service that owns `db-ledger`: transaction intake, the deterministic seed
 loader, the `TransactionCreated` v1 publisher, health, and reset.
 
-> **Status: phase 3.3 commit-then-publish.** `GET /health` and `POST /transactions`
+> **Status: phase 3.5 deterministic seed.** `GET /health` and `POST /transactions`
 > exist, backed by the ledger Prisma schema (`prisma/ledger/schema.prisma`) and its
-> initial migration, and every committed row is published as one
-> `TransactionCreated` v1 event to the pg-boss queue in `db-queue`. The
-> deterministic seed loader (3.5), the queue probe and ledger totals (3.4), and
-> `POST /admin/reset` (3.4) are still pending.
+> initial migration, every committed row is published as one
+> `TransactionCreated` v1 event to the pg-boss queue in `db-queue`, and
+> `npm run db:seed:ledger` loads the documented 30,010-row dataset through the
+> ingest path. The queue probe and ledger totals on `/health` and
+> `POST /admin/reset` are still pending (task 3.4).
 
 ## Ledger schema
 
@@ -59,12 +60,22 @@ npm run build:ledger       # generate the Prisma client, tsc -> apps/ledger/dist
 npm run start:ledger       # node dist/server.js
 npm run db:generate:ledger # generate the ledger Prisma client
 npm run db:migrate:ledger  # prisma migrate deploy against LEDGER_DATABASE_URL
+npm run db:seed:ledger     # load the deterministic dataset through the ingest path
 ```
 
 Or from `apps/ledger`: `npm run dev`, `npm run build`, `npm run typecheck`,
-`npm run start`, `npm run db:generate`, `npm run db:migrate`, and
-`npm run db:migrate:dev` (creates a new migration). The root `db:generate` and
-`db:migrate` still operate on the single-app root schema.
+`npm run start`, `npm run db:generate`, `npm run db:migrate`,
+`npm run db:migrate:dev` (creates a new migration), and `npm run db:seed`. The
+root `db:generate`, `db:migrate`, and `db:seed` still operate on the single-app
+root schema and the pre-split web seed.
+
+The ledger app is type-checked and compiled with `module: ESNext` +
+`moduleResolution: Bundler` because the deterministic seed consumes
+`@spendlab/domain`, which ships TypeScript sources rather than a build. Every
+relative import in the service still carries its `.js` extension, so the emitted
+`dist/` runs under plain Node. `src/seed/` is excluded from `tsconfig.build.json`:
+the seed is a `tsx` entrypoint (like the root `db:seed`) and its
+`@spendlab/domain/*` imports only resolve through `tsx`.
 
 ## `POST /transactions`
 
@@ -240,10 +251,11 @@ id, and `field` is the dot path inside the row.
   write first and only then hands the committed rows, in request order, to the
   publisher. The publisher is a required dependency (no silent no-op) and the
   route depends on the `IngestService` interface, not on Prisma or the queue.
-- **Seed reuse.** Task 3.5 can call `parseIngestRequest`/`createIngestBatch` plus
-  the ingest service in process for the 30,010 rows, or post batches over HTTP.
-  Both paths use the same validator and atomic writer, so the seed cannot bypass
-  intake.
+- **Seed reuse.** `npm run db:seed:ledger` calls `parseIngestRequest` and the
+  ingest service in process for the 30,010 rows (see
+  [Deterministic seed](#deterministic-seed-npm-run-dbseedledger)), so the seed
+  goes through exactly the same validator and atomic writer as an HTTP batch and
+  cannot bypass intake.
 
 ## `TransactionCreated` v1 publisher
 
@@ -348,6 +360,112 @@ queue. `POST /transactions` awaits the enqueue itself (so a returned 201 means
 the events are in the queue), which is what makes the seed and the golden-path
 drain deterministic.
 
+## Deterministic seed (`npm run db:seed:ledger`)
+
+The ledger owns the seed. `npm run db:seed:ledger` generates the documented
+dataset and loads it through the ingest path, so every committed transaction is
+published exactly once as a `TransactionCreated` v1 event.
+
+### What it generates
+
+| Property | Value |
+| --- | --- |
+| RNG seed | `1337` (`mulberry32`, fixed draw order, no `Math.random`, no `Date.now`) |
+| Feature version | `features-v1` |
+| Occurrence window | 2025-01-01 → 2025-11-30 |
+| Transactions | 30,010 (29,992 base + 10 story + 8 support) |
+| Employees | 107 (100 generated + 7 story employees) |
+| Merchants | 207 (200 generated + 7 story merchants) |
+| Departments | 8 |
+| Merchant categories | 9 |
+| Total spend | $4,640,582.00 (464,058,200 cents) |
+| Ledger fingerprint | `63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb` |
+
+The generator is a verbatim port of the pre-split `apps/web/src/lib/seed.ts`
+(generator, constants, and draw order) into `src/seed/dataset.ts`. Do not reorder
+a draw without expecting a different fingerprint.
+
+### How it loads
+
+- `src/seed/dataset.ts` — pure generator. It also builds the reference feature
+  rows **in memory** to derive the outcome labels (synthetic outcome events →
+  `deriveLabels` at `DEFAULT_LABEL_AS_OF`, 2026-02-28) and the risk-engine score
+  (`risk-engine-sim@1`), exactly as the pre-split seed did.
+- `src/seed/seed.ts` — validates each 2,000-row batch with `parseIngestRequest`
+  and commits it through `createIngestService`, the same validator and atomic
+  writer `POST /transactions` uses. 16 batches, 30,010 commits, 30,010 events.
+- `src/seed/ledger-meta.ts` — reads the committed totals and upserts the single
+  `LedgerMeta` row (id `current`).
+- `src/seed/main.ts` — `tsx` entrypoint wiring the Prisma writer, the pg-boss
+  publisher, and the meta store.
+
+Labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) and the
+risk-engine fields travel **in the event payload** for metrics only; they never
+enter `PolicyContext` or the evaluator. Everything analytics-only — feature rows,
+spend aggregates, velocity/duplicate counts, z-score, new-merchant and
+country-mismatch flags, `OutcomeEvent`, `FeatureMeta`, policies, policy versions,
+and metrics — is computed in memory or not at all, and is never written to
+`db-ledger`.
+
+### Fingerprint
+
+The fingerprint is SHA-256 over
+
+```json
+{ "seed": 1337, "featureVersion": "features-v1", "rows": 30010, "totalAmountCents": 464058200, "first": "txn_011923", "last": "txn_026200" }
+```
+
+where `first`/`last` are the first and last transaction ids in occurred-time
+order. The loader computes it from the **committed ledger** (`count`, `sum`,
+and the first/last rows), compares it with the documented reference, and fails
+with a non-zero exit code when they differ. The verified value is stored in
+`LedgerMeta` with the seed, feature version, row count, and last occurrence time.
+
+### Idempotency and failure behavior
+
+- Re-running against an already-seeded ledger is safe: committed ids come back as
+  row-level `rejected` duplicates, nothing is republished, and the fingerprint is
+  unchanged. Reseeding from scratch is the reset flow's job (task 3.4), which
+  truncates before calling the loader.
+- A publish failure does not fail the seed or roll back a commit; the loss is
+  counted (`eventsFailed`) and logged, matching the ingestion spec.
+- An unreachable `db-ledger` or a fingerprint mismatch fails the run; an unset
+  `QUEUE_DATABASE_URL` still commits the rows and warns.
+
+### Output
+
+```bash
+LEDGER_DATABASE_URL='postgresql://…/spendlab?schema=public' \
+QUEUE_DATABASE_URL='postgresql://…/spendlab_queue' \
+  npm run db:seed:ledger
+```
+
+```json
+{
+  "seed": 1337,
+  "featureVersion": "features-v1",
+  "fingerprint": "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
+  "fingerprintVerified": true,
+  "transactions": 30010,
+  "totalAmountCents": 464058200,
+  "firstTransactionId": "txn_011923",
+  "lastTransactionId": "txn_026200",
+  "lastTransactionAt": "2025-11-30T23:56:00.000Z",
+  "generatedTransactions": 30010,
+  "employees": 107,
+  "merchants": 207,
+  "departments": 8,
+  "categories": 9,
+  "storyTransactions": 10,
+  "supportTransactions": 8,
+  "batches": 16,
+  "accepted": 30010,
+  "rejected": 0,
+  "eventsPublished": 30010,
+  "eventsFailed": 0
+}
+```
+
 ## `GET /health`
 
 Probes `db-ledger` with `SELECT 1`. Connectivity only in this phase: seed totals
@@ -385,19 +503,22 @@ reachable.
 Unit tests need no database:
 
 ```bash
-npx vitest run apps/ledger/src/events apps/ledger/src/transactions
+npx vitest run apps/ledger/src/events apps/ledger/src/transactions apps/ledger/src/seed
 ```
 
 They cover the event envelope, the publisher (lazy connect, queue options,
 one job per row, chunking, insert/start failures, missing URL, close), the
 service seam (commit order, request order, publish failure swallowed), the
-route behavior, and the intake validator.
+route behavior, the intake validator, the deterministic dataset (counts, total
+spend, reference fingerprint, label/risk fields, contract-valid ingest rows), and
+the seed loader (batching, fingerprint verification, idempotent re-run, accepted
+publish loss, loud failure when the ledger does not hold the reference dataset).
 
 The integration suite runs only when the test URLs point at disposable
 databases: `LEDGER_TEST_DATABASE_URL` (migrated ledger schema) and, for the
-publisher cases, `QUEUE_TEST_DATABASE_URL` (empty database; pg-boss migrates its
-own schema). Both suites truncate tables between cases, so never point them at
-the sandbox databases:
+publisher and seed cases, `QUEUE_TEST_DATABASE_URL` (empty database; pg-boss
+migrates its own schema). All suites truncate tables between cases, so never
+point them at the sandbox databases:
 
 ```bash
 docker run -d --rm --name spendlab-ledger-test \
@@ -429,4 +550,8 @@ one shared `publishedAt` and unique `eventId`s per request, a re-post that
 publishes nothing, a mixed batch that publishes only the accepted row, an invalid
 batch that publishes nothing, the queue row (`retryLimit 0`, no dead-letter),
 a publish failure that keeps the committed rows and answers 201, and publication
-through the `buildServer` wiring.
+through the `buildServer` wiring. The seed cases load the real dataset through the
+real writer and publisher and assert 30,010 ledger rows, 107 employees, 207
+merchants, 8 departments, 9 categories, $4,640,582.00, the reference fingerprint
+in `LedgerMeta`, no analytics/policy tables, 30,010 queued v1 events, and an
+identical rerun after a truncate.

@@ -1,16 +1,17 @@
 /**
- * Ledger Postgres integration suite: atomic intake and commit-then-publish.
+ * Ledger Postgres integration suite: atomic intake, commit-then-publish, and the
+ * deterministic seed loader.
  *
  * The intake suite is skipped unless `LEDGER_TEST_DATABASE_URL` points at a
- * disposable database with the ledger migration applied; the publisher suite
- * additionally needs `QUEUE_TEST_DATABASE_URL`, an empty database where pg-boss
- * migrates its own `pgboss` schema:
+ * disposable database with the ledger migration applied; the publisher and seed
+ * suites additionally need `QUEUE_TEST_DATABASE_URL`, an empty database where
+ * pg-boss migrates its own `pgboss` schema:
  *
  *   LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate --workspace apps/ledger
  *   LEDGER_TEST_DATABASE_URL=postgresql://... QUEUE_TEST_DATABASE_URL=postgresql://... \
  *     npx vitest run apps/ledger/src/transactions
  *
- * Both suites live in one file on purpose: they truncate the same ledger tables,
+ * All suites live in one file on purpose: they truncate the same ledger tables,
  * and vitest runs test files in parallel, so two files against one disposable
  * database would race. Neither suite ever points at the sandbox databases.
  */
@@ -29,6 +30,13 @@ import {
   TRANSACTION_CREATED_SCHEMA_VERSION,
   type TransactionCreatedEventV1,
 } from "../events/transaction-created.js";
+import {
+  EXPECTED_TOTAL_AMOUNT_CENTS,
+  EXPECTED_TRANSACTIONS,
+  REFERENCE_FINGERPRINT,
+} from "../seed/dataset.js";
+import { createPrismaLedgerMetaStore } from "../seed/ledger-meta.js";
+import { seedLedger } from "../seed/seed.js";
 import { buildServer } from "../server.js";
 import type { ErrorEnvelope, IngestResponse, IngestTransactionRequest } from "./contract.js";
 import { createPrismaTransactionWriter } from "./prisma-writer.js";
@@ -132,7 +140,7 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
   beforeEach(async () => {
     published.length = 0;
     await prisma.$executeRawUnsafe(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department" CASCADE',
+      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
     );
   });
 
@@ -490,7 +498,7 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
 
   beforeEach(async () => {
     await prisma.$executeRawUnsafe(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department" CASCADE',
+      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
     );
     if (await queueTableExists()) {
       await queue.query("TRUNCATE TABLE pgboss.job");
@@ -776,4 +784,237 @@ describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () =
       await server.close();
     }
   });
+});
+
+/**
+ * The deterministic seed loader against a real ledger and queue.
+ *
+ * Every case builds the full 30,010-row dataset twice or more, so the timeout is
+ * generous; the suite is skipped without both test URLs.
+ */
+describeWithQueue("deterministic ledger seed (Postgres ledger + queue)", () => {
+  const databaseUrl = TEST_DATABASE_URL as string;
+  const queueUrl = TEST_QUEUE_DATABASE_URL as string;
+
+  let prisma: PrismaClient;
+  let queue: Pool;
+
+  /** Ledger tables the seed is allowed to touch, in `information_schema` order. */
+  const LEDGER_TABLES = ["Department", "Employee", "LedgerMeta", "Merchant", "Transaction"];
+
+  async function truncateLedger(): Promise<void> {
+    await prisma.$executeRawUnsafe(
+      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
+    );
+  }
+
+  async function truncateQueue(): Promise<void> {
+    const { rows } = await queue.query<{ exists: boolean }>(
+      "SELECT to_regclass('pgboss.job') IS NOT NULL AS exists",
+    );
+    if (rows[0]?.exists === true) {
+      await queue.query("TRUNCATE TABLE pgboss.job");
+    }
+  }
+
+  /** Seed through the real writer, real pg-boss publisher, and real meta store. */
+  async function runSeed(): Promise<Awaited<ReturnType<typeof seedLedger>>> {
+    const publisher = createPgBossPublisher({ queueDatabaseUrl: queueUrl });
+    const meta = createPrismaLedgerMetaStore(databaseUrl);
+    try {
+      return await seedLedger({
+        ingest: createIngestService(createPrismaTransactionWriter(databaseUrl), publisher),
+        meta,
+        logger: { info() {}, error() {} },
+      });
+    } finally {
+      await publisher.close();
+      await meta.close();
+    }
+  }
+
+  async function ledgerCounts(): Promise<{
+    transactions: number;
+    employees: number;
+    merchants: number;
+    departments: number;
+    categories: number;
+    totalAmountCents: number;
+    storyTransactions: number;
+  }> {
+    const [transactions, employees, merchants, departments, storyTransactions, aggregate] =
+      await Promise.all([
+        prisma.transaction.count(),
+        prisma.employee.count(),
+        prisma.merchant.count(),
+        prisma.department.count(),
+        prisma.transaction.count({ where: { isStory: true } }),
+        prisma.transaction.aggregate({ _sum: { amountCents: true } }),
+      ]);
+    const categories = await prisma.merchant.findMany({
+      distinct: ["category"],
+      select: { category: true },
+    });
+    return {
+      transactions,
+      employees,
+      merchants,
+      departments,
+      categories: categories.length,
+      totalAmountCents: aggregate._sum.amountCents ?? 0,
+      storyTransactions,
+    };
+  }
+
+  async function queueEvents(): Promise<QueueJobRow[]> {
+    const { rows } = await queue.query<QueueJobRow>(
+      "SELECT id, name, data, retry_limit, retry_delay, retry_backoff, dead_letter, state FROM pgboss.job ORDER BY created_on, id",
+    );
+    return rows;
+  }
+
+  beforeAll(async () => {
+    prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+    await prisma.$connect();
+    try {
+      await prisma.$queryRawUnsafe('SELECT 1 FROM "Transaction" LIMIT 1');
+    } catch (error) {
+      throw new Error(
+        "LEDGER_TEST_DATABASE_URL does not have the ledger schema; run `LEDGER_DATABASE_URL=<url> npm run db:migrate --workspace apps/ledger` first",
+        { cause: error },
+      );
+    }
+
+    queue = new Pool({ connectionString: queueUrl, max: 2 });
+    await queue.query("SELECT 1");
+  });
+
+  beforeEach(async () => {
+    await truncateLedger();
+    await truncateQueue();
+  });
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+    await queue?.end();
+  });
+
+  it(
+    "loads the documented dataset through the ingest path and stores the fingerprint",
+    async () => {
+      const result = await runSeed();
+
+      expect(result.transactions).toBe(EXPECTED_TRANSACTIONS);
+      expect(result.accepted).toBe(EXPECTED_TRANSACTIONS);
+      expect(result.rejected).toBe(0);
+      expect(result.eventsPublished).toBe(EXPECTED_TRANSACTIONS);
+      expect(result.eventsFailed).toBe(0);
+      expect(result.fingerprint).toBe(REFERENCE_FINGERPRINT);
+      expect(result.fingerprintVerified).toBe(true);
+
+      // Asserted straight from Postgres, not from the loader's own summary.
+      expect(await ledgerCounts()).toEqual({
+        transactions: 30_010,
+        employees: 107,
+        merchants: 207,
+        departments: 8,
+        categories: 9,
+        totalAmountCents: EXPECTED_TOTAL_AMOUNT_CENTS,
+        storyTransactions: 10,
+      });
+
+      const meta = await prisma.ledgerMeta.findUniqueOrThrow({ where: { id: "current" } });
+      expect(meta).toMatchObject({
+        seed: 1337,
+        featureVersion: "features-v1",
+        fingerprint: REFERENCE_FINGERPRINT,
+        rowCount: 30_010,
+      });
+      expect(meta.lastTransactionAt?.toISOString()).toBe("2025-11-30T23:56:00.000Z");
+
+      // The ledger owns transactions and master data only.
+      const tables = await prisma.$queryRawUnsafe<{ table_name: string }[]>(
+        `SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name <> '_prisma_migrations'
+          ORDER BY table_name`,
+      );
+      expect(tables.map((row) => row.table_name)).toEqual(LEDGER_TABLES);
+
+      // One event per committed transaction, no duplicates, retries off.
+      const jobs = await queueEvents();
+      expect(jobs).toHaveLength(EXPECTED_TRANSACTIONS);
+      expect(new Set(jobs.map((job) => job.data.transaction.id)).size).toBe(EXPECTED_TRANSACTIONS);
+      expect(
+        jobs.every(
+          (job) =>
+            job.name === TRANSACTION_CREATED_QUEUE &&
+            job.retry_limit === 0 &&
+            job.data.eventType === TRANSACTION_CREATED_EVENT_TYPE &&
+            job.data.schemaVersion === TRANSACTION_CREATED_SCHEMA_VERSION,
+        ),
+      ).toBe(true);
+
+      // Labels leave the ledger inside the event, for metrics only.
+      const story = jobs.find((job) => job.data.transaction.id === "txn_story_near");
+      expect(story?.data.transaction).toMatchObject({
+        amountCents: 48_000,
+        isStory: true,
+        riskOutcome: "bad",
+        outcomeSource: "chargeback",
+        riskType: "high_amount",
+        riskEngineVersion: "risk-engine-sim@1",
+        riskScoreAsOf: "2025-11-18T14:00:00.000Z",
+      });
+      expect(story?.data.transaction.labelMaturedAt).toBe("2026-02-16T14:00:00.000Z");
+    },
+    600_000,
+  );
+
+  it(
+    "is deterministic after a truncate: same rows, same fingerprint, same events",
+    async () => {
+      const first = await runSeed();
+      expect(first.fingerprint).toBe(REFERENCE_FINGERPRINT);
+      const firstRows = await prisma.transaction.findMany({
+        orderBy: { id: "asc" },
+        select: {
+          id: true,
+          employeeId: true,
+          merchantId: true,
+          amountCents: true,
+          occurredAt: true,
+          riskOutcome: true,
+          outcomeSource: true,
+          riskScore: true,
+          labelMaturedAt: true,
+        },
+      });
+
+      await truncateLedger();
+      await truncateQueue();
+      expect(await prisma.transaction.count()).toBe(0);
+
+      const second = await runSeed();
+      const secondRows = await prisma.transaction.findMany({
+        orderBy: { id: "asc" },
+        select: {
+          id: true,
+          employeeId: true,
+          merchantId: true,
+          amountCents: true,
+          occurredAt: true,
+          riskOutcome: true,
+          outcomeSource: true,
+          riskScore: true,
+          labelMaturedAt: true,
+        },
+      });
+
+      expect(second.fingerprint).toBe(first.fingerprint);
+      expect(second.totalAmountCents).toBe(first.totalAmountCents);
+      expect(secondRows).toEqual(firstRows);
+      expect(await queueEvents()).toHaveLength(EXPECTED_TRANSACTIONS);
+    },
+    600_000,
+  );
 });

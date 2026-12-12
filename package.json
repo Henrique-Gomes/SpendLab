@@ -25,6 +25,7 @@
     "db:seed": "tsx prisma/seed.ts",
     "db:generate:ledger": "npm run db:generate --workspace apps/ledger",
     "db:migrate:ledger": "npm run db:migrate --workspace apps/ledger",
+    "db:seed:ledger": "npm run db:seed --workspace apps/ledger",
     "test": "vitest run",
     "pretest": "npm run db:generate:ledger",
     "test:watch": "vitest",
