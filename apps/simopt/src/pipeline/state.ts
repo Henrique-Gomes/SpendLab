@@ -1,16 +1,19 @@
 /**
- * The pipeline state health and the data summary report (task 4.5).
+ * The pipeline state health and the data summary report (task 4.5; outcome
+ * state in `transaction-outcomes` phase 2).
  *
  * Both endpoints answer "how far behind is analytics" the same way, so the body
  * is assembled once, here, and the routes only decide status codes.
  *
  * ## Lag definition
  *
- *     lag = max(0, ledger transactions − analytics feature rows)
+ *     lag        = max(0, ledger transactions − analytics feature rows)
+ *     outcomeLag = max(0, ledger outcomes     − analytics outcome rows)
  *
- * That is the number of committed ledger transactions that have no analytics
- * feature row yet: the undrained events. The definition is deliberately *not*
- * the `IngestState.processedEventCount`, and not a queue depth:
+ * The two are independent: transactions flow through `TransactionCreated` and
+ * `ingest_state`, outcomes through `OutcomeObserved` and `outcome_ingest_state`.
+ * Either stream can be behind without the other. The definition is deliberately
+ * *not* the `processedEventCount`, and not a queue depth:
  *
  * - `processedEventCount` counts applied events, so a duplicate delivery counts
  *   twice while leaving one row. A redelivered event would make the counter
@@ -32,9 +35,9 @@
  *   to zero instead of reporting a negative lag. The two counts stay in the body,
  *   so the surplus is visible without a negative number;
  * - when the ledger is unknown (unset `LEDGER_URL`, refused connection, timeout,
- *   non-200), `lag` is `null`. It is never zero: an unknown ledger means lag is
- *   unmeasured, and reporting zero would claim a caught-up pipeline we cannot
- *   see.
+ *   non-200), both lags are `null`. They are never zero: an unknown ledger means
+ *   lag is unmeasured, and reporting zero would claim a caught-up pipeline we
+ *   cannot see.
  */
 
 import type {
@@ -62,6 +65,8 @@ export interface LedgerBody {
   status: typeof LEDGER_STATUS_UP | typeof LEDGER_STATUS_UNKNOWN;
   /** Committed ledger transactions; `null` when the ledger is unknown. */
   transactions: number | null;
+  /** Append-only source outcomes in `transaction_outcomes`; `null` when unknown. */
+  outcomes: number | null;
   employees: number | null;
   merchants: number | null;
   departments: number | null;
@@ -82,16 +87,22 @@ export interface LedgerBody {
 export interface PipelineState {
   /** `FeatureMeta`; `null` until the first batch is applied. */
   dataset: DatasetMetadata | null;
-  /** `IngestState` watermark and counters. */
+  /** Transaction ingest watermark and counters. */
   ingest: IngestWatermark;
+  /** Outcome ingest watermark and counters; independent of `ingest`. */
+  outcomeIngest: IngestWatermark;
   /** Rows in `PolicyFeatureRow` (one live row per delivered transaction). */
   featureRows: number;
+  /** Rows in the `transaction_outcomes` replica after `FINAL`. */
+  outcomeRows: number;
   /** Analytics transaction totals: count, amount, window, story count. */
   transactions: AnalyticsTotals;
   /** Ledger totals, or the reason they are unknown. */
   ledger: LedgerBody;
-  /** Undrained events; `null` when the ledger is unknown. */
+  /** Undrained transaction events; `null` when the ledger is unknown. */
   lag: number | null;
+  /** Unreplicated outcome observations; `null` when the ledger is unknown. */
+  outcomeLag: number | null;
 }
 
 /**
@@ -109,6 +120,7 @@ function ledgerBodyFrom(totals: LedgerTotals): LedgerBody {
   return {
     status: LEDGER_STATUS_UP,
     transactions: totals.transactions,
+    outcomes: totals.outcomes,
     employees: totals.employees,
     merchants: totals.merchants,
     departments: totals.departments,
@@ -127,6 +139,7 @@ export function unknownLedger(error: string): LedgerBody {
   return {
     status: LEDGER_STATUS_UNKNOWN,
     transactions: null,
+    outcomes: null,
     employees: null,
     merchants: null,
     departments: null,
@@ -152,12 +165,18 @@ export function pipelineState(stats: AnalyticsStats, ledger: LedgerRead): Pipeli
   return {
     dataset: stats.dataset,
     ingest: stats.ingest,
+    outcomeIngest: stats.outcomeIngest,
     featureRows: stats.featureRows,
+    outcomeRows: stats.outcomeRows,
     transactions: stats.transactions,
     ledger: ledgerRead,
     lag:
       ledger.status === LEDGER_STATUS_UP
         ? computeLag(ledger.totals.transactions, stats.featureRows)
+        : null,
+    outcomeLag:
+      ledger.status === LEDGER_STATUS_UP
+        ? computeLag(ledger.totals.outcomes, stats.outcomeRows)
         : null,
   };
 }

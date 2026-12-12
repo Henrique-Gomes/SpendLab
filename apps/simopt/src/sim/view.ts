@@ -10,8 +10,9 @@
  *   none) but the response contract has always had a number; an absent score is
  *   reported as `0`, which is the report-only "no signal" value and never feeds a
  *   rule.
- * - `labelMaturedAt` is nullable in the store; the label view resolves it
- *   (`occurredAt + 90 days` when absent), and these builders only serialize it.
+ * - the label fields come from the shared label view (`src/sim/labels.ts`),
+ *   which is the temporary `unknown`/`pending` view until phase 3 derives labels
+ *   from the `transaction_outcomes` replica. These builders only serialize it.
  *
  * The label fields are attached here and nowhere else: the evaluator receives a
  * `PolicyContext` built from the row, never from a `RowLabel`.

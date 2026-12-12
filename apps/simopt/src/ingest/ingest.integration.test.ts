@@ -62,10 +62,6 @@ interface EventOverrides {
   employeeCountry?: string;
   merchantCountry?: string;
   approvedVendor?: boolean;
-  riskOutcome?: string;
-  riskType?: string;
-  outcomeSource?: string;
-  labelMaturedAt?: string | null;
   riskScore?: number | null;
   riskEngineVersion?: string | null;
   riskScoreAsOf?: string | null;
@@ -103,10 +99,6 @@ function transactionCreated(
         country: overrides.merchantCountry ?? "US",
         approvedVendor: overrides.approvedVendor ?? false,
       },
-      riskOutcome: overrides.riskOutcome ?? "unknown",
-      riskType: overrides.riskType ?? "none",
-      outcomeSource: overrides.outcomeSource ?? "pending",
-      labelMaturedAt: overrides.labelMaturedAt ?? null,
       riskScore: overrides.riskScore ?? null,
       riskEngineVersion: overrides.riskEngineVersion ?? null,
       riskScoreAsOf: overrides.riskScoreAsOf ?? null,
@@ -250,7 +242,7 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
 
     const outcome = await consumer.pollOnce();
 
-    expect(outcome).toEqual({ received: 4, processed: 4, dropped: 0 });
+    expect(outcome).toEqual({ received: 4, processed: 4, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     // One ordered batch reached the store: occurredAt ascending, id breaking ties.
     expect(recorded.map((batch) => batch.transactionIds)).toEqual([
       ["txn_a", "txn_b", "txn_c", "txn_d"],
@@ -282,7 +274,7 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
     });
     await publish([duplicate, duplicate]);
 
-    expect(await consumer.pollOnce()).toEqual({ received: 2, processed: 2, dropped: 0 });
+    expect(await consumer.pollOnce()).toEqual({ received: 2, processed: 2, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
 
     let rows = await featureRows();
     expect(rows).toHaveLength(1);
@@ -291,7 +283,7 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
 
     // A redelivery in a later micro-batch updates the same logical row.
     await publish([{ ...duplicate, eventId: "event-second" }]);
-    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0 });
+    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
 
     rows = await featureRows();
     expect(rows).toHaveLength(1);
@@ -307,7 +299,7 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
 
     const outcome = await consumer.pollOnce();
 
-    expect(outcome).toEqual({ received: 2, processed: 1, dropped: 1 });
+    expect(outcome).toEqual({ received: 2, processed: 1, dropped: 1, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_ok"]);
     // The dropped event leaves a gap: the watermark counts only applied events.
     expect(await ingestState()).toMatchObject({
@@ -325,12 +317,12 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
       transactionCreated("txn_good", { occurredAt: "2025-04-01T08:00:00.000Z" }),
     ]);
 
-    expect(await consumer.pollOnce()).toEqual({ received: 3, processed: 1, dropped: 2 });
+    expect(await consumer.pollOnce()).toEqual({ received: 3, processed: 1, dropped: 2, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_good"]);
 
     // The consumer is still alive: the next batch is processed normally.
     await publish([transactionCreated("txn_next", { occurredAt: "2025-05-01T08:00:00.000Z" })]);
-    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0 });
+    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect((await featureRows()).map((row) => row.transactionId)).toEqual([
       "txn_good",
       "txn_next",
@@ -375,10 +367,6 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
         employeeCountry: "GB",
         merchantCountry: "DE",
         approvedVendor: true,
-        riskOutcome: "bad",
-        riskType: "velocity",
-        outcomeSource: "chargeback",
-        labelMaturedAt: "2025-04-24T18:05:00.000Z",
         riskScore: 78,
         riskEngineVersion: "risk-engine-sim@1",
         riskScoreAsOf: "2025-02-01T18:30:00.000Z",
@@ -410,9 +398,6 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
       isWeekend: true,
       isStory: true,
       countryMismatch: true,
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
       // The pipeline recomputed the history-dependent columns. With one row in
@@ -430,7 +415,6 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
       isNewMerchant: true,
     });
     expect(row.occurredAt.toISOString()).toBe("2025-02-01T18:30:00.000Z");
-    expect(row.labelMaturedAt?.toISOString()).toBe("2025-04-24T18:05:00.000Z");
     expect(row.riskScoreAsOf?.toISOString()).toBe("2025-02-01T18:30:00.000Z");
   });
 
@@ -464,7 +448,7 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
     await publish([
       transactionCreated("txn_after", { occurredAt: "2025-05-02T08:00:00.000Z" }),
     ]);
-    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0 });
+    expect(await consumer.pollOnce()).toEqual({ received: 1, processed: 1, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect((await featureRows()).map((row) => row.transactionId)).toEqual(["txn_after"]);
     expect((await ingestState())?.processedEventCount).toBe(1);
   });
@@ -484,16 +468,22 @@ describeWithStores("ingestion consumer (ClickHouse analytics + queue)", () => {
       ]);
 
       const first: BatchOutcome = await smallBatchConsumer.pollOnce();
-      expect(first).toEqual({ received: 2, processed: 2, dropped: 0 });
+      expect(first).toEqual({ received: 2, processed: 2, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
       expect(await smallBatchConsumer.pollOnce()).toEqual({
         received: 1,
         processed: 1,
         dropped: 0,
+        outcomeReceived: 0,
+        outcomeProcessed: 0,
+        outcomeDropped: 0,
       });
       expect(await smallBatchConsumer.pollOnce()).toEqual({
         received: 0,
         processed: 0,
         dropped: 0,
+        outcomeReceived: 0,
+        outcomeProcessed: 0,
+        outcomeDropped: 0,
       });
       expect(await featureRowCount()).toBe(3);
     } finally {

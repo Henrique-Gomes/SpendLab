@@ -9,12 +9,14 @@
  * 1. **Pause ingestion.** The consumer's poll loop stops, so nothing can apply an
  *    event while analytics is truncated and the queue is rewritten (see
  *    `src/admin/ingestion.ts`).
- * 2. **Purge the queue** (`db-queue`). Events published by the previous seed, or
- *    left behind by a failed drain, must not reach the truncated analytics store.
- *    The ledger purges again before it republishes, so the events that survive are
- *    exactly the new stream.
- * 3. **Truncate analytics** (ClickHouse): `policy_feature_rows` and
- *    `ingest_state`, so the feature rows and the watermark cannot survive a
+ * 2. **Purge the queues** (`db-queue`). Events published by the previous seed or
+ *    feedback, or left behind by a failed drain, must not reach the truncated
+ *    analytics store. Both `transaction-created` and `outcome-observed` are
+ *    emptied. The ledger purges again before it republishes, so the events that
+ *    survive are exactly the new stream.
+ * 3. **Truncate analytics** (ClickHouse): `policy_feature_rows`,
+ *    `transaction_outcomes`, `ingest_state`, and `outcome_ingest_state`, so the
+ *    feature rows, the outcome replica, and both watermarks cannot survive a
  *    reseed they do not describe. The dataset metadata is derived from the rows,
  *    so it disappears with them.
  * 4. **Restore the seeded baseline** (`db-control`): delete every non-baseline
@@ -27,22 +29,24 @@
  *    transaction. Simopt never writes `db-ledger`; the ledger stays its only
  *    owner, and its summary (fingerprint, counts, events published) is what the
  *    reset verifies against.
- * 6. **Drain** the republished stream synchronously (`src/admin/drain.ts`, with
+ * 6. **Drain** the republished streams synchronously (`src/admin/drain.ts`, with
  *    the consumer still paused), so the response describes a *clean analytics
  *    state* rather than a queue that is still filling. This is the documented
  *    behavior: the reset returns only when analytics holds one feature row per
- *    reseeded transaction, and `lag` is 0. It costs the seed plus a full drain —
- *    roughly 90–120 s locally for 30,010 transactions — which is why the data
- *    screen's reset control is a deliberate, blocking action.
+ *    reseeded transaction, the replica holds one row per source outcome, and both
+ *    lags are 0. It costs the seed plus a full drain — roughly 90–120 s locally
+ *    for 30,010 transactions — which is why the data screen's reset control is a
+ *    deliberate, blocking action.
  * 7. **Resume ingestion**, on success and on failure, so a reset can never leave
  *    the consumer switched off.
  *
  * Verification after the drain (any mismatch is a 500, not a warning): the
- * analytics row count equals the ledger's transaction count, the analytics
- * dataset fingerprint equals the ledger's fingerprint, and the resulting lag is 0
- * (or `null` only when the ledger peer could not be re-read, in which case the
- * row count and fingerprint already proved the state). The drain's processed
- * count is reported and logged but not asserted: it describes who applied the
+ * analytics row count equals the ledger's transaction count, the replica outcome
+ * count equals the ledger's source outcome count, the analytics dataset
+ * fingerprint equals the ledger's fingerprint, and both resulting lags are 0 (or
+ * `null` only when the ledger peer could not be re-read, in which case the row
+ * counts and fingerprint already proved the state). The drain's processed counts
+ * are reported and logged but not asserted: they describe who applied the
  * republished events, and the reset is judged on the state it produces.
  *
  * Reset is idempotent: it empties what it rewrites, so a second call — or a call
@@ -75,17 +79,23 @@ import type { QueuePurger } from "./queue.js";
 /** What the reset cleared before the ledger reseeded. */
 export interface ResetCleared {
   /**
-   * Jobs the queue purge removed from `db-queue`.
+   * `transaction-created` jobs the queue purge removed from `db-queue`.
    *
    * `pgboss.job` rows for the ingestion queue at purge time: work that had not
    * been consumed plus completed rows pg-boss had not archived yet. Same count
    * the ledger's own purge reports.
    */
   purgedEvents: number;
+  /** `outcome-observed` jobs the queue purge removed from `db-queue`. */
+  purgedOutcomeEvents: number;
   /** `policy_feature_rows` rows removed from ClickHouse (after `FINAL`). */
   featureRows: number;
-  /** `processedEventCount` the truncated watermark had counted. */
+  /** `transaction_outcomes` replica rows removed from ClickHouse (after `FINAL`). */
+  outcomeRows: number;
+  /** Transaction `processedEventCount` the truncated watermark had counted. */
   processedEvents: number;
+  /** Outcome `processedEventCount` the truncated watermark had counted. */
+  outcomeProcessedEvents: number;
   /** Draft `PolicyVersion` rows removed from `db-control`. */
   drafts: number;
   /**
@@ -109,8 +119,10 @@ export interface ResetSummary {
   ledger: LedgerResetSummary;
   /** The synchronous drain of the republished event stream. */
   drain: DrainSummary;
-  /** Pipeline lag after the drain: `0` when the reset restored the baseline. */
+  /** Transaction lag after the drain: `0` when the reset restored the baseline. */
   lag: number | null;
+  /** Outcome replica lag after the drain: `0` when the replica matches the source. */
+  outcomeLag: number | null;
   /** Wall-clock time the whole reset took. */
   durationMs: number;
 }
@@ -183,7 +195,7 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
           "resetting the sandbox: purge the queue, truncate analytics, restore the baseline, reseed the ledger, drain",
         );
 
-        const purgedEvents = await step("queue purge failed", () => deps.queue.purge());
+        const purged = await step("queue purge failed", () => deps.queue.purge());
         const analytics: AnalyticsCleared = await step("analytics truncate failed", () =>
           deps.analytics.truncate(),
         );
@@ -222,6 +234,17 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
           );
         }
 
+        // The outcome replica is a second, independent derived table: after the
+        // drain it must hold exactly the source rows the reseed committed. In
+        // phase 2 the seeded source has no outcomes yet, so this verifies 0 = 0;
+        // phase 3's seed makes it a real parity check.
+        if (drain.outcomeRows !== ledger.dataset.outcomes) {
+          throw new ResetError(
+            `the analytics replica holds ${drain.outcomeRows} outcome rows for the ledger's ` +
+              `${ledger.dataset.outcomes} source outcomes; the outcome replica is not caught up`,
+          );
+        }
+
         if (drain.fingerprint !== null && drain.fingerprint !== ledger.dataset.fingerprint) {
           throw new ResetError(
             `the analytics fingerprint ${drain.fingerprint} does not match the ledger's ` +
@@ -235,12 +258,21 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
           );
         }
 
+        if (drain.outcomeLag !== null && drain.outcomeLag !== 0) {
+          throw new ResetError(
+            `the outcome replica still reports ${drain.outcomeLag} undrained event(s) after the drain`,
+          );
+        }
+
         const summary: ResetSummary = {
           ok: true,
           cleared: {
-            purgedEvents,
+            purgedEvents: purged.transactions,
+            purgedOutcomeEvents: purged.outcomes,
             featureRows: analytics.featureRows,
+            outcomeRows: analytics.outcomeRows,
             processedEvents: analytics.processedEvents,
+            outcomeProcessedEvents: analytics.outcomeProcessedEvents,
             drafts: control.drafts,
             versions: control.versions,
             baselineRestored: control.baselineRestored,
@@ -248,20 +280,26 @@ export function createResetService(deps: ResetServiceDeps): ResetService {
           ledger,
           drain,
           lag: drain.lag,
+          outcomeLag: drain.outcomeLag,
           durationMs: now() - startedAt,
         };
 
         deps.logger?.info(
           {
             purgedEvents: summary.cleared.purgedEvents,
+            purgedOutcomeEvents: summary.cleared.purgedOutcomeEvents,
             featureRows: summary.cleared.featureRows,
+            outcomeRows: summary.cleared.outcomeRows,
             drafts: summary.cleared.drafts,
             versions: summary.cleared.versions,
             baselineRestored: summary.cleared.baselineRestored,
             fingerprint: summary.ledger.dataset.fingerprint,
             transactions: summary.ledger.dataset.transactions,
+            outcomes: summary.ledger.dataset.outcomes,
             processed: summary.drain.processed,
+            outcomeProcessed: summary.drain.outcomeProcessed,
             lag: summary.lag,
+            outcomeLag: summary.outcomeLag,
             durationMs: summary.durationMs,
           },
           "sandbox reset complete",

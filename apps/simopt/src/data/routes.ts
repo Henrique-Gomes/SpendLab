@@ -20,12 +20,16 @@
  * - `policy`: the control store's first policy by `createdAt` — the pre-split
  *   summary's query — with its active version's stored metrics and config hash,
  *   or `null` when no policy exists;
- * - `ingest`: the `IngestState` watermark, the processed event count, and the
- *   last event id;
- * - `ledger`: the ledger's totals over HTTP, or `status: "unknown"` with the
- *   reason when the ledger service cannot be read;
- * - `lag`: undrained events (see `src/pipeline/state.ts`), or `null` when the
- *   ledger is unknown.
+ * - `outcomeRows`: the `transaction_outcomes` replica count after `FINAL`;
+ * - `ingest`: the transaction `IngestState` watermark, the processed event count,
+ *   and the last event id;
+ * - `outcomeIngest`: the independent outcome watermark, processed count, and last
+ *   event id;
+ * - `ledger`: the ledger's totals over HTTP (transactions and source outcomes),
+ *   or `status: "unknown"` with the reason when the ledger service cannot be
+ *   read;
+ * - `lag`: undrained transaction events and undrained outcome observations (see
+ *   `src/pipeline/state.ts`), or `null` when the ledger is unknown.
  *
  * Status contract:
  * - 200 with the summary, including an empty sandbox and an unknown ledger;
@@ -71,12 +75,18 @@ export interface DataSummaryBody {
   transactions: AnalyticsTotals;
   /** Rows in `PolicyFeatureRow`; equals `transactions.count` by construction. */
   featureRows: number;
-  /** `IngestState`: watermark, processed event count, last event id. */
+  /** Rows in the `transaction_outcomes` replica after `FINAL`. */
+  outcomeRows: number;
+  /** Transaction `IngestState`: watermark, processed event count, last event id. */
   ingest: IngestWatermark;
+  /** Outcome ingest state: watermark, processed event count, last event id. */
+  outcomeIngest: IngestWatermark;
   /** Ledger totals, or the reason they are unknown. */
   ledger: LedgerBody;
-  /** Undrained events; `null` when the ledger is unknown. */
+  /** Undrained transaction events; `null` when the ledger is unknown. */
   lag: number | null;
+  /** Unreplicated outcome observations; `null` when the ledger is unknown. */
+  outcomeLag: number | null;
 }
 
 /** The control-plane read the summary needs. */
@@ -108,9 +118,12 @@ export function dataSummaryBody(
     policy,
     transactions: state.transactions,
     featureRows: state.featureRows,
+    outcomeRows: state.outcomeRows,
     ingest: state.ingest,
+    outcomeIngest: state.outcomeIngest,
     ledger: state.ledger,
     lag: state.lag,
+    outcomeLag: state.outcomeLag,
   };
 }
 

@@ -34,13 +34,14 @@
  */
 
 import type { ComputedFeatures } from "@spendlab/domain/features";
-import { formatClickHouseDateTime, fromClickHouseFeatureRow, toClickHouseFeatureRow, type ClickHouseStoredFeatureRow } from "../clickhouse/mapper.js";
+import { fromClickHouseFeatureRow, toClickHouseFeatureRow, type ClickHouseStoredFeatureRow } from "../clickhouse/mapper.js";
 import {
   FEATURE_ROW_COLUMNS,
   INGEST_STATE_ROW_ID,
+  INGEST_STATE_TABLE,
   qualifiedFeatureTable,
-  qualifiedIngestStateTable,
 } from "../clickhouse/ddl.js";
+import { writeIngestState } from "../clickhouse/state.js";
 import { createClickHouseConnection } from "../clickhouse/client.js";
 import {
   createClickHouseQueryExecutor,
@@ -64,25 +65,6 @@ SELECT ${FEATURE_COLUMNS}
   FROM ${qualifiedFeatureTable(database)} FINAL
  WHERE feature_version = {featureVersion:String}
 `;
-}
-
-/** Read the singleton ingest watermark, deduplicated by `FINAL`. */
-export function selectIngestStateSql(database: string): string {
-  return `
-SELECT last_processed_event_at,
-       processed_event_count,
-       last_event_id,
-       updated_at
-  FROM ${qualifiedIngestStateTable(database)} FINAL
- WHERE id = {id:String}
-`;
-}
-
-interface IngestStateRow {
-  last_processed_event_at: string;
-  processed_event_count: number;
-  last_event_id: string;
-  updated_at: string;
 }
 
 /** The event-side payload columns, regrouped for the planner. */
@@ -192,44 +174,6 @@ export function createClickHouseFeatureStore(
     );
   }
 
-  async function readIngestState(): Promise<IngestStateRow | null> {
-    const [row] = await executor().query<IngestStateRow>(selectIngestStateSql(settings.database), {
-      id: INGEST_STATE_ROW_ID,
-    });
-    return row ?? null;
-  }
-
-  async function writeIngestState(progress: IngestProgress): Promise<void> {
-    const current = await readIngestState();
-    const currentAt = current === null ? undefined : new Date(`${current.last_processed_event_at.replace(" ", "T")}Z`);
-    const currentCount = current === null ? 0 : Number(current.processed_event_count);
-
-    // Same monotonic contract the Postgres `IngestState` upsert had: the
-    // watermark keeps the newest publication time, the counter only adds, and
-    // `lastEventId` moves together with the watermark (a tie goes to the newer
-    // batch, which is the `>=` in the old `CASE`).
-    const advances =
-      currentAt === undefined || progress.lastProcessedEventAt.getTime() >= currentAt.getTime();
-    const nextAt =
-      advances || currentAt === undefined ? progress.lastProcessedEventAt : currentAt;
-    const nextEventId =
-      advances || current === null ? progress.lastEventId : current.last_event_id;
-    const next: IngestStateRow & { id: string } = {
-      // The singleton key is written explicitly: ClickHouse fills a missing
-      // column with its type default (`''`), which would make the row invisible
-      // to the `WHERE id = 'current'` read.
-      id: INGEST_STATE_ROW_ID,
-      last_processed_event_at: formatClickHouseDateTime(nextAt),
-      processed_event_count: currentCount + progress.processedCount,
-      last_event_id: nextEventId,
-      updated_at: formatClickHouseDateTime(new Date()),
-    };
-
-    await executor().insert(qualifiedIngestStateTable(settings.database), [
-      next as unknown as Record<string, unknown>,
-    ]);
-  }
-
   async function applyBatch(
     rows: readonly FeatureRowInput[],
     progress: IngestProgress,
@@ -291,7 +235,16 @@ export function createClickHouseFeatureStore(
       );
     }
 
-    await writeIngestState(progress);
+    // The transaction watermark is written last, in its own table, so a failure
+    // before it leaves the transaction lag visible and never touches the
+    // independent outcome watermark.
+    await writeIngestState(
+      executor(),
+      settings.database,
+      INGEST_STATE_TABLE,
+      INGEST_STATE_ROW_ID,
+      progress,
+    );
   }
 
   async function close(): Promise<void> {

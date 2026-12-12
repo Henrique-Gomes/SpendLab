@@ -26,12 +26,19 @@ const DATASET = {
 function stats(featureRows: number, overrides: Partial<AnalyticsStats> = {}): AnalyticsStats {
   return {
     featureRows,
+    outcomeRows: 0,
     dataset: featureRows > 0 ? DATASET : null,
     ingest: {
       lastProcessedEventAt: featureRows > 0 ? "2025-01-15T12:00:00.000Z" : null,
       processedEventCount: featureRows,
       lastEventId: featureRows > 0 ? "event-last" : null,
       updatedAt: featureRows > 0 ? "2026-01-02T03:04:05.000Z" : null,
+    },
+    outcomeIngest: {
+      lastProcessedEventAt: null,
+      processedEventCount: 0,
+      lastEventId: null,
+      updatedAt: null,
     },
     transactions: {
       count: featureRows,
@@ -44,11 +51,12 @@ function stats(featureRows: number, overrides: Partial<AnalyticsStats> = {}): An
   };
 }
 
-function ledgerUp(transactions: number): LedgerRead {
+function ledgerUp(transactions: number, outcomes = 0): LedgerRead {
   return {
     status: "up",
     totals: {
       transactions,
+      outcomes,
       employees: 107,
       merchants: 207,
       departments: 8,
@@ -111,6 +119,7 @@ describe("pipelineState", () => {
     expect(state.ledger).toEqual({
       status: "unknown",
       transactions: null,
+      outcomes: null,
       employees: null,
       merchants: null,
       departments: null,
@@ -134,6 +143,41 @@ describe("pipelineState", () => {
     expect(state.lag).toBe(4);
   });
 
+  it("reports the outcome lag independently of the transaction lag", () => {
+    // Transactions are caught up; the outcome replica is one observation behind.
+    const state = pipelineState(
+      stats(10, {
+        outcomeRows: 2,
+        outcomeIngest: {
+          lastProcessedEventAt: "2025-01-15T12:00:09.000Z",
+          processedEventCount: 2,
+          lastEventId: "event-outcome-b",
+          updatedAt: "2026-01-02T03:04:05.000Z",
+        },
+      }),
+      ledgerUp(10, 3),
+    );
+
+    expect(state.lag).toBe(0);
+    expect(state.outcomeLag).toBe(1);
+    expect(state.outcomeRows).toBe(2);
+    expect(state.outcomeIngest.processedEventCount).toBe(2);
+    // The transaction watermark is untouched by the outcome stream.
+    expect(state.ingest.processedEventCount).toBe(10);
+  });
+
+  it("clamps an outcome surplus to zero and nulls both lags without a ledger", () => {
+    const ahead = pipelineState(stats(10, { outcomeRows: 4 }), ledgerUp(10, 3));
+    expect(ahead.outcomeLag).toBe(0);
+
+    const unknown = pipelineState(stats(10, { outcomeRows: 2 }), {
+      status: "unknown",
+      error: "LEDGER_URL is not set",
+    });
+    expect(unknown.outcomeLag).toBeNull();
+    expect(unknown.lag).toBeNull();
+  });
+
   it("keeps the analytics state when the ledger is a peer that is ahead", () => {
     // The consumer's duplicate deliveries count twice in `processedEventCount`
     // but leave one row, which is why the row count (not the counter) defines
@@ -147,9 +191,10 @@ describe("pipelineState", () => {
 
 describe("ledgerBody", () => {
   it("exposes every ledger total when the ledger answered", () => {
-    expect(ledgerBody(ledgerUp(3))).toEqual({
+    expect(ledgerBody(ledgerUp(3, 1))).toEqual({
       status: "up",
       transactions: 3,
+      outcomes: 1,
       employees: 107,
       merchants: 207,
       departments: 8,
@@ -171,6 +216,7 @@ describe("ledgerBody", () => {
     expect(Object.entries(body).filter(([key]) => key !== "status" && key !== "error")).toEqual(
       expect.arrayContaining([
         ["transactions", null],
+        ["outcomes", null],
         ["totalAmountCents", null],
         ["fingerprint", null],
         ["seededAt", null],

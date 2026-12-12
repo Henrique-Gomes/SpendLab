@@ -8,9 +8,11 @@
 
 ## 2. ClickHouse replica
 
-- [ ] 2.1 Add `transaction_outcomes` to the ClickHouse DDL/bootstrap as an append-only `ReplacingMergeTree`/deduped table keyed by outcome id and transaction; document the `FINAL` read. Remove feature-row label columns from the DDL and mapper.
-- [ ] 2.2 Consume `OutcomeObserved` in simopt and append to the replica idempotently; record the outcome watermark/processed count; health/data summary expose outcome lag. Add tests for duplicate, invalid payload, unknown version, and lag.
-- [ ] 2.3 Update reset to truncate both feature rows and outcomes; rebuild/reconcile semantics from the Postgres source; update parity to compare feature-only rows and outcome rows.
+- [x] 2.1 Add `transaction_outcomes` to the ClickHouse DDL/bootstrap as an append-only `ReplacingMergeTree`/deduped table keyed by outcome id and transaction; document the `FINAL` read. Remove feature-row label columns from the DDL and mapper.
+- [x] 2.2 Consume `OutcomeObserved` in simopt and append to the replica idempotently; record the outcome watermark/processed count; health/data summary expose outcome lag. Add tests for duplicate, invalid payload, unknown version, and lag.
+- [x] 2.3 Update reset to truncate both feature rows and outcomes; rebuild/reconcile semantics from the Postgres source; update parity to compare feature-only rows and outcome rows.
+
+> Phase 2 note: the read path temporarily returns `unknown` labels, so label-dependent metrics and the optimizer return zero/422 until phase 3. The live CH table is migrated (four label columns dropped, 30,010 rows preserved), the outcome replica is empty, and the API integration suite is expected red until phase 3 restores the derived labels.
 
 ## 3. Seed, reset, and derived labels
 

@@ -8,9 +8,10 @@
  * - `db-control` (`CONTROL_DATABASE_URL`): a `SELECT 1` probe;
  * - **ClickHouse** (`CLICKHOUSE_URL`): the analytics store since
  *   `adopt-clickhouse-analytics` phase 2. The probe is a `SELECT 1` through the
- *   client; the state it reports is derived from `policy_feature_rows FINAL` and
- *   `ingest_state FINAL` (feature-row count, dataset metadata/fingerprint,
- *   ingest watermark, totals);
+ *   client; the state it reports is derived from `policy_feature_rows FINAL`,
+ *   `transaction_outcomes FINAL`, and the independent `ingest_state` /
+ *   `outcome_ingest_state` rows (feature and outcome row counts, dataset
+ *   metadata/fingerprint, both watermarks, totals);
  * - `db-queue` (`QUEUE_DATABASE_URL`): a `SELECT 1` probe against the pg-boss
  *   transport simopt consumes from.
  *
@@ -30,7 +31,7 @@
  *
  * Status contract:
  * - 200 `{ ok: true, control, analytics, queue, clickhouse, stores, dataset,
- *   ingest, featureRows, ledger, lag }`
+ *   ingest, outcomeIngest, featureRows, outcomeRows, ledger, lag, outcomeLag }`
  * - 503 `{ ok: false, control, analytics, queue, clickhouse, error, stores }`
  *   when one of simopt's required stores is unset or unreachable, or when the
  *   analytics reads fail after the probe passed.
@@ -78,14 +79,20 @@ export interface HealthBody {
   clickhouse?: StoreStatus;
   /** Dataset metadata; `null` until the first batch is applied. Present on a 200. */
   dataset?: DatasetMetadata | null;
-  /** Ingest watermark and counters. Present on a 200. */
+  /** Transaction ingest watermark and counters. Present on a 200. */
   ingest?: IngestWatermark;
+  /** Outcome ingest watermark and counters, independent of `ingest`. Present on a 200. */
+  outcomeIngest?: IngestWatermark;
   /** Rows in `policy_feature_rows` after `FINAL`. Present on a 200. */
   featureRows?: number;
+  /** Rows in the `transaction_outcomes` replica after `FINAL`. Present on a 200. */
+  outcomeRows?: number;
   /** Ledger totals, or the reason they are unknown. Present on a 200. */
   ledger?: LedgerBody;
-  /** Undrained events; `null` when the ledger is unknown. Present on a 200. */
+  /** Undrained transaction events; `null` when the ledger is unknown. Present on a 200. */
   lag?: number | null;
+  /** Unreplicated outcome observations; `null` when the ledger is unknown. Present on a 200. */
+  outcomeLag?: number | null;
   /** Failure summary; present only on a 503. */
   error?: string;
 }
@@ -179,9 +186,12 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
       ...clickhouseField,
       dataset: state.dataset,
       ingest: state.ingest,
+      outcomeIngest: state.outcomeIngest,
       featureRows: state.featureRows,
+      outcomeRows: state.outcomeRows,
       ledger: state.ledger,
       lag: state.lag,
+      outcomeLag: state.outcomeLag,
     };
     return reply.code(200).send(body);
   });

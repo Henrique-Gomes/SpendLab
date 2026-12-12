@@ -100,10 +100,6 @@ function transactionCreated(transactionId: string, occurredAt: string, amountCen
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -226,7 +222,7 @@ describeWithStores("pipeline state (Postgres control + ClickHouse + queue)", () 
     for (let poll = 0; poll < 20; poll++) {
       const outcome = await ingestion.pollOnce();
       processed += outcome.processed;
-      if (outcome.received === 0) {
+      if (outcome.received === 0 && outcome.outcomeReceived === 0) {
         return { processed, polls: poll };
       }
     }

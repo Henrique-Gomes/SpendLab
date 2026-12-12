@@ -1,5 +1,6 @@
 /**
- * Dataset identity and ingest watermark derived from ClickHouse (task 2.3).
+ * Dataset identity and ingest watermarks derived from ClickHouse (task 2.3;
+ * outcome state in `transaction-outcomes` phase 2).
  *
  * After the store swap there is no `FeatureMeta`/`IngestState` table in
  * `db-analytics`; the analytics state is derived from ClickHouse:
@@ -11,8 +12,12 @@
  *   `datasetFingerprint` the ledger seed and the old feature pipeline used,
  *   computed from the aggregate and the `(occurredAt, transactionId)` edges of
  *   the row set;
- * - **ingest watermark** — the singleton `ingest_state` row the consumer writes
- *   last, read with `FINAL` so the newest write wins.
+ * - **transaction ingest watermark** — the singleton `ingest_state` row the
+ *   transaction consumer writes last, read with `FINAL` so the newest write wins;
+ * - **outcome replica row count** — `transaction_outcomes FINAL`, the logical
+ *   outcome rows the read path joins in phase 3;
+ * - **outcome ingest watermark** — the singleton `outcome_ingest_state` row the
+ *   outcome consumer writes last, independent of the transaction watermark.
  *
  * `seed`, `labelAsOf`, and `riskEngineVersion` are feature-version constants of
  * the dataset contract (`@spendlab/domain`), not per-request state: the old
@@ -32,11 +37,15 @@ import { DEFAULT_LABEL_AS_OF } from "@spendlab/domain/labels";
 import { RISK_ENGINE_VERSION } from "@spendlab/domain/risk-engine";
 import {
   INGEST_STATE_ROW_ID,
+  INGEST_STATE_TABLE,
+  OUTCOME_INGEST_STATE_ROW_ID,
+  OUTCOME_INGEST_STATE_TABLE,
   qualifiedFeatureTable,
-  qualifiedIngestStateTable,
+  qualifiedOutcomeTable,
 } from "../clickhouse/ddl.js";
 import type { ClickHouseAnalyticsTarget } from "../clickhouse/executor.js";
 import { parseClickHouseDateTime } from "../clickhouse/mapper.js";
+import { selectStateRowSql } from "../clickhouse/state.js";
 
 /**
  * The analytics-side dataset identity, as health and the data summary report it.
@@ -217,16 +226,19 @@ export const EMPTY_WATERMARK: IngestWatermark = {
   updatedAt: null,
 };
 
-/** Read the singleton watermark, deduplicated by `FINAL`. */
+/** The transaction ingest watermark, from `ingest_state`. */
 export function selectIngestWatermarkSql(database: string): string {
-  return `
-SELECT last_processed_event_at,
-       processed_event_count,
-       last_event_id,
-       updated_at
-  FROM ${qualifiedIngestStateTable(database)} FINAL
- WHERE id = {id:String}
-`;
+  return selectStateRowSql(database, INGEST_STATE_TABLE);
+}
+
+/** The outcome ingest watermark, from `outcome_ingest_state`. */
+export function selectOutcomeWatermarkSql(database: string): string {
+  return selectStateRowSql(database, OUTCOME_INGEST_STATE_TABLE);
+}
+
+/** The logical outcome rows in the replica, deduplicated by `FINAL`. */
+export function selectOutcomeRowCountSql(database: string): string {
+  return `SELECT count() AS outcome_rows FROM ${qualifiedOutcomeTable(database)} FINAL`;
 }
 
 interface WatermarkRow {
@@ -236,14 +248,16 @@ interface WatermarkRow {
   updated_at: string;
 }
 
-/** Read the ingest watermark from `ingest_state`. */
-export async function readIngestWatermark(
+interface OutcomeCountRow {
+  outcome_rows: number | string;
+}
+
+async function readStateWatermark(
   target: ClickHouseAnalyticsTarget,
+  statement: string,
+  rowId: string,
 ): Promise<IngestWatermark> {
-  const [row] = await target.executor.query<WatermarkRow>(
-    selectIngestWatermarkSql(target.database),
-    { id: INGEST_STATE_ROW_ID },
-  );
+  const [row] = await target.executor.query<WatermarkRow>(statement, { id: rowId });
   if (row === undefined) {
     return EMPTY_WATERMARK;
   }
@@ -253,4 +267,36 @@ export async function readIngestWatermark(
     lastEventId: row.last_event_id,
     updatedAt: parseClickHouseDateTime(row.updated_at).toISOString(),
   };
+}
+
+/** Read the transaction ingest watermark from `ingest_state`. */
+export async function readIngestWatermark(
+  target: ClickHouseAnalyticsTarget,
+): Promise<IngestWatermark> {
+  return readStateWatermark(
+    target,
+    selectIngestWatermarkSql(target.database),
+    INGEST_STATE_ROW_ID,
+  );
+}
+
+/** Read the independent outcome ingest watermark from `outcome_ingest_state`. */
+export async function readOutcomeWatermark(
+  target: ClickHouseAnalyticsTarget,
+): Promise<IngestWatermark> {
+  return readStateWatermark(
+    target,
+    selectOutcomeWatermarkSql(target.database),
+    OUTCOME_INGEST_STATE_ROW_ID,
+  );
+}
+
+/** Read the logical outcome row count of the replica. */
+export async function readOutcomeRowCount(
+  target: ClickHouseAnalyticsTarget,
+): Promise<number> {
+  const [row] = await target.executor.query<OutcomeCountRow>(
+    selectOutcomeRowCountSql(target.database),
+  );
+  return Number(row?.outcome_rows ?? 0);
 }

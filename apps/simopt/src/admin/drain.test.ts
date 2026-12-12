@@ -22,6 +22,7 @@ import {
 
 const STATS: AnalyticsStats = {
   featureRows: 30_010,
+  outcomeRows: 0,
   dataset: {
     featureVersion: "features-v1",
     fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
@@ -39,6 +40,12 @@ const STATS: AnalyticsStats = {
     lastEventId: "event-last",
     updatedAt: "2026-01-02T03:04:05.000Z",
   },
+  outcomeIngest: {
+    lastProcessedEventAt: null,
+    processedEventCount: 0,
+    lastEventId: null,
+    updatedAt: null,
+  },
   transactions: {
     count: 30_010,
     amountCents: 464_058_200,
@@ -52,6 +59,7 @@ const LEDGER_UP: LedgerRead = {
   status: "up",
   totals: {
     transactions: 30_010,
+    outcomes: 0,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -107,7 +115,7 @@ function scriptedConsumer(options: {
       }
       const outcome = options.outcomes[Math.min(index, options.outcomes.length - 1)];
       index += 1;
-      return outcome ?? { received: 0, processed: 0, dropped: 0 };
+      return outcome ?? { received: 0, processed: 0, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 };
     },
   };
 }
@@ -167,9 +175,9 @@ describe("createDrainService", () => {
   it("fetches large micro-batches until a fetch comes back empty", async () => {
     const consumer = scriptedConsumer({
       outcomes: [
-        { received: 2_000, processed: 2_000, dropped: 0 },
-        { received: 2_000, processed: 1_999, dropped: 1 },
-        { received: 0, processed: 0, dropped: 0 },
+        { received: 2_000, processed: 2_000, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 },
+        { received: 2_000, processed: 1_999, dropped: 1, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 },
+        { received: 0, processed: 0, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 },
       ],
     });
     const { drain } = buildDrain({ consumer });
@@ -194,7 +202,7 @@ describe("createDrainService", () => {
   it("pauses a running consumer and resumes it before returning", async () => {
     const consumer = scriptedConsumer({
       running: true,
-      outcomes: [{ received: 2_000, processed: 2_000, dropped: 0 }, { received: 0, processed: 0, dropped: 0 }],
+      outcomes: [{ received: 2_000, processed: 2_000, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 }, { received: 0, processed: 0, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 }],
     });
     const { drain } = buildDrain({ consumer });
 
@@ -235,7 +243,7 @@ describe("createDrainService", () => {
   });
 
   it("reports lag from the row count versus the ledger and clamps a surplus to zero", async () => {
-    const consumer = scriptedConsumer({ outcomes: [{ received: 2_000, processed: 2_000, dropped: 0 }, { received: 0, processed: 0, dropped: 0 }] });
+    const consumer = scriptedConsumer({ outcomes: [{ received: 2_000, processed: 2_000, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 }, { received: 0, processed: 0, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 }] });
     const behind = buildDrain({
       consumer,
       stats: { ...STATS, featureRows: 30_000 },
@@ -259,9 +267,55 @@ describe("createDrainService", () => {
     expect((await drain.drain()).lag).toBeNull();
   });
 
+  it("drains outcome events in the same loop and reports outcome lag separately", async () => {
+    const consumer = scriptedConsumer({
+      outcomes: [
+        {
+          received: 0,
+          processed: 0,
+          dropped: 0,
+          outcomeReceived: 2,
+          outcomeProcessed: 2,
+          outcomeDropped: 0,
+        },
+        {
+          received: 0,
+          processed: 0,
+          dropped: 0,
+          outcomeReceived: 0,
+          outcomeProcessed: 0,
+          outcomeDropped: 0,
+        },
+      ],
+    });
+    const { drain } = buildDrain({
+      consumer,
+      stats: { ...STATS, outcomeRows: 1 },
+      ledger: {
+        status: "up",
+        totals: { ...LEDGER_UP.totals, outcomes: 3 },
+      },
+    });
+
+    const summary = await drain.drain();
+
+    expect(summary).toMatchObject({
+      processed: 0,
+      outcomeProcessed: 2,
+      outcomeReceived: 2,
+      outcomeRows: 1,
+      outcomeLag: 2,
+      batches: 1,
+      featureRows: 30_010,
+      lag: 0,
+    });
+    // The loop stops only when both queues came back empty.
+    expect(consumer.calls).toEqual(["pollOnce", "pollOnce"]);
+  });
+
   it("bounds the loop so a runaway producer cannot hold the request open", async () => {
     const consumer = scriptedConsumer({
-      outcomes: [{ received: 2_000, processed: 2_000, dropped: 0 }],
+      outcomes: [{ received: 2_000, processed: 2_000, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 }],
     });
     const { drain } = buildDrain({ consumer, maxFetches: 3 });
 

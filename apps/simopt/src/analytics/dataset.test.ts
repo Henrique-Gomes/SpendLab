@@ -2,9 +2,11 @@
  * Dataset identity and ingest watermark derived from ClickHouse (task 2.3).
  *
  * The post-swap contract: the fingerprint, row count, and occurrence window come
- * from the rows themselves (`FINAL`), and the watermark comes from the singleton
- * `ingest_state` row. The 30,010-row aggregate must reproduce the documented
- * ledger fingerprint from the aggregate alone.
+ * from the rows themselves (`FINAL`), and the transaction watermark comes from the
+ * singleton `ingest_state` row. `transaction-outcomes` phase 2 adds the outcome
+ * replica count and its independent `outcome_ingest_state` watermark. The
+ * 30,010-row aggregate must reproduce the documented ledger fingerprint from the
+ * aggregate alone.
  */
 
 import { describe, expect, it } from "vitest";
@@ -22,6 +24,8 @@ import {
   datasetMetadataFrom,
   readDatasetAggregate,
   readIngestWatermark,
+  readOutcomeRowCount,
+  readOutcomeWatermark,
 } from "./dataset.js";
 
 describe("datasetMetadataFrom", () => {
@@ -160,5 +164,89 @@ describe("readIngestWatermark", () => {
       lastEventId: "event-last",
       updatedAt: "2026-01-02T03:04:05.000Z",
     });
+  });
+});
+
+describe("outcome replica state", () => {
+  it("reports zero outcomes and the zero outcome watermark before the first batch", async () => {
+    const fake = createFakeClickHouse();
+    const target = { executor: fake.executor, database: "spendlab" };
+
+    await expect(readOutcomeRowCount(target)).resolves.toBe(0);
+    await expect(readOutcomeWatermark(target)).resolves.toEqual({
+      lastProcessedEventAt: null,
+      processedEventCount: 0,
+      lastEventId: null,
+      updatedAt: null,
+    });
+  });
+
+  it("counts the logical outcome rows and reads the independent watermark", async () => {
+    const fake = createFakeClickHouse();
+    await fake.executor.insert("spendlab.transaction_outcomes", [
+      {
+        outcome_id: "outcome_a",
+        transaction_id: "txn_a",
+        source: "chargeback",
+        outcome: "bad",
+        risk_type: "velocity",
+        observed_at: "2025-04-14 10:32:00.000",
+        amount_cents: 4_200,
+      },
+      {
+        outcome_id: "outcome_b",
+        transaction_id: "txn_a",
+        source: "manager_override",
+        outcome: "clean",
+        risk_type: "none",
+        observed_at: "2025-05-01 09:00:00.000",
+        amount_cents: null,
+      },
+    ]);
+    await fake.executor.insert("spendlab.outcome_ingest_state", [
+      {
+        last_processed_event_at: "2025-01-15 12:00:09.000",
+        processed_event_count: 2,
+        last_event_id: "event-outcome-b",
+        updated_at: "2026-01-02 03:04:05.000",
+      },
+    ]);
+    // A transaction watermark in the other table must not be read as the outcome one.
+    await fake.executor.insert("spendlab.ingest_state", [
+      {
+        last_processed_event_at: "2025-01-15 12:00:01.000",
+        processed_event_count: 30_010,
+        last_event_id: "event-txn-last",
+        updated_at: "2026-01-02 03:04:05.000",
+      },
+    ]);
+
+    const target = { executor: fake.executor, database: "spendlab" };
+    await expect(readOutcomeRowCount(target)).resolves.toBe(2);
+    await expect(readOutcomeWatermark(target)).resolves.toEqual({
+      lastProcessedEventAt: "2025-01-15T12:00:09.000Z",
+      processedEventCount: 2,
+      lastEventId: "event-outcome-b",
+      updatedAt: "2026-01-02T03:04:05.000Z",
+    });
+  });
+
+  it("collapses a duplicate outcome id under FINAL", async () => {
+    const fake = createFakeClickHouse();
+    const row = {
+      outcome_id: "outcome_dup",
+      transaction_id: "txn_a",
+      source: "chargeback",
+      outcome: "bad",
+      risk_type: "velocity",
+      observed_at: "2025-04-14 10:32:00.000",
+      amount_cents: null,
+    };
+    await fake.executor.insert("spendlab.transaction_outcomes", [row]);
+    await fake.executor.insert("spendlab.transaction_outcomes", [row]);
+
+    await expect(
+      readOutcomeRowCount({ executor: fake.executor, database: "spendlab" }),
+    ).resolves.toBe(1);
   });
 });

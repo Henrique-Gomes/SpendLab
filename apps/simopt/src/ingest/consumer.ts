@@ -1,11 +1,17 @@
 /**
- * pg-boss consumer for `TransactionCreated` v1 events.
+ * pg-boss consumer for the `transaction-created` and `outcome-observed` queues.
  *
  * The consumer reads the `transaction-created` queue from `db-queue`, validates
  * each payload, re-orders the micro-batch by occurrence time, and applies it to
- * the analytics store. Ingestion is fire-and-forget (no outbox, retry, DLQ, or
- * backoff), so the consumer's job is to be *idempotent and loss tolerant*, not to
- * guarantee delivery:
+ * the analytics store. In the same poll it then reads the `outcome-observed`
+ * queue and appends the observations to the ClickHouse replica, advancing an
+ * **independent** outcome watermark (`outcome_ingest_state`). The two streams
+ * share one loop and one connection but never share state: a stalled outcome
+ * event shows as outcome lag and leaves the transaction watermark untouched.
+ *
+ * Ingestion is fire-and-forget (no outbox, retry, DLQ, or backoff), so the
+ * consumer's job is to be *idempotent and loss tolerant*, not to guarantee
+ * delivery:
  *
  * - **Micro-batches.** Each poll fetches at most `batchSize` jobs. pg-boss
  *   delivers in queue order, which is not occurrence order, so the batch is
@@ -37,6 +43,12 @@ import { compareByOccurrence } from "@spendlab/domain/features";
 import { PgBoss, type ConstructorOptions, type Queue, type StopOptions } from "pg-boss";
 import { parseTransactionCreatedEvent, TRANSACTION_CREATED_QUEUE, type IngestedEvent } from "./event.js";
 import { buildFeatureRow } from "./feature-row.js";
+import {
+  OUTCOME_OBSERVED_QUEUE,
+  parseOutcomeObservedEvent,
+  type IngestedOutcomeEvent,
+} from "./outcome-event.js";
+import type { OutcomeStore } from "./outcome-store.js";
 import type { FeatureStore, IngestProgress } from "./store.js";
 
 /** Jobs per ordered micro-batch. */
@@ -104,6 +116,12 @@ export interface IngestionConsumerOptions {
   queueDatabaseUrl: string | undefined;
   /** Analytics sink. `configured: false` also disables the consumer. */
   store: FeatureStore;
+  /**
+   * Outcome replica sink. When present, every poll also drains
+   * `outcome-observed`; when absent, the consumer is transaction-only (the unit
+   * tests' narrow double).
+   */
+  outcomeStore?: OutcomeStore;
   logger?: ConsumerLogger;
   /** Jobs per micro-batch; defaults to `DEFAULT_MICRO_BATCH_SIZE`. */
   batchSize?: number;
@@ -117,12 +135,18 @@ export interface IngestionConsumerOptions {
 
 /** What one poll did. */
 export interface BatchOutcome {
-  /** Jobs fetched from the queue. */
+  /** `transaction-created` jobs fetched from the queue. */
   received: number;
-  /** Events applied to the analytics store. */
+  /** Transaction events applied to the analytics store. */
   processed: number;
-  /** Events dropped as unknown-version or invalid. */
+  /** Transaction events dropped as unknown-version or invalid. */
   dropped: number;
+  /** `outcome-observed` jobs fetched in the same poll. */
+  outcomeReceived: number;
+  /** Outcome events applied to the replica. */
+  outcomeProcessed: number;
+  /** Outcome events dropped as unknown-version or invalid. */
+  outcomeDropped: number;
 }
 
 /** Result of `start()`. The consumer never throws on a missing or dead queue. */
@@ -212,7 +236,7 @@ export function orderByOccurrence(events: readonly IngestedEvent[]): IngestedEve
 
 /** Create the queue consumer. Nothing connects until `start()` or `pollOnce()`. */
 export function createIngestionConsumer(options: IngestionConsumerOptions): IngestionConsumer {
-  const { queueDatabaseUrl, store, logger } = options;
+  const { queueDatabaseUrl, store, outcomeStore, logger } = options;
   const batchSize = options.batchSize ?? DEFAULT_MICRO_BATCH_SIZE;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const createClient = options.createClient ?? createPgBossConsumerClient;
@@ -247,6 +271,9 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
       await created.start();
       // Idempotent in pg-boss; it never rewrites a queue the ledger already made.
       await created.createQueue(TRANSACTION_CREATED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
+      if (outcomeStore !== undefined) {
+        await created.createQueue(OUTCOME_OBSERVED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
+      }
     } catch (error) {
       await stopQuietly(created);
       throw error;
@@ -263,8 +290,10 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
    * ties; the last event in occurrence order then names the watermark, which
    * keeps `lastEventId` and `lastProcessedEventAt` describing the same event.
    */
-  function progressFor(events: readonly IngestedEvent[]): IngestProgress {
-    let last = events[0];
+  function progressFor(
+    events: readonly { eventId: string; publishedAt: Date }[],
+  ): IngestProgress {
+    let last = events[0]!;
     for (const event of events) {
       if (event.publishedAt.getTime() >= last.publishedAt.getTime()) {
         last = event;
@@ -277,8 +306,16 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
     };
   }
 
-  async function pollOnce(batchSizeOverride?: number): Promise<BatchOutcome> {
-    const connection = await connect();
+  /**
+   * Fetch, validate, and apply one micro-batch of transaction events.
+   *
+   * Returns the counters only; the jobs of this queue are completed or failed
+   * here, independently of the outcome queue.
+   */
+  async function pollTransactionBatch(
+    connection: QueueConsumerClient,
+    batchSizeOverride?: number,
+  ): Promise<{ received: number; processed: number; dropped: number }> {
     const jobs = await connection.fetch(TRANSACTION_CREATED_QUEUE, {
       batchSize: batchSizeOverride ?? batchSize,
     });
@@ -329,6 +366,87 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
     return { received: jobs.length, processed: events.length, dropped };
   }
 
+  /**
+   * Fetch, validate, and apply one micro-batch of outcome events.
+   *
+   * Outcomes are appended in delivery order: they are independent observations,
+   * not a sequence, so no occurrence ordering is needed. A duplicate delivery is
+   * applied again and collapses by outcome id; a dropped event leaves the
+   * outcome watermark behind (visible lag) and is never retried.
+   */
+  async function pollOutcomeBatch(
+    connection: QueueConsumerClient,
+    batchSizeOverride?: number,
+  ): Promise<{ received: number; processed: number; dropped: number }> {
+    if (outcomeStore === undefined) {
+      return { received: 0, processed: 0, dropped: 0 };
+    }
+    const jobs = await connection.fetch(OUTCOME_OBSERVED_QUEUE, {
+      batchSize: batchSizeOverride ?? batchSize,
+    });
+    if (jobs.length === 0) {
+      return { received: 0, processed: 0, dropped: 0 };
+    }
+
+    const events: IngestedOutcomeEvent[] = [];
+    let dropped = 0;
+    for (const job of jobs) {
+      const parsed = parseOutcomeObservedEvent(job.data);
+      if (parsed.ok) {
+        events.push(parsed.event);
+        continue;
+      }
+      dropped += 1;
+      logger?.warn(
+        { jobId: job.id, code: parsed.code, field: parsed.field, reason: parsed.message },
+        "dropping outcome event",
+      );
+    }
+
+    if (events.length > 0) {
+      try {
+        await outcomeStore.applyOutcomes(
+          events.map((event) => event.outcome),
+          progressFor(events),
+        );
+      } catch (error) {
+        await connection
+          .fail(OUTCOME_OBSERVED_QUEUE, jobs.map((job) => job.id), {
+            message: describeError(error),
+          })
+          .catch((failError: unknown) => {
+            logger?.error(
+              { err: describeError(failError) },
+              "failed outcome jobs could not be marked as failed",
+            );
+          });
+        throw error;
+      }
+    }
+
+    await connection.complete(OUTCOME_OBSERVED_QUEUE, jobs.map((job) => job.id));
+    return { received: jobs.length, processed: events.length, dropped };
+  }
+
+  async function pollOnce(batchSizeOverride?: number): Promise<BatchOutcome> {
+    const connection = await connect();
+
+    // Transactions first: an outcome can arrive before its feature row, but
+    // applying the transaction batch first keeps a single poll's writes in the
+    // order the streams were produced when both are present.
+    const transactions = await pollTransactionBatch(connection, batchSizeOverride);
+    const outcomes = await pollOutcomeBatch(connection, batchSizeOverride);
+
+    return {
+      received: transactions.received,
+      processed: transactions.processed,
+      dropped: transactions.dropped,
+      outcomeReceived: outcomes.received,
+      outcomeProcessed: outcomes.processed,
+      outcomeDropped: outcomes.dropped,
+    };
+  }
+
   function idle(ms: number): Promise<void> {
     return new Promise<void>((resolve) => {
       idleResolve = resolve;
@@ -357,8 +475,9 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
       try {
         const outcome = await pollOnce();
         // `running` is re-checked after the await: `stop()` may have landed while
-        // the fetch was in flight, and a fresh idle wait would delay it.
-        if (outcome.received === 0 && running) {
+        // the fetch was in flight, and a fresh idle wait would delay it. The loop
+        // idles only when both queues came back empty.
+        if (outcome.received === 0 && outcome.outcomeReceived === 0 && running) {
           await idle(pollIntervalMs);
         }
       } catch (error) {
@@ -386,6 +505,14 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
       logger?.warn({ envVar: store.envVar }, `ingestion consumer disabled: ${detail}`);
       return { started: false, reason: "disabled", detail };
     }
+    if (outcomeStore !== undefined && !outcomeStore.configured) {
+      const detail = `${outcomeStore.envVar} is not set`;
+      logger?.warn(
+        { envVar: outcomeStore.envVar },
+        `outcome consumer disabled: ${detail}`,
+      );
+      return { started: false, reason: "disabled", detail };
+    }
 
     try {
       await connect();
@@ -397,7 +524,15 @@ export function createIngestionConsumer(options: IngestionConsumerOptions): Inge
 
     running = true;
     loop = run();
-    logger?.info({ queue: TRANSACTION_CREATED_QUEUE, batchSize, pollIntervalMs }, "ingestion consumer started");
+    logger?.info(
+      {
+        queue: TRANSACTION_CREATED_QUEUE,
+        outcomeQueue: outcomeStore === undefined ? null : OUTCOME_OBSERVED_QUEUE,
+        batchSize,
+        pollIntervalMs,
+      },
+      "ingestion consumer started",
+    );
     return { started: true };
   }
 

@@ -3,9 +3,10 @@
  *
  * This module owns the part of the feature row that the payload alone decides:
  * identity, occurrence time, amount and currency, employee/department and
- * merchant attributes, the story flag, the derived label fields, the report-only
- * risk-engine fields, and the simple time features (`hourOfDay`, `dayOfWeek`,
- * `isWeekend`) derived from `occurredAt` in UTC.
+ * merchant attributes, the story flag, the report-only risk-engine fields, and
+ * the simple time features (`hourOfDay`, `dayOfWeek`, `isWeekend`) derived from
+ * `occurredAt` in UTC. Outcome labels are not part of the row: they are derived
+ * from the outcome replica at read time.
  *
  * It does **not** own the history-dependent features. Spend aggregates, velocity
  * counts, duplicate detection, z-score, and new-merchant come from the feature
@@ -95,12 +96,6 @@ export interface FeatureRowInput {
   countryMismatch: boolean;
   isStory: boolean;
 
-  // Derived outcome label fields: persisted for metrics, never policy input.
-  riskOutcome: string;
-  riskType: string;
-  outcomeSource: string;
-  labelMaturedAt: Date | null;
-
   // Report-only decision-time risk-engine score.
   riskScore: number | null;
   riskEngineVersion: string | null;
@@ -115,9 +110,9 @@ export interface BuildFeatureRowOptions {
 /**
  * Build the feature row for one event.
  *
- * Every field that the payload decides is copied verbatim; the label and
- * risk-engine fields are carried through untouched, because the consumer
- * persists them for metrics and must never derive a policy label itself.
+ * Every field that the payload decides is copied verbatim; the risk-engine
+ * fields are carried through untouched, because the consumer persists them for
+ * reports and must never derive a policy label itself.
  *
  * The computed columns hold the documented no-history values (the current
  * amount as the whole spend window, every count zero, the merchant unseen) and
@@ -159,11 +154,6 @@ export function buildFeatureRow(
     }),
 
     isStory: transaction.isStory,
-
-    riskOutcome: transaction.riskOutcome,
-    riskType: transaction.riskType,
-    outcomeSource: transaction.outcomeSource,
-    labelMaturedAt: transaction.labelMaturedAt,
 
     riskScore: transaction.riskScore,
     riskEngineVersion: transaction.riskEngineVersion,

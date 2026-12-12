@@ -34,12 +34,19 @@ const DATASET: NonNullable<AnalyticsStats["dataset"]> = {
 
 const STATS: AnalyticsStats = {
   featureRows: 30_010,
+  outcomeRows: 0,
   dataset: DATASET,
   ingest: {
     lastProcessedEventAt: "2025-11-30T23:56:01.000Z",
     processedEventCount: 30_010,
     lastEventId: "event-last",
     updatedAt: "2026-01-02T03:04:05.000Z",
+  },
+  outcomeIngest: {
+    lastProcessedEventAt: null,
+    processedEventCount: 0,
+    lastEventId: null,
+    updatedAt: null,
   },
   transactions: {
     count: 30_010,
@@ -78,6 +85,7 @@ const LEDGER_UP: LedgerRead = {
   status: "up",
   totals: {
     transactions: 30_010,
+    outcomes: 0,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -230,10 +238,13 @@ describe("GET /api/data/summary", () => {
         stories: 10,
       },
       featureRows: 30_010,
+      outcomeRows: 0,
       ingest: STATS.ingest,
+      outcomeIngest: STATS.outcomeIngest,
       ledger: {
         status: "up",
         transactions: 30_010,
+        outcomes: 0,
         employees: 107,
         merchants: 207,
         departments: 8,
@@ -246,6 +257,7 @@ describe("GET /api/data/summary", () => {
         seededAt: "2026-01-02T03:04:05.000Z",
       },
       lag: 0,
+      outcomeLag: 0,
     });
   });
 
@@ -253,8 +265,10 @@ describe("GET /api/data/summary", () => {
     const app = buildApp(
       fakeStats({
         featureRows: 2,
+        outcomeRows: 0,
         dataset: { ...DATASET, rowCount: 2 },
         ingest: { ...STATS.ingest, processedEventCount: 2 },
+        outcomeIngest: STATS.outcomeIngest,
         transactions: { ...STATS.transactions, count: 2 },
       }),
       fakeLedger({ ...LEDGER_UP, totals: { ...LEDGER_UP.totals, transactions: 5 } }),
@@ -274,8 +288,10 @@ describe("GET /api/data/summary", () => {
   it("reports an empty sandbox without failing", async () => {
     const empty: AnalyticsStats = {
       featureRows: 0,
+      outcomeRows: 0,
       dataset: null,
       ingest: { lastProcessedEventAt: null, processedEventCount: 0, lastEventId: null, updatedAt: null },
+      outcomeIngest: { lastProcessedEventAt: null, processedEventCount: 0, lastEventId: null, updatedAt: null },
       transactions: { count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 },
     };
     const app = buildApp(

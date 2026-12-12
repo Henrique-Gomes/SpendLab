@@ -114,12 +114,7 @@ function makeControl(options: { created?: boolean; error?: Error } = {}): FakeCo
 describe("seedBaselinePolicy", () => {
   it("writes pol_corp_spend/pv_baseline with the default config and analytics metrics", async () => {
     const rows = [
-      makeFeatureRow({
-        transactionId: "txn_bad",
-        riskOutcome: "bad",
-        riskType: "velocity",
-        outcomeSource: "chargeback",
-      }),
+      makeFeatureRow({ transactionId: "txn_bad" }),
       makeFeatureRow({
         transactionId: "txn_clean",
         occurredAt: new Date("2025-03-04T12:00:00.000Z"),
@@ -139,12 +134,13 @@ describe("seedBaselinePolicy", () => {
       config: defaultPolicyConfig,
       configHash: hashConfig(defaultPolicyConfig),
     });
+    // Temporary phase 2: no stored labels, so both rows are unknown.
     expect(writes[0]?.metrics).toMatchObject({
       total: 2,
       allow: 2,
-      badApprovals: 1,
-      labeled: 2,
-      unknown: 0,
+      badApprovals: 0,
+      labeled: 0,
+      unknown: 2,
     });
 
     expect(summary).toMatchObject({
@@ -167,9 +163,9 @@ describe("seedBaselinePolicy", () => {
         featureVersion: "features-v1",
         rowCount: 2,
         labelAsOf: "2026-02-28T23:59:59.999Z",
-        labeledRows: 2,
-        unknownRows: 0,
-        coverage: 1,
+        labeledRows: 0,
+        unknownRows: 2,
+        coverage: 0,
       },
     });
   });

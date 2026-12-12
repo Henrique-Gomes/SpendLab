@@ -4,8 +4,9 @@
  * The store's contract, exercised against the in-memory double: one ordered batch
  * appends the full recomputed row set (never the no-history placeholder), a
  * redelivery collapses to one logical row under `FINAL`, the watermark advances
- * monotonically and counts applied events, and the event-provided label fields are
- * persisted verbatim — the pipeline never derives a policy label.
+ * monotonically and counts applied events, and the report-only risk-engine field
+ * is persisted verbatim. The row carries no outcome labels: `transaction-outcomes`
+ * phase 2 moved them to the outcome replica and the read-time view.
  */
 
 import { describe, expect, it } from "vitest";
@@ -47,10 +48,6 @@ function event(
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
-      labelMaturedAt: new Date("2025-04-24T18:05:00.000Z"),
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
       riskScoreAsOf: new Date("2025-02-01T18:30:00.000Z"),
@@ -109,11 +106,8 @@ describe("createClickHouseFeatureStore", () => {
       employee_txn_count_24h: 0,
       is_new_merchant: true,
       hour_of_day: 10,
-      // The event's label and risk-engine fields, verbatim.
-      risk_outcome: "bad",
-      risk_type: "velocity",
-      outcome_source: "chargeback",
-      label_matured_at: "2025-04-24 18:05:00.000",
+      // The event's report-only risk-engine field, verbatim. Labels are not on
+      // the row: the outcome replica feeds the read-time view in phase 3.
       risk_score: 78,
     });
   });

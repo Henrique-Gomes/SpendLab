@@ -25,6 +25,7 @@ const LEDGER_RESET: LedgerResetSummary = {
     featureVersion: "features-v1",
     fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
     transactions: 30_010,
+    outcomes: 0,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -44,10 +45,15 @@ const DRAIN: DrainSummary = {
   processed: 30_010,
   received: 30_010,
   dropped: 0,
+  outcomeProcessed: 0,
+  outcomeReceived: 0,
+  outcomeDropped: 0,
   batches: 16,
   featureRows: 30_010,
+  outcomeRows: 0,
   fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
   lag: 0,
+  outcomeLag: 0,
   durationMs: 75_000,
 };
 
@@ -97,17 +103,27 @@ function harness(options: HarnessOptions = {}): Harness {
   const deps = {
     ingestion,
     queue: {
-      async purge(): Promise<number> {
+      async purge(): Promise<{ transactions: number; outcomes: number }> {
         calls.push("queue.purge");
         if (options.failQueue) throw options.failQueue;
-        return 30_010;
+        return { transactions: 30_010, outcomes: 0 };
       },
     },
     analytics: {
-      async truncate(): Promise<{ featureRows: number; processedEvents: number }> {
+      async truncate(): Promise<{
+        featureRows: number;
+        outcomeRows: number;
+        processedEvents: number;
+        outcomeProcessedEvents: number;
+      }> {
         calls.push("analytics.truncate");
         if (options.failAnalytics) throw options.failAnalytics;
-        return { featureRows: 30_015, processedEvents: 30_015 };
+        return {
+          featureRows: 30_015,
+          outcomeRows: 0,
+          processedEvents: 30_015,
+          outcomeProcessedEvents: 0,
+        };
       },
     },
     control: {
@@ -163,8 +179,11 @@ describe("createResetService", () => {
       ok: true,
       cleared: {
         purgedEvents: 30_010,
+        purgedOutcomeEvents: 0,
         featureRows: 30_015,
+        outcomeRows: 0,
         processedEvents: 30_015,
+        outcomeProcessedEvents: 0,
         drafts: 2,
         versions: 3,
         baselineRestored: true,
@@ -172,6 +191,7 @@ describe("createResetService", () => {
       ledger: LEDGER_RESET,
       drain: DRAIN,
       lag: 0,
+      outcomeLag: 0,
     });
     expect(summary.durationMs).toBeGreaterThan(0);
     expect(ingestion.state).toBe("running");
@@ -270,6 +290,22 @@ describe("createResetService", () => {
 
     await expect(createResetService(deps).reset()).rejects.toThrow(
       "the analytics fingerprint ffff",
+    );
+  });
+
+  it("fails when the outcome replica holds a different count than the source", async () => {
+    const { deps } = harness({ drain: { ...DRAIN, outcomeRows: 2 } });
+
+    await expect(createResetService(deps).reset()).rejects.toThrow(
+      "the analytics replica holds 2 outcome rows for the ledger's 0 source outcomes",
+    );
+  });
+
+  it("fails when the outcome replica still reports undrained events", async () => {
+    const { deps } = harness({ drain: { ...DRAIN, outcomeLag: 1 } });
+
+    await expect(createResetService(deps).reset()).rejects.toThrow(
+      "the outcome replica still reports 1 undrained event(s) after the drain",
     );
   });
 

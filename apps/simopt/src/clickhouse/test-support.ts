@@ -20,6 +20,8 @@ import {
   DEFAULT_CLICKHOUSE_DATABASE,
   qualifiedFeatureTable,
   qualifiedIngestStateTable,
+  qualifiedOutcomeIngestStateTable,
+  qualifiedOutcomeTable,
 } from "./ddl.js";
 import {
   createClickHouseQueryExecutor,
@@ -104,10 +106,14 @@ export async function openTestClickHouse(): Promise<TestClickHouse> {
   };
 }
 
-/** Empty both analytics tables; the suites build their own state per case. */
+/** Empty every analytics table; the suites build their own state per case. */
 export async function truncateAnalytics(ch: TestClickHouse): Promise<void> {
   await ch.executor.command(`TRUNCATE TABLE IF EXISTS ${qualifiedFeatureTable(ch.settings.database)}`);
+  await ch.executor.command(`TRUNCATE TABLE IF EXISTS ${qualifiedOutcomeTable(ch.settings.database)}`);
   await ch.executor.command(
     `TRUNCATE TABLE IF EXISTS ${qualifiedIngestStateTable(ch.settings.database)}`,
+  );
+  await ch.executor.command(
+    `TRUNCATE TABLE IF EXISTS ${qualifiedOutcomeIngestStateTable(ch.settings.database)}`,
   );
 }

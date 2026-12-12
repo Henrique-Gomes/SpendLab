@@ -8,11 +8,14 @@
  * signatures: the routes and the pure helpers must be testable without a
  * generated Prisma client or a database.
  *
- * `riskScore`, `labelMaturedAt`, and `riskScoreAsOf` are nullable in the
- * ClickHouse table (the `TransactionCreated` v1 payload may omit them), unlike
- * the pre-split feature row. The response builders preserve the pre-split JSON
- * shape by falling back as documented in `src/sim/view.ts` and
- * `src/sim/labels.ts`.
+ * `riskScore` and `riskScoreAsOf` are nullable in the ClickHouse table (the
+ * `TransactionCreated` v1 payload may omit them), unlike the pre-split feature
+ * row. The response builders preserve the pre-split JSON shape by falling back
+ * as documented in `src/sim/view.ts`.
+ *
+ * Outcome labels are **not** on this row. `transaction-outcomes` phase 2 removed
+ * the stored label columns; `src/sim/labels.ts` carries the temporary read-time
+ * default until phase 3 derives labels from the `transaction_outcomes` replica.
  */
 
 /** One live `PolicyFeatureRow` (the analytics store's own copy of a transaction). */
@@ -48,10 +51,6 @@ export interface FeatureRow {
   isNewMerchant: boolean;
   countryMismatch: boolean;
   isStory: boolean;
-  riskOutcome: string;
-  riskType: string;
-  outcomeSource: string;
-  labelMaturedAt: Date | null;
   riskScore: number | null;
   riskEngineVersion: string | null;
   riskScoreAsOf: Date | null;

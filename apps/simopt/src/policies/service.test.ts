@@ -122,7 +122,7 @@ function makeControl(
 
 function makeAnalytics(overrides: Partial<AnalyticsReader> = {}): AnalyticsReader {
   const rows = [
-    makeFeatureRow({ transactionId: "txn_bad", riskOutcome: "bad", riskType: "velocity", outcomeSource: "chargeback" }),
+    makeFeatureRow({ transactionId: "txn_bad" }),
     makeFeatureRow({ transactionId: "txn_clean", occurredAt: new Date("2025-03-04T12:00:00.000Z") }),
   ];
   return {
@@ -205,12 +205,14 @@ describe("createPolicyVersion", () => {
       configHash: hashConfig(defaultPolicyConfig),
     });
     expect(calls.created).toHaveLength(1);
+    // Temporary phase 2: the stored labels are gone, so the metrics see two
+    // unknown rows and no label-dependent bad approvals.
     expect(version.metrics).toMatchObject({
       total: 2,
       allow: 2,
-      badApprovals: 1,
-      labeled: 2,
-      unknown: 0,
+      badApprovals: 0,
+      labeled: 0,
+      unknown: 2,
     });
   });
 
@@ -340,9 +342,9 @@ describe("createActiveVersion (Save and Activate)", () => {
     expect(created.version.metrics).toMatchObject({
       total: 2,
       allow: 2,
-      badApprovals: 1,
-      labeled: 2,
-      unknown: 0,
+      badApprovals: 0,
+      labeled: 0,
+      unknown: 2,
     });
     // The policy points at the new version; the previous active is still in the
     // history with its own data.

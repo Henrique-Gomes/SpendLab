@@ -34,12 +34,19 @@ const DATASET: NonNullable<AnalyticsStats["dataset"]> = {
 
 const STATS: AnalyticsStats = {
   featureRows: 30_010,
+  outcomeRows: 0,
   dataset: DATASET,
   ingest: {
     lastProcessedEventAt: "2025-11-30T23:56:01.000Z",
     processedEventCount: 30_010,
     lastEventId: "event-last",
     updatedAt: "2026-01-02T03:04:05.000Z",
+  },
+  outcomeIngest: {
+    lastProcessedEventAt: null,
+    processedEventCount: 0,
+    lastEventId: null,
+    updatedAt: null,
   },
   transactions: {
     count: 30_010,
@@ -54,6 +61,7 @@ const LEDGER_UP: LedgerRead = {
   status: "up",
   totals: {
     transactions: 30_010,
+    outcomes: 0,
     employees: 107,
     merchants: 207,
     departments: 8,
@@ -275,8 +283,10 @@ describe("GET /health", () => {
   it("reports an empty analytics store as healthy with a null dataset and full lag", async () => {
     const empty: AnalyticsStats = {
       featureRows: 0,
+      outcomeRows: 0,
       dataset: null,
       ingest: { lastProcessedEventAt: null, processedEventCount: 0, lastEventId: null, updatedAt: null },
+      outcomeIngest: { lastProcessedEventAt: null, processedEventCount: 0, lastEventId: null, updatedAt: null },
       transactions: { count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 },
     };
     const app = buildApp({ stats: fakeStats(empty) });

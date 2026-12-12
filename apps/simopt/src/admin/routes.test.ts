@@ -30,10 +30,15 @@ const DRAIN: DrainSummary = {
   processed: 30_010,
   received: 30_010,
   dropped: 0,
+  outcomeProcessed: 0,
+  outcomeReceived: 0,
+  outcomeDropped: 0,
   batches: 16,
   featureRows: 30_010,
+  outcomeRows: 0,
   fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
   lag: 0,
+  outcomeLag: 0,
   durationMs: 75_000,
 };
 
@@ -41,8 +46,11 @@ const RESET: ResetSummary = {
   ok: true,
   cleared: {
     purgedEvents: 30_010,
+    purgedOutcomeEvents: 0,
     featureRows: 30_010,
+    outcomeRows: 0,
     processedEvents: 30_010,
+    outcomeProcessedEvents: 0,
     drafts: 2,
     versions: 3,
     baselineRestored: true,
@@ -53,6 +61,7 @@ const RESET: ResetSummary = {
       featureVersion: "features-v1",
       fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
       transactions: 30_010,
+      outcomes: 0,
       employees: 107,
       merchants: 207,
       departments: 8,
@@ -65,6 +74,7 @@ const RESET: ResetSummary = {
   },
   drain: DRAIN,
   lag: 0,
+  outcomeLag: 0,
   durationMs: 88_000,
 };
 

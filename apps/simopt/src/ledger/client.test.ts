@@ -15,6 +15,7 @@ import { createLedgerClient, type LedgerTotals } from "./client.js";
 
 const DATASET: LedgerTotals = {
   transactions: 30_010,
+  outcomes: 0,
   employees: 107,
   merchants: 207,
   departments: 8,
@@ -119,6 +120,7 @@ describe("createLedgerClient", () => {
       body: JSON.stringify(
         ledgerHealthBody({
           transactions: 0,
+          outcomes: 0,
           employees: 0,
           merchants: 0,
           departments: 0,
@@ -138,6 +140,7 @@ describe("createLedgerClient", () => {
       status: "up",
       totals: {
         transactions: 0,
+        outcomes: 0,
         employees: 0,
         merchants: 0,
         departments: 0,
@@ -221,6 +224,7 @@ function ledgerResetBody(): Record<string, unknown> {
       featureVersion: "features-v1",
       fingerprint: DATASET.fingerprint,
       transactions: 30_010,
+      outcomes: 0,
       employees: 107,
       merchants: 207,
       departments: 8,
@@ -247,6 +251,7 @@ describe("createLedgerClient: reset", () => {
         featureVersion: "features-v1",
         fingerprint: DATASET.fingerprint,
         transactions: 30_010,
+        outcomes: 0,
         employees: 107,
         merchants: 207,
         departments: 8,

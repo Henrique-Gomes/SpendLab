@@ -14,12 +14,18 @@
  * 3. every ClickHouse row read with `FINAL` is compared field by field with the
  *    reference dataset the ledger seed generated in memory, in the reference
  *    order (`occurredAt`, then `transactionId`). `created_at` is the only column
- *    skipped: it is a storage timestamp with no reference counterpart;
- * 4. the documented count (30,010), fingerprint
+ *    skipped: it is a storage timestamp with no reference counterpart. The rows
+ *    are feature-only: `transaction-outcomes` phase 2 removed the outcome-label
+ *    columns, and the reference rows no longer carry them;
+ * 4. the outcome replica is compared with the ledger's `transaction_outcomes`
+ *    source (both empty in phase 2: the seeded outcomes are phase 3), and a
+ *    duplicate `OutcomeObserved` delivery is proven to collapse under `FINAL`;
+ * 5. the documented count (30,010), fingerprint
  *    (`63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`), and
- *    demo metrics (57.9% review / 11.8% bad approvals / 6.1% deny / $212,072)
- *    are asserted from the same `FINAL` rows, and a duplicate redelivery is
- *    proven to collapse rather than double the row set.
+ *    the label-independent demo metrics (57.9% review / 6.1% deny / $212,072)
+ *    are asserted from the same `FINAL` rows. The 11.8% bad-approval number is
+ *    **not** asserted until phase 3 seeds outcomes and the read-time label view
+ *    exists: phase 2 reports every label as unknown.
  *
  * The test fails on any field mismatch, on a missing or extra row, and on the
  * dataset metadata (fingerprint, row count, label as-of) derived from ClickHouse.
@@ -67,6 +73,8 @@ import {
   datasetMetadataFrom,
   readDatasetAggregate,
   readIngestWatermark,
+  readOutcomeRowCount,
+  readOutcomeWatermark,
 } from "../analytics/dataset.js";
 import {
   FEATURE_ROW_COLUMNS,
@@ -74,13 +82,22 @@ import {
 } from "../clickhouse/ddl.js";
 import {
   fromClickHouseFeatureRow,
+  fromClickHouseOutcomeRow,
   type ClickHouseStoredFeatureRow,
+  type ClickHouseStoredOutcomeRow,
 } from "../clickhouse/mapper.js";
+import { qualifiedOutcomeTable } from "../clickhouse/ddl.js";
+import {
+  createClickHouseOutcomeStore,
+  selectOutcomeRowsSql,
+} from "./outcome-store.js";
+import type { OutcomeStore } from "./outcome-store.js";
 import {
   createIngestionConsumer,
   type IngestionConsumer,
 } from "./consumer.js";
 import { createClickHouseFeatureStore } from "./clickhouse-store.js";
+import { OUTCOME_OBSERVED_QUEUE } from "./outcome-event.js";
 import type { FeatureStore } from "./store.js";
 import { computeLag } from "../pipeline/state.js";
 import {
@@ -154,13 +171,20 @@ interface ComparableRow {
   isNewMerchant: boolean;
   countryMismatch: boolean;
   isStory: boolean;
-  riskOutcome: string;
-  riskType: string;
-  outcomeSource: string;
-  labelMaturedAt: string | null;
   riskScore: number | null;
   riskEngineVersion: string | null;
   riskScoreAsOf: string | null;
+}
+
+/** One outcome row, as both the ledger source and the ClickHouse replica express it. */
+interface ComparableOutcome {
+  outcomeId: string;
+  transactionId: string;
+  source: string;
+  outcome: string;
+  riskType: string;
+  observedAt: string;
+  amountCents: number | null;
 }
 
 /** Every feature-row column the reference dataset can reproduce. */
@@ -196,10 +220,6 @@ const COMPARED_FIELDS = [
   "isNewMerchant",
   "countryMismatch",
   "isStory",
-  "riskOutcome",
-  "riskType",
-  "outcomeSource",
-  "labelMaturedAt",
   "riskScore",
   "riskEngineVersion",
   "riskScoreAsOf",
@@ -260,14 +280,8 @@ function referenceRows(): ComparableRow[] {
       isNewMerchant: row.isNewMerchant,
       countryMismatch: row.countryMismatch,
       isStory: row.isStory,
-      // Phase 1 removed the outcome labels from `TransactionCreated`: the
-      // consumer applies its documented compatibility defaults until the
-      // ClickHouse replica/read-time label phase replaces these columns. The
-      // risk-engine fields still travel in the event and are persisted verbatim.
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
+      // Feature-only: phase 2 removed the stored outcome labels. The risk-engine
+      // fields still travel in the event and are persisted verbatim.
       riskScore: event.riskScore ?? null,
       riskEngineVersion: event.riskEngineVersion ?? null,
       riskScoreAsOf: event.riskScoreAsOf ?? null,
@@ -329,10 +343,6 @@ function toComparable(row: ClickHouseStoredFeatureRow): ComparableRow {
     isNewMerchant: mapped.isNewMerchant,
     countryMismatch: mapped.countryMismatch,
     isStory: mapped.isStory,
-    riskOutcome: mapped.riskOutcome,
-    riskType: mapped.riskType,
-    outcomeSource: mapped.outcomeSource,
-    labelMaturedAt: mapped.labelMaturedAt?.toISOString() ?? null,
     riskScore: mapped.riskScore,
     riskEngineVersion: mapped.riskEngineVersion,
     riskScoreAsOf: mapped.riskScoreAsOf?.toISOString() ?? null,
@@ -347,6 +357,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
   let ledger: Pool;
   let queue: Pool;
   let store: FeatureStore;
+  let outcomeStore: OutcomeStore;
   let consumer: IngestionConsumer;
   let seedSummary: { fingerprint?: string; eventsPublished?: number } | undefined;
 
@@ -362,7 +373,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
     await truncateAnalytics(ch);
     // Ledger: children before parents, no CASCADE.
     await ledger.query(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
+      'TRUNCATE TABLE "transaction_outcomes", "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
     );
     // Queue: drop pg-boss's schema so no archived job survives the run. The
     // publisher migrates it again on the first publish.
@@ -419,7 +430,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
     let dropped = 0;
     for (let poll = 0; poll < MAX_POLLS; poll++) {
       const outcome = await consumer.pollOnce(DRAIN_BATCH_SIZE);
-      if (outcome.received === 0) {
+      if (outcome.received === 0 && outcome.outcomeReceived === 0) {
         return { processed, dropped, polls: poll };
       }
       processed += outcome.processed;
@@ -435,6 +446,69 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
          FROM ${qualifiedFeatureTable(ch.settings.database)} FINAL`,
     );
     return rows.map(toComparable);
+  }
+
+  /** One outcome row, in the shape both the source and the replica can express. */
+  async function sourceOutcomes(): Promise<ComparableOutcome[]> {
+    const { rows } = await ledger.query<{
+      outcomeId: string;
+      transactionId: string;
+      source: string;
+      outcome: string;
+      riskType: string;
+      observedAt: Date;
+      amountCents: number | null;
+    }>(
+      `SELECT "id" AS "outcomeId",
+              "transactionId",
+              "source",
+              "outcome",
+              "riskType",
+              "observedAt",
+              "amountCents"
+         FROM "transaction_outcomes"
+        ORDER BY "id"`,
+    );
+    return rows.map((row) => ({
+      outcomeId: row.outcomeId,
+      transactionId: row.transactionId,
+      source: row.source,
+      outcome: row.outcome,
+      riskType: row.riskType,
+      observedAt: row.observedAt.toISOString(),
+      amountCents: row.amountCents,
+    }));
+  }
+
+  /** Every replica row read with `FINAL`, exactly as the read path will. */
+  async function replicaOutcomes(): Promise<ComparableOutcome[]> {
+    const rows = await ch.executor.query<ClickHouseStoredOutcomeRow>(
+      selectOutcomeRowsSql(ch.settings.database),
+    );
+    return rows
+      .map(fromClickHouseOutcomeRow)
+      .map((row) => ({
+        outcomeId: row.outcomeId,
+        transactionId: row.transactionId,
+        source: row.source,
+        outcome: row.outcome,
+        riskType: row.riskType,
+        observedAt: row.observedAt.toISOString(),
+        amountCents: row.amountCents,
+      }))
+      .sort((left, right) => left.outcomeId.localeCompare(right.outcomeId));
+  }
+
+  /** The physical outcome row count with and without `FINAL`. */
+  async function outcomeCounts(): Promise<{ raw: number; final: number }> {
+    const table = qualifiedOutcomeTable(ch.settings.database);
+    const [raw] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${table}`,
+    );
+    const [fused] = await ch.executor.query<{ count: number | string }>(
+      `SELECT count() AS count FROM ${table} FINAL`,
+    );
+    return { raw: Number(raw?.count ?? 0), final: Number(fused?.count ?? 0) };
   }
 
   /** The physical row count with and without `FINAL`. */
@@ -465,9 +539,11 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
     await seedLedger();
 
     store = createClickHouseFeatureStore({ settings: testClickHouseSettings() });
+    outcomeStore = createClickHouseOutcomeStore({ settings: testClickHouseSettings() });
     consumer = createIngestionConsumer({
       queueDatabaseUrl: queueUrl,
       store,
+      outcomeStore,
       batchSize: DRAIN_BATCH_SIZE,
       pollIntervalMs: 10,
     });
@@ -476,6 +552,7 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
   afterAll(async () => {
     await consumer?.stop();
     await store?.close();
+    await outcomeStore?.close();
     await ch?.close();
     await Promise.all([ledger?.end(), queue?.end()]);
   });
@@ -612,15 +689,21 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
       // The documented demo metrics, recomputed from the ClickHouse rows with the
       // default policy: a feature drift that kept the row count intact would
       // still move these.
+      // Temporary phase 2: the stored labels are gone, so every row is unknown
+      // and the label-dependent rates are zero. The label-independent documented
+      // numbers (review, deny, review cost) are still pinned; phase 3's outcomes
+      // and read-time view restore the 11.8% bad-approval assertion.
       const scored = received.map((row) => ({
-        row: { ...row, riskScore: row.riskScore ?? 0 } as unknown as ScoredRow,
+        row: { ...row, riskScore: row.riskScore ?? 0, riskOutcome: "unknown" } as unknown as ScoredRow,
         decision: evaluatePolicy(row as unknown as PolicyContext, defaultPolicyConfig),
       }));
       const metrics = computeMetrics(scored);
       expect(metrics.total).toBe(EXPECTED_TRANSACTIONS);
-      expect(metrics.unknown).toBe(0);
+      expect(metrics.labeled).toBe(0);
+      expect(metrics.unknown).toBe(EXPECTED_TRANSACTIONS);
+      expect(metrics.badApprovals).toBe(0);
+      expect(metrics.falseRejections).toBe(0);
       expect(Math.round(metrics.reviewRate * 1000) / 10).toBe(57.9);
-      expect(Math.round(metrics.badApprovalRate * 1000) / 10).toBe(11.8);
       expect(Math.round(metrics.denyRate * 1000) / 10).toBe(6.1);
       expect(metrics.reviewCostCents).toBe(21_207_200);
 
@@ -630,11 +713,100 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
         received: 0,
         processed: 0,
         dropped: 0,
+        outcomeReceived: 0,
+        outcomeProcessed: 0,
+        outcomeDropped: 0,
       });
       const { rows: queued } = await queue.query<{ jobs: string }>(
         `SELECT count(*)::text AS jobs FROM pgboss.job WHERE state IN ('created', 'active')`,
       );
       expect(Number(queued[0]?.jobs)).toBe(0);
+    },
+    PARITY_TIMEOUT_MS,
+  );
+
+  it(
+    "matches the outcome replica to the source: both empty until phase 3 seeds outcomes",
+    async () => {
+      // Phase 2 does not invent outcomes: the seeded source has none, so the
+      // replica must have none. Phase 3's seed turns this into a real
+      // row-for-row comparison.
+      const [source, replica] = await Promise.all([sourceOutcomes(), replicaOutcomes()]);
+      expect(source).toEqual([]);
+      expect(replica).toEqual([]);
+      expect(await outcomeCounts()).toEqual({ raw: 0, final: 0 });
+
+      const state = await readIngestWatermark({
+        executor: ch.executor,
+        database: ch.settings.database,
+      });
+      // The transaction watermark is caught up; the outcome watermark has never
+      // moved because no outcome event was published.
+      expect(state.processedEventCount).toBe(EXPECTED_TRANSACTIONS);
+      const outcomeState = await readOutcomeWatermark({
+        executor: ch.executor,
+        database: ch.settings.database,
+      });
+      expect(outcomeState.processedEventCount).toBe(0);
+      await expect(
+        readOutcomeRowCount({ executor: ch.executor, database: ch.settings.database }),
+      ).resolves.toBe(0);
+    },
+    PARITY_TIMEOUT_MS,
+  );
+
+  it(
+    "collapses a duplicate OutcomeObserved delivery to one replica row",
+    async () => {
+      const transactionId = (await featureRows())[0]?.transactionId;
+      expect(transactionId).toBeDefined();
+
+      const envelope = {
+        eventType: "OutcomeObserved",
+        schemaVersion: 1,
+        eventId: "event-outcome-duplicate",
+        publishedAt: "2025-12-01T00:00:00.000Z",
+        outcome: {
+          id: "outcome_parity_duplicate",
+          transactionId,
+          source: "chargeback",
+          outcome: "bad",
+          riskType: "velocity",
+          observedAt: "2025-12-01T00:00:00.000Z",
+          amountCents: 4_200,
+        },
+      };
+
+      // The same observation delivered twice: both jobs are applied (the counter
+      // counts events), but the replica holds one logical row.
+      await producerPublish(queueUrl, [envelope, { ...envelope, eventId: "event-outcome-second" }], OUTCOME_OBSERVED_QUEUE);
+      const outcome = await drain();
+      expect(outcome.processed).toBe(0);
+      expect(outcome.dropped).toBe(0);
+
+      const counts = await outcomeCounts();
+      expect(counts.raw).toBeGreaterThanOrEqual(1);
+      expect(counts.final).toBe(1);
+
+      const replica = await replicaOutcomes();
+      expect(replica).toEqual([
+        {
+          outcomeId: "outcome_parity_duplicate",
+          transactionId,
+          source: "chargeback",
+          outcome: "bad",
+          riskType: "velocity",
+          observedAt: "2025-12-01T00:00:00.000Z",
+          amountCents: 4_200,
+        },
+      ]);
+
+      const outcomeState = await readOutcomeWatermark({
+        executor: ch.executor,
+        database: ch.settings.database,
+      });
+      expect(outcomeState.processedEventCount).toBe(2);
+      expect(outcomeState.lastEventId).toBe("event-outcome-second");
     },
     PARITY_TIMEOUT_MS,
   );
@@ -673,10 +845,6 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
             country: row.merchantCountry,
             approvedVendor: row.approvedVendor,
           },
-          riskOutcome: row.riskOutcome,
-          riskType: row.riskType,
-          outcomeSource: row.outcomeSource,
-          labelMaturedAt: row.labelMaturedAt,
           riskScore: row.riskScore,
           riskEngineVersion: row.riskEngineVersion,
           riskScoreAsOf: row.riskScoreAsOf,
@@ -727,18 +895,19 @@ describeWithStores("ClickHouse parity with the reference dataset", () => {
 async function producerPublish(
   queueUrl: string,
   events: readonly Record<string, unknown>[],
+  queueName = "transaction-created",
 ): Promise<void> {
   const { PgBoss } = await import("pg-boss");
   const producer = new PgBoss({ connectionString: queueUrl, schema: "pgboss" });
   try {
     await producer.start();
-    await producer.createQueue("transaction-created", {
+    await producer.createQueue(queueName, {
       retryLimit: 0,
       retryDelay: 0,
       retryBackoff: false,
     });
     const ids = await producer.insert(
-      "transaction-created",
+      queueName,
       events.map((envelope) => ({ retryLimit: 0, data: envelope as object })),
       { returnId: true },
     );

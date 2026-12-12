@@ -7,13 +7,18 @@
  * Not imported by any service module, so it never reaches the runtime bundle.
  */
 
-import { labelMaturedAt } from "@spendlab/domain/labels";
 import type { PolicyVersionRecord } from "./policies/types.js";
 import type { FeatureMetaRow, FeatureRow } from "./sim/types.js";
 
 export const OCCURRED_AT = new Date("2025-03-03T12:00:00.000Z");
 
-/** One analytics feature row with the seeded label shape. */
+/**
+ * One analytics feature row.
+ *
+ * Feature-only since `transaction-outcomes` phase 2: the row carries no outcome
+ * label fields, and the read-time label view defaults them to
+ * `unknown`/`none`/`pending` until phase 3.
+ */
 export function makeFeatureRow(overrides: Partial<FeatureRow> = {}): FeatureRow {
   const occurredAt = overrides.occurredAt ?? OCCURRED_AT;
   return {
@@ -48,10 +53,6 @@ export function makeFeatureRow(overrides: Partial<FeatureRow> = {}): FeatureRow 
     isNewMerchant: false,
     countryMismatch: false,
     isStory: false,
-    riskOutcome: "clean",
-    riskType: "none",
-    outcomeSource: "assumed_clean",
-    labelMaturedAt: labelMaturedAt(occurredAt),
     riskScore: 64,
     riskEngineVersion: "risk-engine-sim@1",
     riskScoreAsOf: occurredAt,

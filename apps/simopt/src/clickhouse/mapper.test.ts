@@ -1,10 +1,10 @@
 /**
  * Typed feature-row mapper.
  *
- * The mapper is the only place camelCase feature rows become ClickHouse
- * snake_case rows, so these tests pin the field-by-field translation, the
- * millisecond UTC timestamp text, the nullable columns, and the round trip back
- * to the service shape.
+ * The mapper is the only place camelCase rows become ClickHouse snake_case rows,
+ * so these tests pin the field-by-field translation of both the feature row and
+ * the outcome replica, the millisecond UTC timestamp text, the nullable columns,
+ * and the round trip back to the service shapes.
  */
 
 import { describe, expect, it } from "vitest";
@@ -14,9 +14,12 @@ import { makeFeatureRow } from "../test-fixtures.js";
 import {
   formatClickHouseDateTime,
   fromClickHouseFeatureRow,
+  fromClickHouseOutcomeRow,
   parseClickHouseDateTime,
   toClickHouseFeatureRow,
   toClickHouseFeatureRows,
+  toClickHouseOutcomeRow,
+  toClickHouseOutcomeRows,
 } from "./mapper.js";
 
 /** A row with every optional field populated, as the seed produces it. */
@@ -64,10 +67,6 @@ describe("toClickHouseFeatureRow", () => {
       is_new_merchant: false,
       country_mismatch: false,
       is_story: false,
-      risk_outcome: "clean",
-      risk_type: "none",
-      outcome_source: "assumed_clean",
-      label_matured_at: "2025-06-01 12:00:00.000",
       risk_score: 64,
       risk_engine_version: "risk-engine-sim@1",
       risk_score_as_of: "2025-03-03 12:00:00.000",
@@ -87,10 +86,9 @@ describe("toClickHouseFeatureRow", () => {
 
   it("passes nulls through for the nullable columns", () => {
     const mapped = toClickHouseFeatureRow(
-      inputRow({ labelMaturedAt: null, riskScore: null, riskEngineVersion: null, riskScoreAsOf: null }),
+      inputRow({ riskScore: null, riskEngineVersion: null, riskScoreAsOf: null }),
     );
 
-    expect(mapped.label_matured_at).toBeNull();
     expect(mapped.risk_score).toBeNull();
     expect(mapped.risk_engine_version).toBeNull();
     expect(mapped.risk_score_as_of).toBeNull();
@@ -115,7 +113,6 @@ describe("fromClickHouseFeatureRow", () => {
 
   it("round-trips nullable fields", () => {
     const original = inputRow({
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -141,6 +138,50 @@ describe("fromClickHouseFeatureRow", () => {
     });
 
     expect(restored).toEqual(inputRow());
+  });
+});
+
+describe("outcome replica mapping", () => {
+  const observation = {
+    outcomeId: "outcome_8b0f",
+    transactionId: "txn_000001",
+    source: "chargeback",
+    outcome: "bad",
+    riskType: "velocity",
+    observedAt: new Date("2025-04-14T10:32:00.000Z"),
+    amountCents: 4_200,
+  };
+
+  it("maps every field to its snake_case replica column", () => {
+    expect(toClickHouseOutcomeRow(observation)).toEqual({
+      outcome_id: "outcome_8b0f",
+      transaction_id: "txn_000001",
+      source: "chargeback",
+      outcome: "bad",
+      risk_type: "velocity",
+      observed_at: "2025-04-14 10:32:00.000",
+      amount_cents: 4_200,
+    });
+  });
+
+  it("keeps a null amount and round-trips every field", () => {
+    const mapped = toClickHouseOutcomeRow({ ...observation, amountCents: null });
+
+    expect(mapped.amount_cents).toBeNull();
+    expect(fromClickHouseOutcomeRow(mapped)).toEqual({ ...observation, amountCents: null });
+  });
+
+  it("maps a batch in order and ignores received_at on read", () => {
+    const rows = toClickHouseOutcomeRows([
+      { ...observation, outcomeId: "outcome_a" },
+      { ...observation, outcomeId: "outcome_b" },
+    ]);
+
+    expect(rows.map((row) => row.outcome_id)).toEqual(["outcome_a", "outcome_b"]);
+    expect(
+      fromClickHouseOutcomeRow({ ...rows[0]!, received_at: "2026-01-01 00:00:00.000" })
+        .outcomeId,
+    ).toBe("outcome_a");
   });
 });
 

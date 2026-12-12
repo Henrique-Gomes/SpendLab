@@ -76,16 +76,24 @@ export const MAX_DRAIN_FETCHES = 64;
 /** What one drain did; the `200` body of `POST /admin/drain`. */
 export interface DrainSummary {
   ok: true;
-  /** Events applied to the analytics store by this drain. */
+  /** Transaction events applied to the analytics store by this drain. */
   processed: number;
-  /** Jobs fetched from the queue by this drain (processed + dropped). */
+  /** Transaction jobs fetched from the queue by this drain (processed + dropped). */
   received: number;
-  /** Events dropped as unknown-version or invalid; each leaves a gap. */
+  /** Transaction events dropped as unknown-version or invalid; each leaves a gap. */
   dropped: number;
-  /** Non-empty micro-batches fetched; `0` when the queue was already empty. */
+  /** Outcome events applied to the replica by this drain. */
+  outcomeProcessed: number;
+  /** Outcome jobs fetched from the queue by this drain (processed + dropped). */
+  outcomeReceived: number;
+  /** Outcome events dropped as unknown-version or invalid; each leaves a gap. */
+  outcomeDropped: number;
+  /** Non-empty micro-batches fetched; `0` when both queues were already empty. */
   batches: number;
   /** Rows in `PolicyFeatureRow` after the drain. */
   featureRows: number;
+  /** Rows in the `transaction_outcomes` replica after the drain. */
+  outcomeRows: number;
   /**
    * `FeatureMeta.fingerprint` after the drain: the analytics dataset identity the
    * feature pipeline recomputed from the persisted rows.
@@ -94,8 +102,10 @@ export interface DrainSummary {
    * equals the ledger's fingerprint, which is what the reset verifies.
    */
   fingerprint: string | null;
-  /** Undrained events after the drain: 0 when caught up, `null` when the ledger is unknown. */
+  /** Undrained transaction events: 0 when caught up, `null` when the ledger is unknown. */
   lag: number | null;
+  /** Unreplicated outcome observations: 0 when caught up, `null` when unknown. */
+  outcomeLag: number | null;
   /** Wall-clock time the drain took. */
   durationMs: number;
 }
@@ -145,20 +155,28 @@ export function createDrainService(deps: DrainServiceDeps): DrainService {
       let processed = 0;
       let received = 0;
       let dropped = 0;
+      let outcomeProcessed = 0;
+      let outcomeReceived = 0;
+      let outcomeDropped = 0;
       let batches = 0;
 
       try {
-        deps.logger?.info({ batchSize, paused }, "draining the ingestion queue");
+        deps.logger?.info({ batchSize, paused }, "draining the ingestion queues");
 
         for (let attempt = 0; attempt < maxFetches; attempt += 1) {
           const outcome = await deps.ingestion.pollOnce(batchSize);
-          if (outcome.received === 0) {
+          // Both queues are drained in the same poll; the loop only stops when a
+          // poll found nothing in either of them.
+          if (outcome.received === 0 && outcome.outcomeReceived === 0) {
             break;
           }
           batches += 1;
           received += outcome.received;
           processed += outcome.processed;
           dropped += outcome.dropped;
+          outcomeReceived += outcome.outcomeReceived;
+          outcomeProcessed += outcome.outcomeProcessed;
+          outcomeDropped += outcome.outcomeDropped;
         }
       } finally {
         // A drain must never leave ingestion switched off, even when a batch
@@ -177,10 +195,15 @@ export function createDrainService(deps: DrainServiceDeps): DrainService {
         processed,
         received,
         dropped,
+        outcomeProcessed,
+        outcomeReceived,
+        outcomeDropped,
         batches,
         featureRows: state.featureRows,
+        outcomeRows: state.outcomeRows,
         fingerprint: state.dataset?.fingerprint ?? null,
         lag: state.lag,
+        outcomeLag: state.outcomeLag,
         durationMs: now() - startedAt,
       };
 
@@ -189,13 +212,18 @@ export function createDrainService(deps: DrainServiceDeps): DrainService {
           processed: summary.processed,
           received: summary.received,
           dropped: summary.dropped,
+          outcomeProcessed: summary.outcomeProcessed,
+          outcomeReceived: summary.outcomeReceived,
+          outcomeDropped: summary.outcomeDropped,
           batches: summary.batches,
           featureRows: summary.featureRows,
+          outcomeRows: summary.outcomeRows,
           fingerprint: summary.fingerprint,
           lag: summary.lag,
+          outcomeLag: summary.outcomeLag,
           durationMs: summary.durationMs,
         },
-        "ingestion queue drained",
+        "ingestion queues drained",
       );
 
       return summary;

@@ -26,7 +26,6 @@ import {
   OPTIMIZE_PATH,
   SIMULATE_PATH,
   registerSimRoutes,
-  type OptimizationBody,
   type SimulationBody,
 } from "./routes.js";
 
@@ -51,6 +50,7 @@ const LOOSE: PolicyVersionRow = {
 
 const STATS: AnalyticsStats = {
   featureRows: 2,
+  outcomeRows: 0,
   dataset: {
     featureVersion: "features-v1",
     fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
@@ -68,6 +68,12 @@ const STATS: AnalyticsStats = {
     lastEventId: "event-last",
     updatedAt: "2026-01-02T03:04:05.000Z",
   },
+  outcomeIngest: {
+    lastProcessedEventAt: null,
+    processedEventCount: 0,
+    lastEventId: null,
+    updatedAt: null,
+  },
   transactions: {
     count: 2,
     amountCents: 61_000,
@@ -81,6 +87,7 @@ const LEDGER_UP: LedgerRead = {
   status: "up",
   totals: {
     transactions: 2,
+    outcomes: 0,
     employees: 1,
     merchants: 1,
     departments: 1,
@@ -95,14 +102,11 @@ const LEDGER_UP: LedgerRead = {
 };
 
 const ROWS: FeatureRow[] = [
-  makeFeatureRow({ transactionId: "txn_small", amountCents: 1_000, riskOutcome: "clean" }),
+  makeFeatureRow({ transactionId: "txn_small", amountCents: 1_000 }),
   makeFeatureRow({
     transactionId: "txn_large",
     occurredAt: new Date("2025-03-04T12:00:00.000Z"),
     amountCents: 60_000,
-    riskOutcome: "bad",
-    riskType: "amount",
-    outcomeSource: "chargeback",
   }),
 ];
 
@@ -251,17 +255,21 @@ describe("POST /api/simulate", () => {
     expect(body.decisions[0]).toMatchObject({
       transactionId: "txn_small",
       action: "allow",
-      riskOutcome: "clean",
+      // Temporary phase-2 label view: the stored labels are gone and the
+      // outcome-derived view is phase 3.
+      riskOutcome: "unknown",
+      riskType: "none",
+      outcomeSource: "pending",
       labelMaturedAt: "2025-06-01T12:00:00.000Z",
     });
     expect(body.decisions[1]).toMatchObject({
       transactionId: "txn_large",
       action: "deny",
-      riskOutcome: "bad",
-      riskType: "amount",
-      outcomeSource: "chargeback",
+      riskOutcome: "unknown",
+      riskType: "none",
+      outcomeSource: "pending",
     });
-    expect(body.metrics).toMatchObject({ total: 2, allow: 1, deny: 1, labeled: 2, unknown: 0 });
+    expect(body.metrics).toMatchObject({ total: 2, allow: 1, deny: 1, labeled: 0, unknown: 2 });
     expect(body.dataset).toMatchObject({
       featureVersion: "features-v1",
       fingerprint: "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb",
@@ -269,9 +277,9 @@ describe("POST /api/simulate", () => {
       from: null,
       to: null,
       labelAsOf: "2026-02-28T23:59:59.999Z",
-      labeledRows: 2,
-      unknownRows: 0,
-      coverage: 1,
+      labeledRows: 0,
+      unknownRows: 2,
+      coverage: 0,
     });
     // The split adds the pipeline state to the dataset block.
     expect(body.dataset.ingest).toEqual(STATS.ingest);
@@ -427,9 +435,10 @@ describe("GET /api/evaluate", () => {
     };
     expect(body.row).toMatchObject({
       transactionId: "txn_large",
-      riskOutcome: "bad",
-      riskType: "amount",
-      outcomeSource: "chargeback",
+      // Temporary phase-2 label view (see `src/sim/labels.ts`).
+      riskOutcome: "unknown",
+      riskType: "none",
+      outcomeSource: "pending",
       riskScore: 64,
       riskScoreAsOf: "2025-03-04T12:00:00.000Z",
     });
@@ -691,134 +700,24 @@ function optimizerRows(count = 240): FeatureRow[] {
       transactionId: `txn_${String(index).padStart(3, "0")}`,
       occurredAt,
       amountCents: 1_000 + (index % 7) * 250,
-      riskOutcome: index % 5 === 0 ? "bad" : "clean",
-      riskType: index % 5 === 0 ? "velocity" : "none",
-      outcomeSource: index % 5 === 0 ? "chargeback" : "assumed_clean",
-      labelMaturedAt: new Date(occurredAt.getTime() + 90 * 86_400_000),
     });
   });
 }
 
 describe("POST /api/optimize", () => {
-  it("returns the optimizer contract plus the pipeline state", async () => {
+  it("temporarily returns 422 INSUFFICIENT_LABELED_DATA until the outcome label view lands (phase 3)", async () => {
+    // `transaction-outcomes` phase 2 removed the stored label columns and phase 3
+    // derives labels from the `transaction_outcomes` replica. Until then every row
+    // is unknown, so the search refuses to run instead of optimizing against
+    // fabricated labels. The full optimizer contract is covered by the
+    // `@spendlab/optimizer` unit tests and returns to this suite in phase 5.
     const rows = optimizerRows();
-    const stats = makeStats({ ...STATS, featureRows: rows.length });
-    const ledger = makeLedger({
-      ...LEDGER_UP,
-      totals: { ...LEDGER_UP.totals, transactions: rows.length + 2 },
-    });
     const response = await buildApp({
       analytics: makeAnalytics({ rows }),
-      stats,
-      ledger,
     }).inject({ method: "POST", url: OPTIMIZE_PATH, payload: { baselineVersionId: "pv_baseline" } });
 
-    expect(response.statusCode).toBe(200);
-    const body = response.json() as OptimizationBody;
-    expect(body.baseline.config).toEqual(defaultPolicyConfig);
-    expect(body.candidate.hash).toEqual(expect.any(String));
-    expect(body.score.baseline).toBe(100);
-    expect(body.budget.maxEvaluations).toBe(300);
-    expect(body.budget.maxWallClockMs).toBe(20_000);
-    expect(body.algorithmVersion).toBe("coordinate-hill-climb@2");
-    // The documented defaults: manual approvals, the rate measure, and the caps.
-    expect(body).toMatchObject({
-      target: "review_rate",
-      badApprovalMeasure: "rate",
-      targetReviewReduction: 0.3,
-      minReviewReduction: 0.2,
-      minObjectiveReduction: 0.1,
-      maxReviewRateRelative: 0.05,
-      maxBadApprovalRelative: 0.05,
-      maxFalseRejectionDelta: 0.01,
-      maxDenyRateDelta: 0.01,
-      seed: 1337,
-    });
-    expect(body.targetMetrics.train.baseline).toBe(body.baseline.train.reviewRate);
-    expect(body.targetMetrics.train.candidate).toBe(body.candidate.train.reviewRate);
-    expect(body.targetMetrics.all.baseline).toBe(body.baseline.all.reviewRate);
-    expect(body.feasibility.minTargetReduction).toBe(0.2);
-    expect(body.selectedKnobIds).toEqual([
-      "rules.afterHours",
-      "rules.weekend",
-      "rules.newMerchant",
-    ]);
-    expect(body.dataset).toMatchObject({
-      rows: rows.length,
-      labeledRows: rows.length,
-      unknownRows: 0,
-      coverage: 1,
-      labelAsOf: "2026-02-28T23:59:59.999Z",
-    });
-    expect(body.dataset.ingest).toEqual(STATS.ingest);
-    expect(body.dataset.lag).toBe(2);
-    expect(Array.isArray(body.policyDiffs)).toBe(true);
-    expect(Array.isArray(body.history)).toBe(true);
-  });
-
-  it("reuses the recorded defaults and echoes overrides", async () => {
-    const rows = optimizerRows();
-    const response = await buildApp({
-      analytics: makeAnalytics({ rows }),
-    }).inject({
-      method: "POST",
-      url: OPTIMIZE_PATH,
-      payload: {
-        baselineVersionId: "pv_baseline",
-        targetReviewReduction: 0.4,
-        minReviewReduction: 0.1,
-        maxBadApprovalRelative: 0.1,
-        maxFalseRejectionDelta: 0.02,
-        maxDenyRateDelta: 0.02,
-        seed: 42,
-        maxEvaluations: 50,
-        maxWallClockMs: 5_000,
-      },
-    });
-
-    expect(response.statusCode).toBe(200);
-    const body = response.json() as OptimizationBody;
-    expect(body).toMatchObject({
-      targetReviewReduction: 0.4,
-      minReviewReduction: 0.1,
-      maxBadApprovalRelative: 0.1,
-      maxFalseRejectionDelta: 0.02,
-      maxDenyRateDelta: 0.02,
-      seed: 42,
-    });
-    expect(body.budget).toMatchObject({ maxEvaluations: 50, maxWallClockMs: 5_000 });
-  });
-
-  it("accepts a non-review target, the amount measure, and the caps", async () => {
-    const rows = optimizerRows();
-    const response = await buildApp({
-      analytics: makeAnalytics({ rows }),
-    }).inject({
-      method: "POST",
-      url: OPTIMIZE_PATH,
-      payload: {
-        baselineVersionId: "pv_baseline",
-        target: "bad_approvals",
-        badApprovalMeasure: "amount",
-        minObjectiveReduction: 0.05,
-        maxReviewRateRelative: 0.02,
-        maxBadApprovalRelative: 0.03,
-      },
-    });
-
-    expect(response.statusCode).toBe(200);
-    const body = response.json() as OptimizationBody;
-    expect(body).toMatchObject({
-      target: "bad_approvals",
-      badApprovalMeasure: "amount",
-      minObjectiveReduction: 0.05,
-      maxReviewRateRelative: 0.02,
-      maxBadApprovalRelative: 0.03,
-      minReviewReduction: 0.2,
-    });
-    expect(body.feasibility.minTargetReduction).toBe(0.05);
-    expect(body.targetMetrics.train.baseline).toBe(body.baseline.train.badApprovalAmountCents);
-    expect(body.targetMetrics.train.candidate).toBe(body.candidate.train.badApprovalAmountCents);
+    expect(response.statusCode).toBe(422);
+    expect((response.json() as ErrorEnvelope).error.code).toBe("INSUFFICIENT_LABELED_DATA");
   });
 
   it("returns 400 INVALID_PAYLOAD for an unknown target or measure", async () => {
@@ -892,7 +791,9 @@ describe("POST /api/optimize", () => {
     expect((response.json() as ErrorEnvelope).error.code).toBe("INSUFFICIENT_LABELED_DATA");
   });
 
-  it("returns 400 NO_KNOBS_SELECTED when no valid knob is selected", async () => {
+  it("reports the missing label population before validating knobs while labels are unavailable", async () => {
+    // Phase 2 has no labeled rows, so `INSUFFICIENT_LABELED_DATA` wins over the
+    // knob check. `NO_KNOBS_SELECTED` is covered by `@spendlab/optimizer`.
     const rows = optimizerRows();
     const response = await buildApp({
       analytics: makeAnalytics({ rows }),
@@ -902,10 +803,8 @@ describe("POST /api/optimize", () => {
       payload: { baselineVersionId: "pv_baseline", knobIds: ["rules.unknown"] },
     });
 
-    expect(response.statusCode).toBe(400);
-    expect(response.json()).toEqual({
-      error: { code: "NO_KNOBS_SELECTED", message: "Select at least one valid knob" },
-    } satisfies ErrorEnvelope);
+    expect(response.statusCode).toBe(422);
+    expect((response.json() as ErrorEnvelope).error.code).toBe("INSUFFICIENT_LABELED_DATA");
   });
 
   it("returns 500 OPTIMIZATION_FAILED for an unexpected failure", async () => {

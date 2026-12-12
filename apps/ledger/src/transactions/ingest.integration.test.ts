@@ -159,7 +159,7 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
   beforeEach(async () => {
     published.length = 0;
     await prisma.$executeRawUnsafe(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
+      'TRUNCATE TABLE "transaction_outcomes", "Transaction", "Employee", "Merchant", "Department", "LedgerMeta" CASCADE',
     );
   });
 

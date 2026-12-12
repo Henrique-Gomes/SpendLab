@@ -4,9 +4,12 @@
  * Simopt owns `db-control` and the ClickHouse analytics store and connects to
  * `db-queue` for queue operations only:
  *
- * - the ingestion consumer (`src/ingest/`) reads `TransactionCreated` v1 events
- *   from `db-queue` in ordered micro-batches and appends `PolicyFeatureRow` rows
- *   plus the ingest watermark to ClickHouse (`src/ingest/clickhouse-store.ts`);
+ * - the ingestion consumer (`src/ingest/`) reads `TransactionCreated` and
+ *   `OutcomeObserved` v1 events from `db-queue` in ordered micro-batches and
+ *   appends `PolicyFeatureRow` rows plus the transaction watermark
+ *   (`src/ingest/clickhouse-store.ts`) and `transaction_outcomes` replica rows
+ *   plus the independent outcome watermark (`src/ingest/outcome-store.ts`) to
+ *   ClickHouse;
  * - `GET /health` probes all three stores and reports the dataset metadata
  *   derived from ClickHouse, the ingest watermark, and lag against the ledger
  *   (`src/health/routes.ts`);
@@ -51,6 +54,7 @@ import { registerErrorEnvelope } from "./http/errors.js";
 import { registerHealthRoutes } from "./health/routes.js";
 import { createIngestionConsumer, type IngestionConsumer } from "./ingest/consumer.js";
 import { createClickHouseFeatureStore } from "./ingest/clickhouse-store.js";
+import { createClickHouseOutcomeStore } from "./ingest/outcome-store.js";
 import { createLedgerClient } from "./ledger/client.js";
 import { registerPolicyRoutes } from "./policies/routes.js";
 import { createPolicyService } from "./policies/service.js";
@@ -139,6 +143,12 @@ export function buildService(
     settings: clickhouseSettings,
     logger: app.log,
   });
+  // The outcome replica has its own writer and its own watermark: a stalled
+  // outcome event must not move (or hide behind) the transaction watermark.
+  const outcomeStore = createClickHouseOutcomeStore({
+    settings: clickhouseSettings,
+    logger: app.log,
+  });
   const statsStore = createClickHouseAnalyticsStatsStore({ settings: clickhouseSettings });
   // The ledger client is lazy: nothing is contacted until health or the summary
   // is requested, and an unset URL reports the ledger as unknown.
@@ -159,6 +169,7 @@ export function buildService(
   const ingestion = createIngestionConsumer({
     queueDatabaseUrl: config.queueDatabaseUrl,
     store: featureStore,
+    outcomeStore,
     logger: app.log,
   });
 
@@ -189,6 +200,7 @@ export function buildService(
     await Promise.all([
       ...stores.map((store) => store.close()),
       featureStore.close(),
+      outcomeStore.close(),
       statsStore.close(),
       controlStore.close(),
       analyticsReader.close(),

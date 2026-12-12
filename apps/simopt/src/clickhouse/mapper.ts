@@ -1,23 +1,30 @@
 /**
- * Typed `PolicyFeatureRow` ↔ ClickHouse row mapping.
+ * Typed `PolicyFeatureRow` / `TransactionOutcome` ↔ ClickHouse row mapping.
  *
- * The ClickHouse table speaks snake_case and millisecond `DateTime64(3, 'UTC')`
+ * The ClickHouse tables speak snake_case and millisecond `DateTime64(3, 'UTC')`
  * text; the rest of simopt speaks the camelCase `FeatureRowInput` of
- * `src/ingest/feature-row.ts`. This module is that translation and nothing else:
- * no defaults, no derived features, no I/O. The feature pipeline still owns every
- * computed column, and the consumer still decides which payload becomes a row.
+ * `src/ingest/feature-row.ts` and `OutcomeRowInput` of
+ * `src/ingest/outcome-event.ts`. This module is that translation and nothing
+ * else: no defaults, no derived features, no I/O. The feature pipeline still owns
+ * every computed column, and the consumers still decide which payload becomes a
+ * row.
+ *
+ * The feature-row mapper deliberately carries no outcome labels: phase 2 removed
+ * them from the table, and labels are derived from the outcome replica at read
+ * time in phase 3.
  *
  * Timestamps are formatted as ClickHouse's canonical `YYYY-MM-DD HH:MM:SS.mmm`
  * UTC text. On the way back, a space-separated value is interpreted as UTC — the
  * JavaScript `Date` parser would read it as local time, which would make a read
  * depend on the host time zone.
  *
- * `FEATURE_ROW_COLUMNS` (`./ddl.ts`) is the single column list; a unit test
- * asserts this mapper's keys are exactly that list, so a DDL change cannot pass
- * without a mapper change.
+ * `FEATURE_ROW_COLUMNS` and `OUTCOME_COLUMNS` (`./ddl.ts`) are the single column
+ * lists; unit tests assert these mappers' keys are exactly those lists, so a DDL
+ * change cannot pass without a mapper change.
  */
 
 import type { FeatureRowInput } from "../ingest/feature-row.js";
+import type { OutcomeRowInput } from "../ingest/outcome-event.js";
 
 /** One feature row as the ClickHouse table stores it (write columns only). */
 export interface ClickHouseFeatureRow {
@@ -52,10 +59,6 @@ export interface ClickHouseFeatureRow {
   is_new_merchant: boolean;
   country_mismatch: boolean;
   is_story: boolean;
-  risk_outcome: string;
-  risk_type: string;
-  outcome_source: string;
-  label_matured_at: string | null;
   risk_score: number | null;
   risk_engine_version: string | null;
   risk_score_as_of: string | null;
@@ -63,6 +66,20 @@ export interface ClickHouseFeatureRow {
 
 /** A row read back from ClickHouse: the write columns plus the write time. */
 export type ClickHouseStoredFeatureRow = ClickHouseFeatureRow & { created_at?: string };
+
+/** One outcome replica row as the ClickHouse table stores it (write columns only). */
+export interface ClickHouseOutcomeRow {
+  outcome_id: string;
+  transaction_id: string;
+  source: string;
+  outcome: string;
+  risk_type: string;
+  observed_at: string;
+  amount_cents: number | null;
+}
+
+/** A replica row read back from ClickHouse: the write columns plus `received_at`. */
+export type ClickHouseStoredOutcomeRow = ClickHouseOutcomeRow & { received_at?: string };
 
 /** `YYYY-MM-DD HH:MM:SS.mmm`, the canonical DateTime64(3) text in UTC. */
 const CANONICAL_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})?$/;
@@ -153,11 +170,6 @@ export function toClickHouseFeatureRow(row: FeatureRowInput): ClickHouseFeatureR
     country_mismatch: row.countryMismatch,
     is_story: row.isStory,
 
-    risk_outcome: row.riskOutcome,
-    risk_type: row.riskType,
-    outcome_source: row.outcomeSource,
-    label_matured_at: formatNullableDateTime(row.labelMaturedAt),
-
     risk_score: row.riskScore,
     risk_engine_version: row.riskEngineVersion,
     risk_score_as_of: formatNullableDateTime(row.riskScoreAsOf),
@@ -218,13 +230,41 @@ export function fromClickHouseFeatureRow(row: ClickHouseStoredFeatureRow): Featu
     countryMismatch: row.country_mismatch,
     isStory: row.is_story,
 
-    riskOutcome: row.risk_outcome,
-    riskType: row.risk_type,
-    outcomeSource: row.outcome_source,
-    labelMaturedAt: parseNullableDateTime(row.label_matured_at),
-
     riskScore: row.risk_score,
     riskEngineVersion: row.risk_engine_version,
     riskScoreAsOf: parseNullableDateTime(row.risk_score_as_of),
+  };
+}
+
+/** Map one outcome observation to the ClickHouse replica write row. */
+export function toClickHouseOutcomeRow(row: OutcomeRowInput): ClickHouseOutcomeRow {
+  return {
+    outcome_id: row.outcomeId,
+    transaction_id: row.transactionId,
+    source: row.source,
+    outcome: row.outcome,
+    risk_type: row.riskType,
+    observed_at: formatClickHouseDateTime(row.observedAt),
+    amount_cents: row.amountCents,
+  };
+}
+
+/** Map a batch of outcomes; the insert order is preserved. */
+export function toClickHouseOutcomeRows(
+  rows: readonly OutcomeRowInput[],
+): ClickHouseOutcomeRow[] {
+  return rows.map(toClickHouseOutcomeRow);
+}
+
+/** Map a stored replica row back to the service's outcome shape. */
+export function fromClickHouseOutcomeRow(row: ClickHouseStoredOutcomeRow): OutcomeRowInput {
+  return {
+    outcomeId: row.outcome_id,
+    transactionId: row.transaction_id,
+    source: row.source,
+    outcome: row.outcome,
+    riskType: row.risk_type,
+    observedAt: parseClickHouseDateTime(row.observed_at),
+    amountCents: row.amount_cents,
   };
 }

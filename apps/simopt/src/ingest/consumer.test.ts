@@ -19,6 +19,8 @@ import {
 } from "./consumer.js";
 import { TRANSACTION_CREATED_QUEUE, type IngestedEvent } from "./event.js";
 import type { FeatureRowInput } from "./feature-row.js";
+import { OUTCOME_OBSERVED_QUEUE, type OutcomeRowInput } from "./outcome-event.js";
+import type { OutcomeStore } from "./outcome-store.js";
 import type { FeatureStore, IngestProgress } from "./store.js";
 
 /** One stored `TransactionCreated` v1 envelope. */
@@ -54,10 +56,6 @@ function envelope(
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -67,22 +65,35 @@ function envelope(
 
 interface FakeQueue {
   client: QueueConsumerClient;
-  /** Jobs still waiting to be fetched. */
-  pending: FetchedJob[];
+  /** Jobs still waiting to be fetched, one list per queue. */
+  pending: Record<string, FetchedJob[]>;
   completed: string[][];
   failed: string[][];
+  outcomeCompleted: string[][];
+  outcomeFailed: string[][];
   starts: number;
   stops: number;
   fetches: number;
   queuesCreated: string[];
 }
 
-/** A pg-boss double that hands out the queued jobs in arrival order. */
-function fakeQueue(jobs: FetchedJob[] = []): FakeQueue {
+/**
+ * A pg-boss double that hands out each queue's jobs in arrival order.
+ *
+ * The two queues are kept apart on purpose: the consumer's contract is that a
+ * transaction batch and an outcome batch are applied, completed, and failed
+ * independently.
+ */
+function fakeQueue(jobs: FetchedJob[] = [], outcomeJobs: FetchedJob[] = []): FakeQueue {
   const queue: FakeQueue = {
-    pending: [...jobs],
+    pending: {
+      [TRANSACTION_CREATED_QUEUE]: [...jobs],
+      [OUTCOME_OBSERVED_QUEUE]: [...outcomeJobs],
+    },
     completed: [],
     failed: [],
+    outcomeCompleted: [],
+    outcomeFailed: [],
     starts: 0,
     stops: 0,
     fetches: 0,
@@ -94,15 +105,18 @@ function fakeQueue(jobs: FetchedJob[] = []): FakeQueue {
       async createQueue(name) {
         queue.queuesCreated.push(name);
       },
-      async fetch(_name, options) {
+      async fetch(name, options) {
         queue.fetches += 1;
-        return queue.pending.splice(0, options?.batchSize ?? 1);
+        const pending = queue.pending[name] ?? [];
+        return pending.splice(0, options?.batchSize ?? 1);
       },
-      async complete(_name, ids) {
-        queue.completed.push([...ids]);
+      async complete(name, ids) {
+        const target = name === OUTCOME_OBSERVED_QUEUE ? queue.outcomeCompleted : queue.completed;
+        target.push([...ids]);
       },
-      async fail(_name, ids) {
-        queue.failed.push([...ids]);
+      async fail(name, ids) {
+        const target = name === OUTCOME_OBSERVED_QUEUE ? queue.outcomeFailed : queue.failed;
+        target.push([...ids]);
       },
       async stop() {
         queue.stops += 1;
@@ -138,6 +152,59 @@ function recordingStore(options: { configured?: boolean; failTimes?: number } = 
       if (failuresLeft > 0) {
         failuresLeft -= 1;
         throw new Error("analytics store unavailable");
+      }
+      store.batches.push({ rows: [...rows], progress });
+    },
+    async close() {},
+  };
+  return store;
+}
+
+/** One stored `OutcomeObserved` v1 envelope. */
+function outcomeEnvelope(
+  outcomeId: string,
+  transactionId: string,
+  options: { publishedAt?: string; schemaVersion?: number; outcome?: unknown } = {},
+): Record<string, unknown> {
+  return {
+    eventType: "OutcomeObserved",
+    schemaVersion: options.schemaVersion ?? 1,
+    eventId: `event-${outcomeId}`,
+    publishedAt: options.publishedAt ?? "2025-01-15T12:00:00.000Z",
+    outcome: {
+      id: outcomeId,
+      transactionId,
+      source: "chargeback",
+      outcome: options.outcome ?? "bad",
+      riskType: "velocity",
+      observedAt: "2025-04-14T10:32:00.000Z",
+      amountCents: 4_200,
+    },
+  };
+}
+
+interface RecordedOutcomeBatch {
+  rows: OutcomeRowInput[];
+  progress: IngestProgress;
+}
+
+interface RecordingOutcomeStore extends OutcomeStore {
+  batches: RecordedOutcomeBatch[];
+}
+
+/** The outcome sink: records each applied batch, can fail on demand. */
+function recordingOutcomeStore(
+  options: { configured?: boolean; failTimes?: number } = {},
+): RecordingOutcomeStore {
+  let failuresLeft = options.failTimes ?? 0;
+  const store: RecordingOutcomeStore = {
+    configured: options.configured ?? true,
+    envVar: "CLICKHOUSE_URL",
+    batches: [],
+    async applyOutcomes(rows, progress) {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        throw new Error("outcome replica unavailable");
       }
       store.batches.push({ rows: [...rows], progress });
     },
@@ -339,7 +406,7 @@ describe("createIngestionConsumer: micro-batches", () => {
 
     const outcome = await ingestion.pollOnce();
 
-    expect(outcome).toEqual({ received: 4, processed: 4, dropped: 0 });
+    expect(outcome).toEqual({ received: 4, processed: 4, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     // `txn_c` and `txn_d` share an occurrence time, so the transaction id breaks
     // the tie exactly like the reference pipeline does.
     expect(store.batches[0].rows.map((row) => row.transactionId)).toEqual([
@@ -405,7 +472,7 @@ describe("createIngestionConsumer: micro-batches", () => {
 
     const outcome = await ingestion.pollOnce();
 
-    expect(outcome).toEqual({ received: 2, processed: 2, dropped: 0 });
+    expect(outcome).toEqual({ received: 2, processed: 2, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     // The store upserts by transaction id, so the same row is written twice.
     expect(store.batches[0].rows.map((row) => row.transactionId)).toEqual(["txn_a", "txn_a"]);
     expect(store.batches[0].progress.processedCount).toBe(2);
@@ -422,7 +489,7 @@ describe("createIngestionConsumer: micro-batches", () => {
 
     const outcome = await ingestion.pollOnce();
 
-    expect(outcome).toEqual({ received: 2, processed: 1, dropped: 1 });
+    expect(outcome).toEqual({ received: 2, processed: 1, dropped: 1, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect(store.batches[0].rows.map((row) => row.transactionId)).toEqual(["txn_a"]);
     // A dropped event never advances the watermark: the gap stays visible.
     expect(store.batches[0].progress).toEqual({
@@ -446,7 +513,7 @@ describe("createIngestionConsumer: micro-batches", () => {
 
     const outcome = await ingestion.pollOnce();
 
-    expect(outcome).toEqual({ received: 3, processed: 1, dropped: 2 });
+    expect(outcome).toEqual({ received: 3, processed: 1, dropped: 2, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect(store.batches[0].rows).toHaveLength(1);
     expect(queue.completed).toEqual([["job-1", "job-2", "job-3"]]);
     expect(store.batches[0].progress.processedCount).toBe(1);
@@ -459,7 +526,7 @@ describe("createIngestionConsumer: micro-batches", () => {
 
     const outcome = await ingestion.pollOnce();
 
-    expect(outcome).toEqual({ received: 2, processed: 0, dropped: 2 });
+    expect(outcome).toEqual({ received: 2, processed: 0, dropped: 2, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect(store.batches).toHaveLength(0);
     expect(queue.completed).toEqual([["job-1", "job-2"]]);
     expect(queue.failed).toEqual([]);
@@ -470,7 +537,7 @@ describe("createIngestionConsumer: micro-batches", () => {
     const store = recordingStore();
     const ingestion = consumer(queue, store);
 
-    expect(await ingestion.pollOnce()).toEqual({ received: 0, processed: 0, dropped: 0 });
+    expect(await ingestion.pollOnce()).toEqual({ received: 0, processed: 0, dropped: 0, outcomeReceived: 0, outcomeProcessed: 0, outcomeDropped: 0 });
     expect(store.batches).toHaveLength(0);
     expect(queue.completed).toEqual([]);
     expect(queue.fetches).toBe(1);
@@ -522,6 +589,165 @@ describe("createIngestionConsumer: micro-batches", () => {
   });
 });
 
+describe("createIngestionConsumer: outcome micro-batches", () => {
+  it("drains both queues in one poll and advances an independent outcome watermark", async () => {
+    const logger = silentLogger();
+    const queue = fakeQueue(
+      [job("txn-job", envelope("txn_a", "2025-01-14T10:32:00.000Z"))],
+      [
+        job(
+          "outcome-job",
+          outcomeEnvelope("outcome_a", "txn_a", { publishedAt: "2025-01-15T12:00:09.000Z" }),
+        ),
+      ],
+    );
+    const store = recordingStore();
+    const outcomeStore = recordingOutcomeStore();
+    const ingestion = consumer(queue, store, {
+      outcomeStore,
+      logger,
+      featureVersion: "features-v1",
+    });
+
+    const outcome = await ingestion.pollOnce();
+
+    expect(outcome).toEqual({
+      received: 1,
+      processed: 1,
+      dropped: 0,
+      outcomeReceived: 1,
+      outcomeProcessed: 1,
+      outcomeDropped: 0,
+    });
+    expect(queue.queuesCreated).toEqual([TRANSACTION_CREATED_QUEUE, OUTCOME_OBSERVED_QUEUE]);
+    expect(store.batches[0]?.progress.processedCount).toBe(1);
+    // The outcome watermark names the outcome event, not the transaction event.
+    expect(outcomeStore.batches[0]?.progress).toEqual({
+      processedCount: 1,
+      lastProcessedEventAt: new Date("2025-01-15T12:00:09.000Z"),
+      lastEventId: "event-outcome_a",
+    });
+    expect(outcomeStore.batches[0]?.rows).toEqual([
+      {
+        outcomeId: "outcome_a",
+        transactionId: "txn_a",
+        source: "chargeback",
+        outcome: "bad",
+        riskType: "velocity",
+        observedAt: new Date("2025-04-14T10:32:00.000Z"),
+        amountCents: 4_200,
+      },
+    ]);
+    expect(queue.completed).toEqual([["txn-job"]]);
+    expect(queue.outcomeCompleted).toEqual([["outcome-job"]]);
+  });
+
+  it("keeps every duplicate outcome delivery as a processed event; the store collapses the row", async () => {
+    const data = outcomeEnvelope("outcome_dup", "txn_a");
+    const queue = fakeQueue([], [job("job-1", data), job("job-2", data)]);
+    const outcomeStore = recordingOutcomeStore();
+    const ingestion = consumer(queue, recordingStore(), { outcomeStore });
+
+    const outcome = await ingestion.pollOnce();
+
+    expect(outcome).toEqual({
+      received: 0,
+      processed: 0,
+      dropped: 0,
+      outcomeReceived: 2,
+      outcomeProcessed: 2,
+      outcomeDropped: 0,
+    });
+    expect(outcomeStore.batches[0]?.rows.map((row) => row.outcomeId)).toEqual([
+      "outcome_dup",
+      "outcome_dup",
+    ]);
+    // A duplicate delivery counts again; the replica's logical row does not grow.
+    expect(outcomeStore.batches[0]?.progress.processedCount).toBe(2);
+    expect(queue.outcomeCompleted).toEqual([["job-1", "job-2"]]);
+  });
+
+  it("drops an unknown outcome version and invalid payloads without touching the replica", async () => {
+    const logger = silentLogger();
+    const queue = fakeQueue([], [
+      job("job-v2", outcomeEnvelope("outcome_v2", "txn_a", { schemaVersion: 2 })),
+      job("job-bad", { eventType: "OutcomeObserved", schemaVersion: 1, outcome: {} }),
+      job("job-null", null),
+      job("job-ok", outcomeEnvelope("outcome_a", "txn_a")),
+    ]);
+    const outcomeStore = recordingOutcomeStore();
+    const ingestion = consumer(queue, recordingStore(), { outcomeStore, logger });
+
+    const outcome = await ingestion.pollOnce();
+
+    expect(outcome).toEqual({
+      received: 0,
+      processed: 0,
+      dropped: 0,
+      outcomeReceived: 4,
+      outcomeProcessed: 1,
+      outcomeDropped: 3,
+    });
+    expect(outcomeStore.batches).toHaveLength(1);
+    expect(outcomeStore.batches[0]?.rows.map((row) => row.outcomeId)).toEqual(["outcome_a"]);
+    // A dropped event never advances the outcome watermark: the gap stays visible.
+    expect(outcomeStore.batches[0]?.progress.processedCount).toBe(1);
+    expect(queue.outcomeCompleted).toEqual([["job-v2", "job-bad", "job-null", "job-ok"]]);
+    expect(logger.entries).toContainEqual({ level: "warn", message: "dropping outcome event" });
+  });
+
+  it("fails the outcome jobs and rethrows when the replica rejects the batch", async () => {
+    const queue = fakeQueue(
+      [job("txn-job", envelope("txn_a", "2025-01-14T10:32:00.000Z"))],
+      [job("outcome-job", outcomeEnvelope("outcome_a", "txn_a"))],
+    );
+    const ingestion = consumer(queue, recordingStore(), {
+      outcomeStore: recordingOutcomeStore({ failTimes: 1 }),
+    });
+
+    await expect(ingestion.pollOnce()).rejects.toThrow("outcome replica unavailable");
+
+    // The transaction batch already committed and was completed; only the
+    // outcome jobs are terminal failures.
+    expect(queue.completed).toEqual([["txn-job"]]);
+    expect(queue.outcomeFailed).toEqual([["outcome-job"]]);
+    expect(queue.outcomeCompleted).toEqual([]);
+  });
+
+  it("leaves the transaction queue alone when only outcome events are queued", async () => {
+    const queue = fakeQueue([], [job("outcome-job", outcomeEnvelope("outcome_a", "txn_a"))]);
+    const store = recordingStore();
+    const outcomeStore = recordingOutcomeStore();
+    const ingestion = consumer(queue, store, { outcomeStore });
+
+    await ingestion.pollOnce();
+
+    expect(store.batches).toHaveLength(0);
+    expect(outcomeStore.batches).toHaveLength(1);
+    expect(queue.completed).toEqual([]);
+    expect(queue.outcomeCompleted).toEqual([["outcome-job"]]);
+  });
+
+  it("does not poll the outcome queue when no outcome store is wired", async () => {
+    const queue = fakeQueue([], [job("outcome-job", outcomeEnvelope("outcome_a", "txn_a"))]);
+    const ingestion = consumer(queue, recordingStore());
+
+    const outcome = await ingestion.pollOnce();
+
+    expect(outcome).toEqual({
+      received: 0,
+      processed: 0,
+      dropped: 0,
+      outcomeReceived: 0,
+      outcomeProcessed: 0,
+      outcomeDropped: 0,
+    });
+    expect(queue.fetches).toBe(1);
+    expect(queue.queuesCreated).toEqual([TRANSACTION_CREATED_QUEUE]);
+    expect(queue.outcomeCompleted).toEqual([]);
+  });
+});
+
 describe("orderByOccurrence", () => {
   function event(transactionId: string, occurredAt: string): IngestedEvent {
     return {
@@ -549,10 +775,6 @@ describe("orderByOccurrence", () => {
           country: "US",
           approvedVendor: false,
         },
-        riskOutcome: "unknown",
-        riskType: "none",
-        outcomeSource: "pending",
-        labelMaturedAt: null,
         riskScore: null,
         riskEngineVersion: null,
         riskScoreAsOf: null,

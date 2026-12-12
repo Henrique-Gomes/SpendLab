@@ -2,12 +2,13 @@
  * In-memory ClickHouse double for the analytics unit tests.
  *
  * It is deliberately not a SQL engine: it recognises the handful of statements
- * the store, the reader, the stats reader, and the resetter issue and answers
- * them from a map, emulating the two properties that matter —
+ * the stores, the reader, the stats reader, and the resetter issue and answers
+ * them from maps, emulating the properties that matter —
  * `ReplacingMergeTree` + `FINAL` (one logical row per `(feature_version,
- * transaction_id)`, newest append wins) and the singleton `ingest_state` row.
- * A statement it does not understand throws, so a new query cannot silently pass
- * a test that never exercised it.
+ * transaction_id)` for the feature table, per `(transaction_id, outcome_id)` for
+ * the outcome replica, newest append wins) and the two singleton ingest-state
+ * rows. A statement it does not understand throws, so a new query cannot silently
+ * pass a test that never exercised it.
  *
  * Not imported by any service module; it exists so these paths are unit-tested
  * without a server (the live path is covered by the integration suites).
@@ -24,6 +25,14 @@ export type FakeFeatureRow = Record<string, unknown> & {
   created_at?: string;
 };
 
+/** One stored outcome replica row. */
+export type FakeOutcomeRow = Record<string, unknown> & {
+  outcome_id: string;
+  transaction_id: string;
+  observed_at: string;
+  received_at?: string;
+};
+
 /** One stored ingest-state row. */
 export type FakeIngestStateRow = {
   last_processed_event_at: string;
@@ -34,18 +43,26 @@ export type FakeIngestStateRow = {
 
 export interface FakeClickHouse {
   executor: ClickHouseQueryExecutor;
-  /** Logical rows after `FINAL`, keyed by `feature_version|transaction_id`. */
+  /** Logical feature rows after `FINAL`, keyed by `feature_version|transaction_id`. */
   featureRows: Map<string, FakeFeatureRow>;
-  /** The singleton watermark, or `undefined` before the first batch. */
+  /** Logical outcome rows after `FINAL`, keyed by `transaction_id|outcome_id`. */
+  outcomeRows: Map<string, FakeOutcomeRow>;
+  /** The singleton transaction watermark, or `undefined` before the first batch. */
   ingestState: FakeIngestStateRow | undefined;
+  /** The singleton outcome watermark, independent of `ingestState`. */
+  outcomeIngestState: FakeIngestStateRow | undefined;
   /** Every statement the code issued, in order. */
   commands: string[];
   /** Every insert: the table and the rows of one call. */
   inserts: { table: string; rows: Record<string, unknown>[] }[];
 }
 
-function keyOf(featureVersion: string, transactionId: string): string {
+function featureKey(featureVersion: string, transactionId: string): string {
   return `${featureVersion}|${transactionId}`;
+}
+
+function outcomeKey(transactionId: string, outcomeId: string): string {
+  return `${transactionId}|${outcomeId}`;
 }
 
 function at(value: string): number {
@@ -66,27 +83,43 @@ function edge(rows: FakeFeatureRow[], direction: "first" | "last"): [string, str
 /** Create a fake that implements the statements the analytics modules issue. */
 export function createFakeClickHouse(): FakeClickHouse {
   const featureRows = new Map<string, FakeFeatureRow>();
+  const outcomeRows = new Map<string, FakeOutcomeRow>();
   let ingestState: FakeIngestStateRow | undefined;
+  let outcomeIngestState: FakeIngestStateRow | undefined;
   let clock = 0;
 
   const fake: FakeClickHouse = {
     featureRows,
+    outcomeRows,
     get ingestState(): FakeIngestStateRow | undefined {
       return ingestState;
     },
     set ingestState(value: FakeIngestStateRow | undefined) {
       ingestState = value;
     },
+    get outcomeIngestState(): FakeIngestStateRow | undefined {
+      return outcomeIngestState;
+    },
+    set outcomeIngestState(value: FakeIngestStateRow | undefined) {
+      outcomeIngestState = value;
+    },
     commands: [],
     inserts: [],
     executor: {
       async command(statement: string): Promise<void> {
         fake.commands.push(statement);
+        // `outcome_ingest_state` contains `ingest_state`, so it is checked first.
+        if (statement.includes("outcome_ingest_state")) {
+          outcomeIngestState = undefined;
+        }
+        if (statement.includes("ingest_state") && !statement.includes("outcome_ingest_state")) {
+          ingestState = undefined;
+        }
         if (statement.includes("policy_feature_rows")) {
           featureRows.clear();
         }
-        if (statement.includes("ingest_state")) {
-          ingestState = undefined;
+        if (statement.includes("transaction_outcomes")) {
+          outcomeRows.clear();
         }
       },
 
@@ -96,11 +129,26 @@ export function createFakeClickHouse(): FakeClickHouse {
           clock += 1;
           const created = `2026-01-01 00:00:00.${String(clock).padStart(3, "0")}`;
           for (const row of rows as FakeFeatureRow[]) {
-            featureRows.set(keyOf(row.feature_version, row.transaction_id), {
+            featureRows.set(featureKey(row.feature_version, row.transaction_id), {
               ...row,
               created_at: created,
             });
           }
+          return;
+        }
+        if (table.endsWith("transaction_outcomes")) {
+          clock += 1;
+          const received = `2026-01-01 00:00:00.${String(clock).padStart(3, "0")}`;
+          for (const row of rows as FakeOutcomeRow[]) {
+            outcomeRows.set(outcomeKey(row.transaction_id, row.outcome_id), {
+              ...row,
+              received_at: received,
+            });
+          }
+          return;
+        }
+        if (table.endsWith("outcome_ingest_state")) {
+          outcomeIngestState = { ...(rows[0] as unknown as FakeIngestStateRow) };
           return;
         }
         if (table.endsWith("ingest_state")) {
@@ -153,22 +201,18 @@ export function createFakeClickHouse(): FakeClickHouse {
           ] as Row[];
         }
 
-        // 2. The ingest watermark.
-        if (statement.includes("ingest_state")) {
-          return (ingestState === undefined ? [] : [{ ...ingestState }]) as Row[];
+        // 2. The outcome replica row count.
+        if (statement.includes("count() AS outcome_rows")) {
+          return [{ outcome_rows: outcomeRows.size }] as Row[];
         }
 
-        // 3. Label coverage.
-        if (statement.includes("countIf(occurred_at <=")) {
-          const featureVersion = String(params?.featureVersion ?? "");
-          const cutoff = at(String(params?.cutoff ?? "1970-01-01 00:00:00.000"));
-          const labeled = all.filter(
-            (row) =>
-              row.feature_version === featureVersion &&
-              at(row.occurred_at) <= cutoff &&
-              row.risk_outcome !== "unknown",
-          );
-          return [{ labeled_rows: labeled.length }] as Row[];
+        // 3. The transaction and outcome watermarks. The outcome table is
+        //    checked first because its name contains `ingest_state`.
+        if (statement.includes("FROM") && statement.includes("outcome_ingest_state")) {
+          return (outcomeIngestState === undefined ? [] : [{ ...outcomeIngestState }]) as Row[];
+        }
+        if (statement.includes("FROM") && statement.includes("ingest_state")) {
+          return (ingestState === undefined ? [] : [{ ...ingestState }]) as Row[];
         }
 
         // 4. The story sample.
@@ -181,7 +225,7 @@ export function createFakeClickHouse(): FakeClickHouse {
           return stories as Row[];
         }
 
-        // 5. The reset's pre-truncate count.
+        // 5. The reset's pre-truncate counts.
         if (statement.includes("count() AS feature_rows")) {
           return [{ feature_rows: all.length }] as Row[];
         }

@@ -1,16 +1,23 @@
 /**
- * Label derivation and response view contract.
+ * Label view and response contract.
  *
- * The split removed `OutcomeEvent`; these cases pin the replacement — the stored
- * feature-row label fields plus the 90-day maturity gate — against the behavior
- * the pre-split `deriveLabels` produced, and pin the compact/detail JSON the
- * simulator and decision drawer read.
+ * **Temporary phase-2 behavior:** `transaction-outcomes` removed the stored
+ * label columns, and the outcome-derived label view is phase 3. Until then
+ * `derivedRowLabel` reports every row as `unknown`/`none`/`pending` with its
+ * maturity date (`occurredAt + 90 days`), and the response builders serialize
+ * whatever label view they are handed. These cases pin both halves: the
+ * temporary default, and the unchanged compact/detail JSON the simulator and
+ * decision drawer read.
  */
 
 import { describe, expect, it } from "vitest";
 import type { Decision } from "@spendlab/domain/evaluator";
-import { DEFAULT_LABEL_AS_OF, labelMaturedAt } from "@spendlab/domain/labels";
-import { labelRows, storedRowLabel } from "./labels.js";
+import {
+  DEFAULT_LABEL_AS_OF,
+  labelMaturedAt,
+  type RowLabel,
+} from "@spendlab/domain/labels";
+import { derivedRowLabel, labelRows } from "./labels.js";
 import { compactDecision, evaluationRowView, toScoredRow } from "./view.js";
 import { makeFeatureRow } from "../test-fixtures.js";
 
@@ -28,88 +35,69 @@ const allowDecision: Decision = {
   reason: "Within policy",
 };
 
-describe("stored label view", () => {
-  it("uses the stored outcome once the label has matured at the requested date", () => {
-    const label = storedRowLabel(
-      makeFeatureRow({ riskOutcome: "bad", riskType: "velocity", outcomeSource: "chargeback" }),
-      DEFAULT_LABEL_AS_OF,
-    );
+/** An explicit label, as phase 3's outcome derivation will produce it. */
+const badLabel: RowLabel = {
+  transactionId: "txn_1",
+  riskOutcome: "bad",
+  riskType: "velocity",
+  outcomeSource: "chargeback",
+  labelMaturedAt: maturedAt,
+};
 
-    expect(label).toMatchObject({
+const cleanLabel: RowLabel = {
+  transactionId: "txn_1",
+  riskOutcome: "clean",
+  riskType: "none",
+  outcomeSource: "assumed_clean",
+  labelMaturedAt: maturedAt,
+};
+
+describe("temporary label view (phase 2)", () => {
+  it("reports every row as unknown with its maturity date", () => {
+    const label = derivedRowLabel(makeFeatureRow(), DEFAULT_LABEL_AS_OF);
+
+    expect(label).toEqual({
       transactionId: "txn_1",
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
+      riskOutcome: "unknown",
+      riskType: "none",
+      outcomeSource: "pending",
       labelMaturedAt: maturedAt,
     });
   });
 
-  it("treats an immature row as unknown even when a stored outcome exists", () => {
-    const label = storedRowLabel(
-      makeFeatureRow({ riskOutcome: "bad", riskType: "velocity", outcomeSource: "chargeback" }),
-      new Date(occurredAt.getTime() + 1_000),
-    );
-
-    expect(label.riskOutcome).toBe("unknown");
-    expect(label.riskType).toBe("none");
-    expect(label.outcomeSource).toBe("pending");
-    expect(label.labelMaturedAt).toEqual(maturedAt);
+  it("stays unknown regardless of the requested label date", () => {
+    // No outcome derivation exists yet, so an earlier or later label date cannot
+    // decide a label the feature rows no longer store.
+    for (const labelAsOf of [
+      new Date("2025-01-01T00:00:00.000Z"),
+      new Date("2027-01-01T00:00:00.000Z"),
+    ]) {
+      expect(derivedRowLabel(makeFeatureRow(), labelAsOf).riskOutcome).toBe("unknown");
+    }
   });
 
-  it("derives maturity from occurredAt when the payload carried none", () => {
-    const atMaturity = new Date(maturedAt.getTime());
-    expect(
-      storedRowLabel(makeFeatureRow({ labelMaturedAt: null }), atMaturity).riskOutcome,
-    ).toBe("clean");
-    expect(
-      storedRowLabel(makeFeatureRow({ labelMaturedAt: null }), new Date(atMaturity.getTime() - 1))
-        .riskOutcome,
-    ).toBe("unknown");
-  });
-
-  it("normalizes an unexpected stored vocabulary instead of leaking it", () => {
-    const label = storedRowLabel(
-      makeFeatureRow({ riskOutcome: "mystery", riskType: "x", outcomeSource: "mystery" }),
-      DEFAULT_LABEL_AS_OF,
-    );
-
-    expect(label.riskOutcome).toBe("unknown");
-    expect(label.outcomeSource).toBe("pending");
-  });
-
-  it("labels every row and summarizes the coverage", () => {
+  it("labels every row and summarizes the coverage as zero", () => {
     const labels = labelRows(
       [
         makeFeatureRow({ transactionId: "txn_a" }),
-        makeFeatureRow({
-          transactionId: "txn_b",
-          riskOutcome: "unknown",
-          labelMaturedAt: new Date("2027-01-01T00:00:00.000Z"),
-        }),
+        makeFeatureRow({ transactionId: "txn_b" }),
       ],
       DEFAULT_LABEL_AS_OF,
     );
 
     expect([...labels.keys()]).toEqual(["txn_a", "txn_b"]);
-    expect(labels.get("txn_a")?.riskOutcome).toBe("clean");
+    expect(labels.get("txn_a")?.riskOutcome).toBe("unknown");
     expect(labels.get("txn_b")?.riskOutcome).toBe("unknown");
   });
 });
 
 describe("scored row projection", () => {
   it("uses the resolved outcome and never mutates the row", () => {
-    const row = makeFeatureRow({ riskOutcome: "clean" });
-    const scored = toScoredRow(
-      row,
-      storedRowLabel(
-        makeFeatureRow({ riskOutcome: "bad", riskType: "velocity", outcomeSource: "chargeback" }),
-        DEFAULT_LABEL_AS_OF,
-      ),
-    );
+    const row = makeFeatureRow();
+    const scored = toScoredRow(row, badLabel);
 
     expect(scored.riskOutcome).toBe("bad");
-    expect(scored.riskType).toBe("none");
-    expect(row.riskOutcome).toBe("clean");
+    expect(row).not.toHaveProperty("riskOutcome");
   });
 
   it("defaults to unknown when no label is supplied", () => {
@@ -118,16 +106,8 @@ describe("scored row projection", () => {
 });
 
 describe("compact decision contract", () => {
-  it("exposes the observed outcome, its source, and the score provenance", () => {
-    const compact = compactDecision(
-      makeFeatureRow(),
-      allowDecision,
-      null,
-      storedRowLabel(
-        makeFeatureRow({ riskOutcome: "bad", riskType: "velocity", outcomeSource: "chargeback" }),
-        DEFAULT_LABEL_AS_OF,
-      ),
-    );
+  it("exposes the label view, its source, and the score provenance", () => {
+    const compact = compactDecision(makeFeatureRow(), allowDecision, null, badLabel);
 
     expect(compact).toMatchObject({
       riskOutcome: "bad",
@@ -141,7 +121,7 @@ describe("compact decision contract", () => {
     expect("expectedAction" in compact).toBe(false);
   });
 
-  it("falls back to an unknown pending label when the row has no outcome", () => {
+  it("falls back to an unknown pending label when the row has no label view", () => {
     const compact = compactDecision(makeFeatureRow(), allowDecision, null, null);
 
     expect(compact.riskOutcome).toBe("unknown");
@@ -175,17 +155,7 @@ describe("compact decision contract", () => {
 
 describe("evaluation row view contract", () => {
   it("omits the stored expected action and carries the label and score provenance", () => {
-    const view = evaluationRowView(
-      makeFeatureRow(),
-      storedRowLabel(
-        makeFeatureRow({
-          riskOutcome: "clean",
-          riskType: "none",
-          outcomeSource: "assumed_clean",
-        }),
-        DEFAULT_LABEL_AS_OF,
-      ),
-    );
+    const view = evaluationRowView(makeFeatureRow(), cleanLabel);
 
     expect("expectedAction" in view).toBe(false);
     expect(view).toMatchObject({
@@ -203,7 +173,10 @@ describe("evaluation row view contract", () => {
   });
 
   it("keeps the row identity and feature fields the detail payload exposed", () => {
-    const view = evaluationRowView(makeFeatureRow({ isStory: true }), storedRowLabel(makeFeatureRow(), DEFAULT_LABEL_AS_OF));
+    const view = evaluationRowView(
+      makeFeatureRow({ isStory: true }),
+      derivedRowLabel(makeFeatureRow(), DEFAULT_LABEL_AS_OF),
+    );
 
     expect(view).toMatchObject({
       featureVersion: "features-v1",

@@ -20,10 +20,11 @@
  * The payload carries the committed transaction only. Derived analytics inputs
  * (hour of day, spend aggregates, velocity/duplicate counts, z-score,
  * new-merchant and country-mismatch flags) are computed by simopt from its
- * persisted feature rows in task 4.4, not sent by the ledger. The label fields
- * (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) and the
- * risk-engine fields travel in the payload and are persisted for metrics only:
- * they never enter `PolicyContext` or the evaluator.
+ * persisted feature rows in task 4.4, not sent by the ledger. The report-only
+ * risk-engine fields (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`) travel
+ * in the payload and are persisted for metrics only. Outcome labels are **not**
+ * part of this event: observations travel in `OutcomeObserved` and are derived
+ * into labels at read time, never entering `PolicyContext` or the evaluator.
  */
 
 /** Discriminator stored with every event, next to `schemaVersion`. */
@@ -60,22 +61,6 @@ export const MAX_LABEL_FIELD_LENGTH = 100;
 export const MAX_RISK_SCORE = 100;
 
 export const DEFAULT_CURRENCY = "USD";
-export const DEFAULT_RISK_OUTCOME = "unknown";
-export const DEFAULT_RISK_TYPE = "none";
-export const DEFAULT_OUTCOME_SOURCE = "pending";
-
-/** Outcome-label vocabulary. Labels never enter policy context. */
-export const RISK_OUTCOMES = ["unknown", "bad", "clean"] as const;
-export type RiskOutcome = (typeof RISK_OUTCOMES)[number];
-
-export const OUTCOME_SOURCES = [
-  "chargeback",
-  "audit_finding",
-  "manager_override",
-  "assumed_clean",
-  "pending",
-] as const;
-export type OutcomeSource = (typeof OUTCOME_SOURCES)[number];
 
 /** Employee and department attributes denormalized into the payload. */
 export interface IngestedEmployee {
@@ -106,10 +91,6 @@ export interface IngestedTransaction {
   isStory: boolean;
   employee: IngestedEmployee;
   merchant: IngestedMerchant;
-  riskOutcome: RiskOutcome;
-  riskType: string;
-  outcomeSource: OutcomeSource;
-  labelMaturedAt: Date | null;
   riskScore: number | null;
   riskEngineVersion: string | null;
   riskScoreAsOf: Date | null;
@@ -250,22 +231,6 @@ function readNullableString(value: unknown, field: string, maxLength: number): s
   return readString(value, field, maxLength);
 }
 
-/** An absent enum field falls back to its documented default. */
-function readEnum<T extends string>(
-  value: unknown,
-  field: string,
-  allowed: readonly T[],
-  fallback: T,
-): T {
-  if (value === undefined) {
-    return fallback;
-  }
-  if (typeof value !== "string" || !allowed.includes(value as T)) {
-    invalid(field, `${field} must be one of ${allowed.join(", ")}`);
-  }
-  return value as T;
-}
-
 function readEmployee(raw: unknown): IngestedEmployee {
   const employee = readRecord(raw, "transaction.employee");
   return {
@@ -368,26 +333,6 @@ function readTransaction(raw: unknown): IngestedTransaction {
         : readBoolean(transaction.isStory, "transaction.isStory"),
     employee: readEmployee(transaction.employee),
     merchant: readMerchant(transaction.merchant),
-    riskOutcome: readEnum(
-      transaction.riskOutcome,
-      "transaction.riskOutcome",
-      RISK_OUTCOMES,
-      DEFAULT_RISK_OUTCOME,
-    ),
-    riskType:
-      transaction.riskType === undefined
-        ? DEFAULT_RISK_TYPE
-        : readString(transaction.riskType, "transaction.riskType", MAX_LABEL_FIELD_LENGTH),
-    outcomeSource: readEnum(
-      transaction.outcomeSource,
-      "transaction.outcomeSource",
-      OUTCOME_SOURCES,
-      DEFAULT_OUTCOME_SOURCE,
-    ),
-    labelMaturedAt: readNullableTimestamp(
-      transaction.labelMaturedAt,
-      "transaction.labelMaturedAt",
-    ),
     riskScore:
       transaction.riskScore === undefined || transaction.riskScore === null
         ? null

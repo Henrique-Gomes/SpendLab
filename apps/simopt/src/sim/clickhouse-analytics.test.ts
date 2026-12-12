@@ -60,10 +60,6 @@ function row(overrides: Partial<FakeFeatureRow> = {}): Record<string, unknown> {
     is_new_merchant: true,
     country_mismatch: false,
     is_story: false,
-    risk_outcome: "bad",
-    risk_type: "velocity",
-    outcome_source: "chargeback",
-    label_matured_at: "2025-04-24 18:05:00.000",
     risk_score: 78,
     risk_engine_version: "risk-engine-sim@1",
     risk_score_as_of: "2025-02-01 10:00:00.000",
@@ -156,7 +152,6 @@ describe("createClickHouseAnalyticsReader", () => {
       transactionId: "txn_c",
       featureVersion: FEATURE_VERSION,
       amountCents: 4_200,
-      labelMaturedAt: new Date("2025-04-24T18:05:00.000Z"),
       createdAt: new Date("2026-01-01T00:00:00.001Z"),
     });
   });

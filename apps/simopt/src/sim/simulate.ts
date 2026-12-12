@@ -34,7 +34,7 @@ import { evaluatePolicy, type Decision, type PolicyContext } from "@spendlab/dom
 import { DEFAULT_LABEL_AS_OF } from "@spendlab/domain/labels";
 import { computeMetrics, type Metrics } from "@spendlab/domain/metrics";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
-import { loadLabeledRows, storedRowLabel } from "./labels.js";
+import { derivedRowLabel, loadLabeledRows } from "./labels.js";
 import type { AnalyticsReader } from "./types.js";
 import type { PolicyVersionRow } from "../policies/types.js";
 import {
@@ -237,7 +237,7 @@ export async function evaluateTransaction(
   if (row === null) throw new Error("TRANSACTION_NOT_FOUND");
 
   const labelAsOf = meta?.labelAsOf ?? DEFAULT_LABEL_AS_OF;
-  const label = storedRowLabel(row, labelAsOf);
+  const label = derivedRowLabel(row, labelAsOf);
 
   return {
     row: evaluationRowView(row, label),

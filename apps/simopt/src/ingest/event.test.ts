@@ -42,10 +42,6 @@ function event(overrides: Record<string, unknown> = {}): Record<string, unknown>
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -99,10 +95,6 @@ describe("parseTransactionCreatedEvent: accepted payloads", () => {
           currency: "EUR",
           description: "Client dinner",
           isStory: true,
-          riskOutcome: "bad",
-          riskType: "velocity",
-          outcomeSource: "chargeback",
-          labelMaturedAt: "2025-04-24T18:05:00.000Z",
           riskScore: 78,
           riskEngineVersion: "risk-engine-sim@1",
           riskScoreAsOf: "2025-02-03T18:05:00.000Z",
@@ -137,19 +129,14 @@ describe("parseTransactionCreatedEvent: accepted payloads", () => {
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
-      labelMaturedAt: new Date("2025-04-24T18:05:00.000Z"),
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
       riskScoreAsOf: new Date("2025-02-03T18:05:00.000Z"),
     });
   });
 
-  it("keeps absent nullable label and risk fields as null", () => {
+  it("keeps absent nullable risk-engine fields as null", () => {
     const parsedEvent = parsed(event());
-    expect(parsedEvent.transaction.labelMaturedAt).toBeNull();
     expect(parsedEvent.transaction.riskScore).toBeNull();
     expect(parsedEvent.transaction.riskEngineVersion).toBeNull();
     expect(parsedEvent.transaction.riskScoreAsOf).toBeNull();
@@ -160,10 +147,6 @@ describe("parseTransactionCreatedEvent: accepted payloads", () => {
     const transaction = base.transaction as Record<string, unknown>;
     delete transaction.currency;
     delete transaction.isStory;
-    delete transaction.riskOutcome;
-    delete transaction.riskType;
-    delete transaction.outcomeSource;
-    delete transaction.labelMaturedAt;
     delete transaction.riskScore;
     delete transaction.riskEngineVersion;
     delete transaction.riskScoreAsOf;
@@ -173,10 +156,6 @@ describe("parseTransactionCreatedEvent: accepted payloads", () => {
 
     expect(parsedEvent.transaction.currency).toBe("USD");
     expect(parsedEvent.transaction.isStory).toBe(false);
-    expect(parsedEvent.transaction.riskOutcome).toBe("unknown");
-    expect(parsedEvent.transaction.riskType).toBe("none");
-    expect(parsedEvent.transaction.outcomeSource).toBe("pending");
-    expect(parsedEvent.transaction.labelMaturedAt).toBeNull();
     expect(parsedEvent.transaction.riskScore).toBeNull();
     expect(parsedEvent.transaction.riskEngineVersion).toBeNull();
     expect(parsedEvent.transaction.riskScoreAsOf).toBeNull();
@@ -280,11 +259,8 @@ describe("parseTransactionCreatedEvent: invalid payloads", () => {
     ["an empty description", { description: "" }, "transaction.description"],
     ["a lowercase currency", { currency: "usd" }, "transaction.currency"],
     ["a non-boolean isStory", { isStory: "yes" }, "transaction.isStory"],
-    ["an unknown riskOutcome", { riskOutcome: "maybe" }, "transaction.riskOutcome"],
-    ["an unknown outcomeSource", { outcomeSource: "guessed" }, "transaction.outcomeSource"],
     ["an out-of-range riskScore", { riskScore: 101 }, "transaction.riskScore"],
     ["a fractional riskScore", { riskScore: 7.5 }, "transaction.riskScore"],
-    ["a malformed labelMaturedAt", { labelMaturedAt: "2025-13-01T00:00:00Z" }, "transaction.labelMaturedAt"],
     ["a malformed riskScoreAsOf", { riskScoreAsOf: 12345 }, "transaction.riskScoreAsOf"],
   ])("drops %s", (_label, patch, field) => {
     const result = parseTransactionCreatedEvent(withTransaction(patch));

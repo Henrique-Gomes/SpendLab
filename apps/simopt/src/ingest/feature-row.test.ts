@@ -37,10 +37,6 @@ function event(overrides: Partial<IngestedEvent["transaction"]> = {}): IngestedE
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -73,10 +69,6 @@ describe("buildFeatureRow", () => {
           country: "DE",
           approvedVendor: true,
         },
-        riskOutcome: "bad",
-        riskType: "velocity",
-        outcomeSource: "chargeback",
-        labelMaturedAt: new Date("2025-04-24T18:05:00.000Z"),
         riskScore: 78,
         riskEngineVersion: "risk-engine-sim@1",
         riskScoreAsOf: new Date("2025-02-03T18:05:00.000Z"),
@@ -101,10 +93,6 @@ describe("buildFeatureRow", () => {
       merchantCountry: "DE",
       approvedVendor: true,
       isStory: true,
-      riskOutcome: "bad",
-      riskType: "velocity",
-      outcomeSource: "chargeback",
-      labelMaturedAt: new Date("2025-04-24T18:05:00.000Z"),
       riskScore: 78,
       riskEngineVersion: "risk-engine-sim@1",
       riskScoreAsOf: new Date("2025-02-03T18:05:00.000Z"),
@@ -115,16 +103,20 @@ describe("buildFeatureRow", () => {
     expect(row).not.toHaveProperty("publishedAt");
   });
 
-  it("keeps absent label and risk fields null instead of inventing them", () => {
+  it("keeps absent risk-engine fields null instead of inventing them", () => {
     const row = buildFeatureRow(event());
 
-    expect(row.riskOutcome).toBe("unknown");
-    expect(row.riskType).toBe("none");
-    expect(row.outcomeSource).toBe("pending");
-    expect(row.labelMaturedAt).toBeNull();
     expect(row.riskScore).toBeNull();
     expect(row.riskEngineVersion).toBeNull();
     expect(row.riskScoreAsOf).toBeNull();
+  });
+
+  it("carries no outcome-label fields: labels are derived at read time", () => {
+    const row = buildFeatureRow(event());
+
+    for (const field of ["riskOutcome", "riskType", "outcomeSource", "labelMaturedAt"]) {
+      expect(row).not.toHaveProperty(field);
+    }
   });
 
   it("derives the time features in UTC from occurredAt", () => {

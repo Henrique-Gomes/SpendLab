@@ -208,7 +208,7 @@ describeWithStores("simopt API against disposable stores", () => {
     await truncateAnalytics(ch);
     await control.query('TRUNCATE TABLE "PolicyVersion", "Policy"');
     await ledger.query(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
+      'TRUNCATE TABLE "transaction_outcomes", "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
     );
     await queue.query("DROP SCHEMA IF EXISTS pgboss CASCADE");
   }
@@ -518,24 +518,24 @@ describeWithStores("simopt API against disposable stores", () => {
       BASELINE_REVIEW_RATE,
     );
 
-    // The label coverage the dashboard and the data screen render: every seeded
-    // row is matured at the dataset label date and carries a decided label.
+    // The label coverage the dashboard and the data screen render. Temporary
+    // phase 2: the stored labels are gone and the outcome-derived view is phase
+    // 3, so every row is unknown and coverage is zero.
     expect(summary.body.labels).toMatchObject({
       labelAsOf: "2026-02-28T23:59:59.999Z",
-      labeledRows: SEEDED_TRANSACTIONS,
-      unknownRows: 0,
-      coverage: 1,
+      labeledRows: 0,
+      unknownRows: SEEDED_TRANSACTIONS,
+      coverage: 0,
     });
     // The story sample: capped at seven, newest occurrence first, with the
-    // stored (matured) label view and the report-only score.
+    // temporary unknown label view and the report-only score.
     expect(summary.body.stories).toHaveLength(Math.min(STORY_TRANSACTIONS, STORY_ROW_LIMIT));
     const storyOccurrences = summary.body.stories.map((row) => row.occurredAt);
     expect([...storyOccurrences].sort().reverse()).toEqual(storyOccurrences);
     for (const row of summary.body.stories) {
-      expect(["bad", "clean"]).toContain(row.riskOutcome);
-      expect(["chargeback", "audit_finding", "manager_override", "assumed_clean"]).toContain(
-        row.outcomeSource,
-      );
+      expect(row.riskOutcome).toBe("unknown");
+      expect(row.riskType).toBe("none");
+      expect(row.outcomeSource).toBe("pending");
       expect(row.amountCents).toBeGreaterThan(0);
       expect(row.riskScore).toBeGreaterThanOrEqual(0);
     }

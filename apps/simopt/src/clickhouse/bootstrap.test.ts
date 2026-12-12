@@ -1,9 +1,10 @@
 /**
- * ClickHouse bootstrap: first run, repeat run, and schema drift.
+ * ClickHouse bootstrap: first run, repeat run, retired-column migration, and
+ * schema drift.
  *
  * The executor seam exists for exactly this test: a fake server keeps the
- * database/table state, so the idempotency claim is exercised without a running
- * ClickHouse. The live path is verified separately with
+ * database/table state, so the idempotency and migration claims are exercised
+ * without a running ClickHouse. The live path is verified separately with
  * `npm run clickhouse:bootstrap` against the Compose service.
  */
 
@@ -17,6 +18,11 @@ import {
   DATABASE_EXISTS_SQL,
   INGEST_STATE_COLUMNS,
   INGEST_STATE_TABLE,
+  OUTCOME_COLUMNS,
+  OUTCOME_INGEST_STATE_TABLE,
+  OUTCOME_RECEIVED_AT_COLUMN,
+  OUTCOME_TABLE,
+  RETIRED_FEATURE_COLUMNS,
   TABLE_COLUMNS_SQL,
   TABLE_ENGINE_SQL,
   TABLE_EXISTS_SQL,
@@ -38,7 +44,7 @@ interface FakeState {
 interface FakeOptions {
   /** Start with the database already present. */
   database?: string;
-  /** Start with this table layout instead of the expected one. */
+  /** Start with this feature-table layout instead of the expected one. */
   table?: FakeTable;
 }
 
@@ -56,6 +62,25 @@ function expectedIngestState(): FakeTable {
     sortingKey: "id",
     columns: INGEST_STATE_COLUMNS.map((column) => ({ name: column.name, type: column.type })),
   };
+}
+
+function expectedOutcome(): FakeTable {
+  return {
+    engine: "ReplacingMergeTree",
+    sortingKey: "transaction_id, outcome_id",
+    columns: [
+      ...OUTCOME_COLUMNS.map((column) => ({ name: column.name, type: column.type })),
+      { name: OUTCOME_RECEIVED_AT_COLUMN.name, type: OUTCOME_RECEIVED_AT_COLUMN.type },
+    ],
+  };
+}
+
+/** The table a fresh `CREATE` materializes for each known name. */
+function freshTable(table: string): FakeTable {
+  if (table === INGEST_STATE_TABLE) return expectedIngestState();
+  if (table === OUTCOME_TABLE) return expectedOutcome();
+  if (table === OUTCOME_INGEST_STATE_TABLE) return expectedIngestState();
+  return expectedTable();
 }
 
 function fakeState(options: FakeOptions = {}): FakeState {
@@ -84,12 +109,19 @@ function fakeExecutor(state: FakeState): ClickHouseExecutor {
       if (table?.[1] !== undefined && table[2] !== undefined) {
         const key = `${table[1]}.${table[2]}`;
         if (!state.tables.has(key)) {
-          state.tables.set(
-            key,
-            table[2] === INGEST_STATE_TABLE ? expectedIngestState() : expectedTable(),
-          );
+          state.tables.set(key, freshTable(table[2]));
         }
+        return;
       }
+      const alter = /^ALTER TABLE (\w+)\.(\w+) DROP COLUMN IF EXISTS (\w+)$/.exec(statement);
+      if (alter?.[1] !== undefined && alter[2] !== undefined && alter[3] !== undefined) {
+        const existing = state.tables.get(`${alter[1]}.${alter[2]}`);
+        if (existing !== undefined) {
+          existing.columns = existing.columns.filter((column) => column.name !== alter[3]);
+        }
+        return;
+      }
+      throw new Error(`unexpected command: ${statement}`);
     },
 
     async query<Row>(statement: string, params?: Record<string, unknown>): Promise<Row[]> {
@@ -117,7 +149,7 @@ function fakeExecutor(state: FakeState): ClickHouseExecutor {
 }
 
 describe("bootstrapClickHouse", () => {
-  it("creates the database and the feature table on an empty server", async () => {
+  it("creates the database and all four tables on an empty server", async () => {
     const state = fakeState();
 
     const result = await bootstrapClickHouse(fakeExecutor(state), "spendlab");
@@ -129,15 +161,28 @@ describe("bootstrapClickHouse", () => {
       tableCreated: true,
       engine: "ReplacingMergeTree",
       sortingKey: ["feature_version", "transaction_id"],
-      columns: 39,
+      columns: 35,
       ingestStateTable: "ingest_state",
       ingestStateCreated: true,
       ingestStateColumns: 5,
+      outcomeTable: "transaction_outcomes",
+      outcomeTableCreated: true,
+      engineOutcome: "ReplacingMergeTree",
+      outcomeSortingKey: ["transaction_id", "outcome_id"],
+      outcomeColumns: 8,
+      outcomeIngestStateTable: "outcome_ingest_state",
+      outcomeIngestStateCreated: true,
+      outcomeIngestStateColumns: 5,
+      migratedColumns: [],
     });
-    expect(state.commands).toHaveLength(3);
+    expect(state.commands).toHaveLength(5);
     expect(state.commands[0]).toContain("CREATE DATABASE IF NOT EXISTS spendlab");
     expect(state.commands[1]).toContain("CREATE TABLE IF NOT EXISTS spendlab.policy_feature_rows");
     expect(state.commands[2]).toContain("CREATE TABLE IF NOT EXISTS spendlab.ingest_state");
+    expect(state.commands[3]).toContain("CREATE TABLE IF NOT EXISTS spendlab.transaction_outcomes");
+    expect(state.commands[4]).toContain(
+      "CREATE TABLE IF NOT EXISTS spendlab.outcome_ingest_state",
+    );
   });
 
   it("is harmless when run twice: the second run creates nothing and still verifies", async () => {
@@ -154,17 +199,46 @@ describe("bootstrapClickHouse", () => {
       databaseCreated: false,
       tableCreated: false,
       ingestStateCreated: false,
+      outcomeTableCreated: false,
+      outcomeIngestStateCreated: false,
     });
-    // Both runs issue the same three idempotent statements; the tables are unchanged.
-    expect(state.commands).toHaveLength(6);
-    expect(state.commands[3]).toContain("CREATE DATABASE IF NOT EXISTS");
-    expect(state.commands[4]).toContain("CREATE TABLE IF NOT EXISTS");
-    expect(state.commands[5]).toContain("CREATE TABLE IF NOT EXISTS spendlab.ingest_state");
+    // Both runs issue the same five idempotent statements; the tables are unchanged.
+    expect(state.commands).toHaveLength(10);
     expect(state.tables.get("spendlab.policy_feature_rows")?.columns).toEqual(
       featureTableColumns(),
     );
     expect(state.tables.get("spendlab.ingest_state")?.columns).toEqual(
       expectedIngestState().columns,
+    );
+    expect(state.tables.get("spendlab.transaction_outcomes")?.columns).toEqual(
+      expectedOutcome().columns,
+    );
+  });
+
+  it("migrates an existing feature table by dropping the retired label columns", async () => {
+    // The layout written before phase 2: four outcome-label columns are present.
+    const legacyColumns = [
+      ...featureTableColumns(),
+      ...RETIRED_FEATURE_COLUMNS.map((name) => ({ name, type: "LowCardinality(String)" })),
+    ];
+    const state = fakeState({
+      database: "spendlab",
+      table: { ...expectedTable(), columns: legacyColumns },
+    });
+
+    const result = await bootstrapClickHouse(fakeExecutor(state), "spendlab");
+
+    expect(result.migratedColumns).toEqual([...RETIRED_FEATURE_COLUMNS]);
+    expect(result.tableCreated).toBe(false);
+    // Four ALTERs plus the four idempotent CREATEs.
+    expect(state.commands.filter((command) => command.startsWith("ALTER TABLE"))).toEqual([
+      "ALTER TABLE spendlab.policy_feature_rows DROP COLUMN IF EXISTS risk_outcome",
+      "ALTER TABLE spendlab.policy_feature_rows DROP COLUMN IF EXISTS risk_type",
+      "ALTER TABLE spendlab.policy_feature_rows DROP COLUMN IF EXISTS outcome_source",
+      "ALTER TABLE spendlab.policy_feature_rows DROP COLUMN IF EXISTS label_matured_at",
+    ]);
+    expect(state.tables.get("spendlab.policy_feature_rows")?.columns).toEqual(
+      featureTableColumns(),
     );
   });
 
@@ -217,6 +291,18 @@ describe("bootstrapClickHouse", () => {
         "column occurred_at is DateTime, expected DateTime64(3, 'UTC')",
         "column is_story is missing",
       ]),
+    );
+  });
+
+  it("fails loudly when the outcome replica has drifted", async () => {
+    const state = fakeState();
+    const executor = fakeExecutor(state);
+    await bootstrapClickHouse(executor, "spendlab");
+    const outcome = state.tables.get("spendlab.transaction_outcomes")!;
+    outcome.sortingKey = "outcome_id";
+
+    await expect(bootstrapClickHouse(executor, "spendlab")).rejects.toThrow(
+      /transaction_outcomes does not match the expected schema/,
     );
   });
 

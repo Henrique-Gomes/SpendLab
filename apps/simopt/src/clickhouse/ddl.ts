@@ -1,28 +1,42 @@
 /**
- * ClickHouse schema of the derived analytics feature store.
+ * ClickHouse schema of the derived analytics store.
  *
- * `adopt-clickhouse-analytics` moves the `PolicyFeatureRow` store from
- * `db-analytics` Postgres to ClickHouse. This module is the single definition of
- * the target table: the bootstrap command executes it, and the typed mapper
- * (`./mapper.ts`) is checked against the same column list so the DDL and the
- * row shape cannot drift.
+ * `adopt-clickhouse-analytics` moved the `PolicyFeatureRow` store from
+ * `db-analytics` Postgres to ClickHouse; `transaction-outcomes` phase 2 adds the
+ * outcome replica and removes the outcome-label columns from the feature rows.
+ * This module is the single definition of every target table: the bootstrap
+ * command executes it, and the typed mapper (`./mapper.ts`) is checked against
+ * the same column lists so the DDL and the row shapes cannot drift.
  *
- * Layout (design: "One ClickHouse table keyed by feature version and transaction"):
+ * Layout (design: "Postgres source of truth, ClickHouse replica"):
  *
- * - one table, `policy_feature_rows`;
- * - `ReplacingMergeTree`, ordered by `(feature_version, transaction_id)` — the
- *   logical row identity, so a redelivered batch collapses;
- * - every timestamp is `DateTime64(3, 'UTC')` (millisecond precision);
- * - money is integer cents (`Int64`), counts are unsigned integers, and the
- *   z-score is `Float64`;
- * - label-like strings are `LowCardinality(String)`, which is what makes
- *   filtering by currency, department, seniority, country, category, or outcome
- *   cheap;
- * - the store-managed `created_at` is the only column the mapper does not set.
+ * - `policy_feature_rows` — one row per delivered transaction:
+ *   - `ReplacingMergeTree`, ordered by `(feature_version, transaction_id)` — the
+ *     logical row identity, so a redelivered batch collapses;
+ *   - feature inputs and the report-only risk-engine fields only. The outcome
+ *     labels (`risk_outcome`, `risk_type`, `outcome_source`,
+ *     `label_matured_at`) were removed by `transaction-outcomes` phase 2 and are
+ *     derived at read time from `transaction_outcomes` in phase 3;
+ * - `transaction_outcomes` — the append-only replica of the ledger's
+ *   `transaction_outcomes` source table:
+ *   - `ReplacingMergeTree(received_at)`, ordered by
+ *     `(transaction_id, outcome_id)`: the outcome id is the logical identity, so
+ *     a duplicate `OutcomeObserved` delivery collapses to one row and `FINAL`
+ *     reads the newest append;
+ *   - the observation columns (`source`, `outcome`, `risk_type`, `observed_at`,
+ *     optional `amount_cents`) plus the store-managed `received_at` the mapper
+ *     never sets;
+ * - `ingest_state` and `outcome_ingest_state` — independent watermarks for the
+ *   transaction and outcome consumers, one singleton row each.
  *
- * The table is **derived and rebuildable**: it is a projection of the ledger's
- * `TransactionCreated` event stream. There is no snapshot, dataset version, or
- * backup artifact — an empty table plus a re-drain rebuilds the same rows.
+ * Every timestamp is `DateTime64(3, 'UTC')` (millisecond precision); money is
+ * integer cents (`Int64`); label-like strings are `LowCardinality(String)`.
+ *
+ * Every table is **derived and rebuildable**: the feature rows are a projection
+ * of the ledger's `TransactionCreated` stream and the outcomes of its
+ * `OutcomeObserved` stream and `transaction_outcomes` source table. There is no
+ * snapshot, dataset version, or backup artifact — an empty table plus a
+ * re-drain/reconcile rebuilds the same rows.
  */
 
 /** Default ClickHouse database (`CLICKHOUSE_DATABASE`). */
@@ -30,6 +44,65 @@ export const DEFAULT_CLICKHOUSE_DATABASE = "spendlab";
 
 /** The feature table. It holds `PolicyFeatureRow` only. */
 export const FEATURE_TABLE = "policy_feature_rows";
+
+/** The append-only replica of the ledger's `transaction_outcomes`. */
+export const OUTCOME_TABLE = "transaction_outcomes";
+
+/**
+ * The outcome columns the mapper writes, in DDL order.
+ *
+ * They mirror the ledger's authoritative `transaction_outcomes` row (the
+ * `OutcomeObserved` v1 payload): the outcome id is the logical identity, the
+ * transaction id the join key back to a feature row, and the observation carries
+ * the provenance, the classification, the risk type, the observed time, and an
+ * optional observed amount. `created_at` is deliberately absent: it is ledger
+ * bookkeeping, not part of the observation.
+ */
+export const OUTCOME_COLUMNS = [
+  { name: "outcome_id", type: "String" },
+  { name: "transaction_id", type: "String" },
+  { name: "source", type: "LowCardinality(String)" },
+  { name: "outcome", type: "LowCardinality(String)" },
+  { name: "risk_type", type: "LowCardinality(String)" },
+  { name: "observed_at", type: "DateTime64(3, 'UTC')" },
+  { name: "amount_cents", type: "Nullable(Int64)" },
+] as const satisfies readonly FeatureColumn[];
+
+/** The store-managed replica write time; the mapper never sets it. */
+export const OUTCOME_RECEIVED_AT_COLUMN = {
+  name: "received_at",
+  type: "DateTime64(3, 'UTC')",
+  defaultExpression: "now64(3)",
+} as const;
+
+/**
+ * The physical row identity of the replica, in sort-key order.
+ *
+ * `(transaction_id, outcome_id)` makes the read path's join (by transaction)
+ * efficient and keeps one logical row per outcome id, which is what makes a
+ * duplicate delivery collapse under `FINAL`.
+ */
+export const OUTCOME_SORT_KEY = ["transaction_id", "outcome_id"] as const;
+
+/** The replica engine. */
+export const OUTCOME_TABLE_ENGINE = "ReplacingMergeTree";
+
+/** The column that decides which replica write wins under `FINAL`. */
+export const OUTCOME_VERSION_COLUMN = "received_at";
+
+/**
+ * Feature-row columns retired by `transaction-outcomes` phase 2.
+ *
+ * `policy_feature_rows` is derived, so the bootstrap drops these from an
+ * existing table instead of asking an operator to rebuild the analytics store:
+ * the rows carry no value the source tables cannot reproduce.
+ */
+export const RETIRED_FEATURE_COLUMNS = [
+  "risk_outcome",
+  "risk_type",
+  "outcome_source",
+  "label_matured_at",
+] as const;
 
 /**
  * The ingest-state table (phase 2, task 2.3).
@@ -66,6 +139,28 @@ export const INGEST_STATE_COLUMNS = [
   { name: "updated_at", type: "DateTime64(3, 'UTC')" },
 ] as const satisfies readonly FeatureColumn[];
 
+/**
+ * The independent outcome-ingest state (`transaction-outcomes` phase 2).
+ *
+ * The outcome consumer advances its own watermark, applied-event counter, and
+ * last event id, so a stalled or lost outcome event is visible without moving
+ * the transaction watermark (and vice versa). Same singleton shape as
+ * `ingest_state`: one row, `id = 'current'`, `ReplacingMergeTree(updated_at)`.
+ */
+export const OUTCOME_INGEST_STATE_TABLE = "outcome_ingest_state";
+
+/** The outcome state reuses the transaction state's shape exactly. */
+export const OUTCOME_INGEST_STATE_COLUMNS = INGEST_STATE_COLUMNS;
+
+/** The outcome ingest-state engine and its replacing version column. */
+export const OUTCOME_INGEST_STATE_ENGINE = INGEST_STATE_ENGINE;
+
+/** The outcome ingest-state sort key. */
+export const OUTCOME_INGEST_STATE_SORT_KEY = INGEST_STATE_SORT_KEY;
+
+/** The physical row identity of the outcome watermark. */
+export const OUTCOME_INGEST_STATE_ROW_ID = INGEST_STATE_ROW_ID;
+
 /** A ClickHouse column: name plus its DDL type. */
 export interface FeatureColumn {
   readonly name: string;
@@ -78,8 +173,12 @@ export interface FeatureColumn {
  * The order is the `PolicyFeatureRow` shape: identity and occurrence time,
  * amount, employee/department attributes, merchant attributes, time features,
  * spend aggregates, velocity/duplicate counts, behavior features, the story
- * flag, the derived outcome label fields, and the report-only risk-engine
- * fields. `mapper.test.ts` asserts the mapped row has exactly these keys.
+ * flag, and the report-only risk-engine fields. `mapper.test.ts` asserts the
+ * mapped row has exactly these keys.
+ *
+ * The outcome label fields (`risk_outcome`, `risk_type`, `outcome_source`,
+ * `label_matured_at`) are **not** here: `transaction-outcomes` made labels a
+ * read-time view over `transaction_outcomes`, so a feature row is feature-only.
  */
 export const FEATURE_ROW_COLUMNS = [
   // Identity, feature version, and occurrence time.
@@ -129,12 +228,6 @@ export const FEATURE_ROW_COLUMNS = [
   { name: "country_mismatch", type: "Bool" },
   { name: "is_story", type: "Bool" },
 
-  // Derived outcome label fields: stored for metrics, never a policy input.
-  { name: "risk_outcome", type: "LowCardinality(String)" },
-  { name: "risk_type", type: "LowCardinality(String)" },
-  { name: "outcome_source", type: "LowCardinality(String)" },
-  { name: "label_matured_at", type: "Nullable(DateTime64(3, 'UTC'))" },
-
   // Report-only decision-time risk-engine score.
   { name: "risk_score", type: "Nullable(Int32)" },
   { name: "risk_engine_version", type: "Nullable(String)" },
@@ -154,11 +247,19 @@ export const FEATURE_SORT_KEY = ["feature_version", "transaction_id"] as const;
 /** The table engine the change specifies. */
 export const FEATURE_TABLE_ENGINE = "ReplacingMergeTree";
 
-/** Every column of the table, in order (write columns plus `created_at`). */
+/** Every column of the feature table, in order (write columns plus `created_at`). */
 export function featureTableColumns(): FeatureColumn[] {
   return [
     ...FEATURE_ROW_COLUMNS.map((column) => ({ name: column.name, type: column.type })),
     { name: CREATED_AT_COLUMN.name, type: CREATED_AT_COLUMN.type },
+  ];
+}
+
+/** Every column of the outcome replica, in order (write columns plus `received_at`). */
+export function outcomeTableColumns(): FeatureColumn[] {
+  return [
+    ...OUTCOME_COLUMNS.map((column) => ({ name: column.name, type: column.type })),
+    { name: OUTCOME_RECEIVED_AT_COLUMN.name, type: OUTCOME_RECEIVED_AT_COLUMN.type },
   ];
 }
 
@@ -189,30 +290,115 @@ export function qualifiedIngestStateTable(database: string): string {
   return `${assertDatabaseIdentifier(database)}.${INGEST_STATE_TABLE}`;
 }
 
+/** `database.table` for the outcome replica, validated. */
+export function qualifiedOutcomeTable(database: string): string {
+  return `${assertDatabaseIdentifier(database)}.${OUTCOME_TABLE}`;
+}
+
+/** `database.table` for the outcome ingest state, validated. */
+export function qualifiedOutcomeIngestStateTable(database: string): string {
+  return `${assertDatabaseIdentifier(database)}.${OUTCOME_INGEST_STATE_TABLE}`;
+}
+
 /** `CREATE DATABASE IF NOT EXISTS …` — idempotent by construction. */
 export function createDatabaseStatement(database: string): string {
   return `CREATE DATABASE IF NOT EXISTS ${assertDatabaseIdentifier(database)}`;
 }
 
 /**
- * `CREATE TABLE IF NOT EXISTS …` for the ingest-state table.
- *
- * `ReplacingMergeTree(updated_at)` keeps one logical row per `id`: every batch
- * appends the new watermark, and `FINAL` reads only the newest one.
+ * The `CREATE TABLE IF NOT EXISTS` body shared by the two singleton state
+ * tables. `ReplacingMergeTree(updated_at)` keeps one logical row per `id`: every
+ * batch appends the new watermark, and `FINAL` reads only the newest one.
  */
+function createStateTableStatement(
+  database: string,
+  table: string,
+  columns: readonly FeatureColumn[],
+  engine: string,
+  versionColumn: string,
+  sortKey: readonly string[],
+): string {
+  const body = columns.map((column) => `    ${column.name} ${column.type}`).join(",\n");
+  return [
+    `CREATE TABLE IF NOT EXISTS ${assertDatabaseIdentifier(database)}.${table}`,
+    "(",
+    body,
+    ")",
+    `ENGINE = ${engine}(${versionColumn})`,
+    `ORDER BY (${sortKey.join(", ")})`,
+  ].join("\n");
+}
+
+/** `CREATE TABLE IF NOT EXISTS …` for the transaction ingest-state table. */
 export function createIngestStateStatement(database: string): string {
-  const columns = INGEST_STATE_COLUMNS.map(
-    (column) => `    ${column.name} ${column.type}`,
-  ).join(",\n");
+  return createStateTableStatement(
+    database,
+    INGEST_STATE_TABLE,
+    INGEST_STATE_COLUMNS,
+    INGEST_STATE_ENGINE,
+    INGEST_STATE_VERSION_COLUMN,
+    INGEST_STATE_SORT_KEY,
+  );
+}
+
+/** `CREATE TABLE IF NOT EXISTS …` for the independent outcome ingest state. */
+export function createOutcomeIngestStateStatement(database: string): string {
+  return createStateTableStatement(
+    database,
+    OUTCOME_INGEST_STATE_TABLE,
+    OUTCOME_INGEST_STATE_COLUMNS,
+    OUTCOME_INGEST_STATE_ENGINE,
+    INGEST_STATE_VERSION_COLUMN,
+    OUTCOME_INGEST_STATE_SORT_KEY,
+  );
+}
+
+/**
+ * `CREATE TABLE IF NOT EXISTS …` for the append-only outcome replica.
+ *
+ * `ReplacingMergeTree(received_at)` keeps one logical row per
+ * `(transaction_id, outcome_id)`. Outcomes are immutable, so a duplicate
+ * delivery rewrites the same values; the `received_at` version only decides which
+ * physical copy `FINAL` keeps.
+ */
+export function createOutcomeTableStatement(database: string): string {
+  const columns = outcomeTableColumns()
+    .map((column) => {
+      if (column.name === OUTCOME_RECEIVED_AT_COLUMN.name) {
+        return `    ${column.name} ${column.type} DEFAULT ${OUTCOME_RECEIVED_AT_COLUMN.defaultExpression}`;
+      }
+      return `    ${column.name} ${column.type}`;
+    })
+    .join(",\n");
 
   return [
-    `CREATE TABLE IF NOT EXISTS ${qualifiedIngestStateTable(database)}`,
+    `CREATE TABLE IF NOT EXISTS ${qualifiedOutcomeTable(database)}`,
     "(",
     columns,
     ")",
-    `ENGINE = ${INGEST_STATE_ENGINE}(${INGEST_STATE_VERSION_COLUMN})`,
-    `ORDER BY (${INGEST_STATE_SORT_KEY.join(", ")})`,
+    `ENGINE = ${OUTCOME_TABLE_ENGINE}(${OUTCOME_VERSION_COLUMN})`,
+    `ORDER BY (${OUTCOME_SORT_KEY.join(", ")})`,
   ].join("\n");
+}
+
+/**
+ * `ALTER TABLE … DROP COLUMN IF EXISTS` for every retired feature column that is
+ * still present.
+ *
+ * This is the change's ClickHouse migration: the feature table is derived, so
+ * dropping a column the mapper no longer writes is safe and needs no rebuild.
+ * The bootstrap calls it with the columns the live table actually has, which
+ * makes a repeat run a no-op and an old table converge to the new layout.
+ */
+export function dropRetiredFeatureColumnsStatements(
+  database: string,
+  presentColumns: readonly string[],
+): string[] {
+  const present = new Set(presentColumns);
+  return RETIRED_FEATURE_COLUMNS.filter((column) => present.has(column)).map(
+    (column) =>
+      `ALTER TABLE ${qualifiedFeatureTable(database)} DROP COLUMN IF EXISTS ${column}`,
+  );
 }
 
 /**
@@ -284,6 +470,18 @@ export function featureTableParams(database: string): { database: string; table:
 export function ingestStateParams(database: string): { database: string; table: string } {
   assertDatabaseIdentifier(database);
   return { database, table: INGEST_STATE_TABLE };
+}
+
+/** Parameters of the outcome-replica inspection statements. */
+export function outcomeTableParams(database: string): { database: string; table: string } {
+  assertDatabaseIdentifier(database);
+  return { database, table: OUTCOME_TABLE };
+}
+
+/** Parameters of the outcome ingest-state inspection statements. */
+export function outcomeIngestStateParams(database: string): { database: string; table: string } {
+  assertDatabaseIdentifier(database);
+  return { database, table: OUTCOME_INGEST_STATE_TABLE };
 }
 
 /**

@@ -129,10 +129,6 @@ function staleEvent(transactionId: string): Record<string, unknown> {
         country: "US",
         approvedVendor: false,
       },
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: null,
       riskScore: null,
       riskEngineVersion: null,
       riskScoreAsOf: null,
@@ -414,7 +410,7 @@ describeWithStores("drain and reset (Postgres ledger + control + queue, ClickHou
 
     // Empty stores: the suite builds its own state case by case.
     await ledger.query(
-      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
+      'TRUNCATE TABLE "transaction_outcomes", "Transaction", "Employee", "Merchant", "Department", "LedgerMeta"',
     );
     await truncateAnalytics(ch);
     await seedControl();

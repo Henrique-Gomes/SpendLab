@@ -1,41 +1,39 @@
 /**
  * Outcome labels for simulation, evaluation, and optimization.
  *
- * In the pre-split app labels were re-derived per request from `OutcomeEvent`
- * rows. The split removes that table: the ledger derives the label for every
- * transaction at its dataset label date (`DEFAULT_LABEL_AS_OF`) and ships it in
- * the `TransactionCreated` v1 payload, and the analytics store persists it on the
- * feature row (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`).
- * These helpers reconstruct the same `deriveLabels(rows, events, labelAsOf)`
- * view from those stored fields:
+ * **Temporary phase-2 behavior.** Before `transaction-outcomes`, the label for a
+ * transaction was stored on its feature row (`riskOutcome`, `riskType`,
+ * `outcomeSource`, `labelMaturedAt`). Phase 2 removed those columns: labels are
+ * now a read-time view over the `transaction_outcomes` replica, and the shared
+ * derivation (join by transaction, apply `labelAsOf` and the 90-day maturity
+ * rule) is phase 3. Until it lands, every row is reported as
+ * `unknown`/`none`/`pending` with its maturity date (`occurredAt + 90 days`), so:
  *
- * - a row whose maturity (`occurredAt + 90 days`, or the stored
- *   `labelMaturedAt`) is **after** the requested label date is `unknown` with
- *   `riskType: "none"` and `outcomeSource: "pending"` — exactly the maturity gate
- *   `deriveLabels` applies before looking at an event;
- * - otherwise the stored label is the label.
+ * - the response shape is unchanged and the evaluator stays label-blind;
+ * - label-dependent metrics are honestly zero (`badApprovals`,
+ *   `falseRejections`, coverage), while decision-mix metrics (review/deny/cost)
+ *   are unaffected;
+ * - the optimizer reports insufficient labeled data instead of optimizing
+ *   against fabricated labels.
  *
- * That is exact for the seeded dataset, where a bad outcome is observed at
- * maturity and a clean override one day after occurrence: the old derivation only
- * ever admitted a bad event at or before its maturity, so the maturity gate alone
- * reproduces it for every requested label date. Labels never enter `PolicyContext`
- * or the evaluator; `src/sim/view.ts` is the only place they are attached to a
- * response.
+ * Phase 3 replaces {@link derivedRowLabel} with the outcome join; every caller
+ * (metrics, coverage, simulation, optimization, dashboard) already goes through
+ * this module, so there is exactly one place to change.
+ *
+ * Labels never enter `PolicyContext` or the evaluator; `src/sim/view.ts` is the
+ * only place they are attached to a response.
  */
 
 import {
   DEFAULT_LABEL_AS_OF,
-  OUTCOME_SOURCES,
   labelMaturedAt,
   summarizeLabels,
   type LabelSummary,
-  type OutcomeSource,
-  type RiskOutcome,
   type RowLabel,
 } from "@spendlab/domain/labels";
 import type { AnalyticsReader, FeatureMetaRow, FeatureRow } from "./types.js";
 
-/** Feature rows plus their derived label view for one label date. */
+/** Feature rows plus their label view for one label date. */
 export interface LabeledRows {
   meta: FeatureMetaRow;
   rows: FeatureRow[];
@@ -63,61 +61,40 @@ export function resolveLabelAsOf(meta: FeatureMetaRow, requested?: Date): Date {
 }
 
 /**
- * The stored fields the label gate reads.
+ * The fields a label view needs from a row.
  *
- * A full `FeatureRow` satisfies it; so does a projection that only selected the
- * label columns (the dashboard's story sample in `src/analytics/stats.ts`), which
- * keeps the maturity rule in one place instead of a second copy of the 90-day
- * window.
+ * Phase 2 needs only identity and occurrence time; phase 3 adds the outcome
+ * lookup, which is keyed by the same transaction id.
  */
-export type StoredLabelSource = Pick<
-  FeatureRow,
-  "transactionId" | "occurredAt" | "labelMaturedAt" | "riskOutcome" | "riskType" | "outcomeSource"
->;
-
-function normalizeRiskOutcome(value: string): RiskOutcome {
-  return value === "bad" || value === "clean" ? value : "unknown";
-}
-
-function normalizeOutcomeSource(value: string): OutcomeSource {
-  return (OUTCOME_SOURCES as readonly string[]).includes(value)
-    ? (value as OutcomeSource)
-    : "pending";
-}
+export type LabelableRow = Pick<FeatureRow, "transactionId" | "occurredAt">;
 
 /**
- * The label view of one stored row at `labelAsOf` (see the module comment).
+ * The label view of one row at `labelAsOf`.
  *
- * `labelMaturedAt` is computed from `occurredAt` when the payload carried none, so
- * the response always names the maturity the gate used.
+ * **Temporary (phase 2):** every row is `unknown` with its maturity date, because
+ * the stored labels are gone and the outcome-based derivation arrives in phase 3.
+ * `labelAsOf` is part of the signature (and the contract) but cannot change the
+ * outcome until that derivation exists.
  */
-export function storedRowLabel(row: StoredLabelSource, labelAsOf: Date): RowLabel {
-  const maturedAt = row.labelMaturedAt ?? labelMaturedAt(row.occurredAt);
-  if (maturedAt.getTime() > labelAsOf.getTime()) {
-    return {
-      transactionId: row.transactionId,
-      riskOutcome: "unknown",
-      riskType: "none",
-      outcomeSource: "pending",
-      labelMaturedAt: maturedAt,
-    };
-  }
-
+export function derivedRowLabel(row: LabelableRow, labelAsOf: Date): RowLabel {
+  // Phase 3 will gate the outcome selection on `labelAsOf`; phase 2 accepts it to
+  // keep the call contract intact, so it is referenced rather than omitted.
+  void labelAsOf;
   return {
     transactionId: row.transactionId,
-    riskOutcome: normalizeRiskOutcome(row.riskOutcome),
-    riskType: row.riskType ?? "none",
-    outcomeSource: normalizeOutcomeSource(row.outcomeSource),
-    labelMaturedAt: maturedAt,
+    riskOutcome: "unknown",
+    riskType: "none",
+    outcomeSource: "pending",
+    labelMaturedAt: labelMaturedAt(row.occurredAt),
   };
 }
 
 /** The label view for every row, keyed by transaction id. */
 export function labelRows(
-  rows: readonly FeatureRow[],
+  rows: readonly LabelableRow[],
   labelAsOf: Date,
 ): Map<string, RowLabel> {
-  return new Map(rows.map((row) => [row.transactionId, storedRowLabel(row, labelAsOf)]));
+  return new Map(rows.map((row) => [row.transactionId, derivedRowLabel(row, labelAsOf)]));
 }
 
 /**
@@ -147,8 +124,8 @@ export async function loadLabeledRows(
   };
 }
 
-/** The `unknown`/`pending` label of a row with no stored outcome. */
-export function pendingLabel(row: FeatureRow): RowLabel {
+/** The `unknown`/`pending` label of a row with no outcome observation. */
+export function pendingLabel(row: LabelableRow): RowLabel {
   return {
     transactionId: row.transactionId,
     riskOutcome: "unknown",

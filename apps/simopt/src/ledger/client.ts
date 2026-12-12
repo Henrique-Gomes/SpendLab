@@ -7,8 +7,10 @@
  * over HTTP, at `LEDGER_URL`.
  *
  * The ledger's `GET /health` body is the only totals surface the service exposes
- * today (`dataset`: transaction, employee, merchant, and department counts, total
- * amount, and the `LedgerMeta` seed identity), so it is what `read()` reads.
+ * today (`dataset`: transaction and source-outcome counts, employee, merchant,
+ * and department counts, total amount, and the `LedgerMeta` seed identity), so it
+ * is what `read()` reads. The outcome count is what outcome lag is measured
+ * against; a ledger that does not report it is read as zero outcomes.
  * That keeps the split honest with no new ledger endpoint, at the cost of one
  * extra probe-and-count round trip per health/summary request.
  *
@@ -49,8 +51,10 @@ export const DEFAULT_LEDGER_RESET_TIMEOUT_MS = 600_000;
 
 /** The ledger's seeded totals, as far as simopt needs them. */
 export interface LedgerTotals {
-  /** Committed transactions; the number lag is measured against. */
+  /** Committed transactions; the number transaction lag is measured against. */
   transactions: number;
+  /** Append-only source outcomes; the number outcome lag is measured against. */
+  outcomes: number;
   employees: number;
   merchants: number;
   departments: number;
@@ -94,6 +98,8 @@ export interface LedgerResetDataset {
   /** Deterministic fingerprint of the committed rows (the seed contract). */
   fingerprint: string;
   transactions: number;
+  /** Source outcomes the reseed committed; the replica must match after a drain. */
+  outcomes: number;
   employees: number;
   merchants: number;
   departments: number;
@@ -177,6 +183,9 @@ function readTotals(body: unknown): LedgerTotals | undefined {
 
   return {
     transactions: dataset.transactions as number,
+    // Older ledgers (phase 1) report no outcome count; treat it as zero so a
+    // reachable ledger never blanks the whole block.
+    outcomes: optionalNumber(dataset.outcomes) ?? 0,
     employees: dataset.employees as number,
     merchants: dataset.merchants as number,
     departments: dataset.departments as number,
@@ -236,6 +245,7 @@ function readResetSummary(body: unknown): LedgerResetSummary | undefined {
       featureVersion: optionalString(dataset.featureVersion) ?? null,
       fingerprint: dataset.fingerprint,
       transactions: dataset.transactions,
+      outcomes: optionalNumber(dataset.outcomes) ?? 0,
       employees: optionalNumber(dataset.employees) ?? 0,
       merchants: optionalNumber(dataset.merchants) ?? 0,
       departments: optionalNumber(dataset.departments) ?? 0,
