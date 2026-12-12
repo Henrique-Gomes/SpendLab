@@ -22,7 +22,8 @@
  *   GET    /api/policies                        seeded baseline policy
  *   POST   /api/simulate                        30k baseline replay
  *   POST   /api/evaluate                        hypothetical transaction; every check, nothing persisted
- *   POST   /api/optimize                        default knobs, default budgets
+ *   POST   /api/optimize                        default knobs, default target and budgets
+ *   POST   /api/optimize                        non-review target: review cost, then bad approvals by amount
  *   POST   /api/policies/:id/versions           accept the candidate as one draft
  *   GET    /api/policies/:id/compare            structural diff v1 → v2
  *   POST   /api/simulate                        draft replay
@@ -239,6 +240,7 @@ interface PolicyBody {
 interface MetricsBody {
   reviewRate: number;
   badApprovalRate: number;
+  badApprovalAmountCents: number;
   denyRate: number;
   reviewCostCents: number;
 }
@@ -257,8 +259,15 @@ interface SummaryBody {
 }
 
 interface OptimizationBody {
-  feasibility: { feasible: boolean; violations: string[] };
+  feasibility: { feasible: boolean; violations: string[]; minTargetReduction: number };
+  baseline: { all: MetricsBody };
   candidate: { config: unknown; all: MetricsBody };
+  target: string;
+  badApprovalMeasure: string;
+  targetMetrics: { all: { baseline: number; candidate: number; reduction: number } };
+  score: { baseline: number; candidate: number };
+  maxReviewRateRelative: number;
+  maxBadApprovalRelative: number;
   policyDiffs: unknown[];
   budget: { evaluations: number; elapsedMs: number };
   dataset: { lag: number | null };
@@ -485,11 +494,103 @@ async function main() {
     `the candidate's deny rate ${percent(optimization.candidate.all.denyRate)} exceeds the guardrail`,
   );
   assert.equal(optimization.dataset.lag, 0);
+  // The target contract is echoed: manual approvals is the default objective and
+  // the caps are the documented ones.
+  assert.equal(optimization.target, "review_rate", "the optimizer did not default to manual approvals");
+  assert.equal(optimization.badApprovalMeasure, "rate", "the bad-approval measure is not the rate");
+  assert.equal(optimization.feasibility.minTargetReduction, 0.2, "review mode did not keep the 20% minimum");
+  assert.equal(optimization.maxReviewRateRelative, 0.05);
+  assert.equal(optimization.maxBadApprovalRelative, 0.05);
+  assert.equal(
+    optimization.targetMetrics.all.baseline,
+    optimization.baseline.all.reviewRate,
+    "the target metrics are not the review rate",
+  );
+  assert.equal(optimization.targetMetrics.all.candidate, optimization.candidate.all.reviewRate);
   log(
     "optimizer (default knobs)",
     `${optimization.budget.evaluations} evaluations in ${seconds(optStartedAt)}, ` +
       `${percent(optimization.candidate.all.reviewRate)} review, ` +
       `${percent(optimization.candidate.all.badApprovalRate)} bad approvals`,
+  );
+
+  // 5b. A non-review target: review cost. The same search, a different objective —
+  //     it must return the optimizer contract with the target, measure, caps, and
+  //     per-split target metrics, and it is either feasible or says why not.
+  const costStartedAt = performance.now();
+  const costOptimization = await request<OptimizationBody>("/api/optimize", {
+    method: "POST",
+    body: JSON.stringify({ baselineVersionId: active.id, target: "review_cost" }),
+  });
+  assert.equal(costOptimization.target, "review_cost", "the target was not echoed");
+  assert.equal(costOptimization.badApprovalMeasure, "rate");
+  assert.equal(costOptimization.feasibility.minTargetReduction, 0.1, "the cost target did not use the 10% minimum");
+  assert.equal(
+    costOptimization.targetMetrics.all.baseline,
+    costOptimization.baseline.all.reviewCostCents,
+    "the target metrics are not the baseline review cost",
+  );
+  assert.equal(
+    costOptimization.targetMetrics.all.candidate,
+    costOptimization.candidate.all.reviewCostCents,
+    "the target metrics are not the candidate review cost",
+  );
+  assert.equal(
+    costOptimization.feasibility.feasible,
+    costOptimization.feasibility.violations.length === 0,
+    "feasibility and the violation list disagree",
+  );
+  if (costOptimization.feasibility.feasible) {
+    assert.ok(
+      costOptimization.candidate.all.reviewCostCents < costOptimization.baseline.all.reviewCostCents,
+      "a feasible review-cost candidate does not lower the review cost",
+    );
+    assert.ok(
+      Math.abs(
+        costOptimization.score.candidate -
+          (costOptimization.candidate.all.reviewCostCents /
+            costOptimization.baseline.all.reviewCostCents) *
+            100,
+      ) < 0.001,
+      "the score is not normalized to the baseline review cost",
+    );
+  }
+  log(
+    "optimizer (review cost target)",
+    `${costOptimization.budget.evaluations} evaluations in ${seconds(costStartedAt)}, ` +
+      `$${(costOptimization.candidate.all.reviewCostCents / 100).toFixed(0)} review cost, ` +
+      `score ${costOptimization.score.candidate.toFixed(1)}, ` +
+      `${costOptimization.feasibility.feasible ? "feasible" : costOptimization.feasibility.violations.join("; ")}`,
+  );
+
+  // 5c. The bad-approvals target with the amount measure: the measure is a
+  //     per-run operator choice and the result must say which one it used.
+  const badStartedAt = performance.now();
+  const badOptimization = await request<OptimizationBody>("/api/optimize", {
+    method: "POST",
+    body: JSON.stringify({
+      baselineVersionId: active.id,
+      target: "bad_approvals",
+      badApprovalMeasure: "amount",
+    }),
+  });
+  assert.equal(badOptimization.target, "bad_approvals", "the bad-approval target was not echoed");
+  assert.equal(badOptimization.badApprovalMeasure, "amount", "the measure was not echoed");
+  assert.equal(
+    badOptimization.targetMetrics.all.baseline,
+    badOptimization.baseline.all.badApprovalAmountCents,
+    "the target metrics are not the bad-approval amount",
+  );
+  assert.equal(
+    badOptimization.feasibility.feasible,
+    badOptimization.feasibility.violations.length === 0,
+    "feasibility and the violation list disagree",
+  );
+  log(
+    "optimizer (bad approvals by amount)",
+    `${badOptimization.budget.evaluations} evaluations in ${seconds(badStartedAt)}, ` +
+      `$${(badOptimization.candidate.all.badApprovalAmountCents / 100).toFixed(0)} bad approval amount, ` +
+      `${badOptimization.feasibility.feasible ? "feasible" : badOptimization.feasibility.violations.join("; ")}`,
   );
 
   // 6. Accept the candidate as a draft. It is version 2 because the reset left

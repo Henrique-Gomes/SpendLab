@@ -1,5 +1,11 @@
 import { evaluateAction, evaluatePolicy, type PolicyContext } from "@spendlab/domain/evaluator";
-import { computeMetrics, type Metrics, type ScoredRow } from "@spendlab/domain/metrics";
+import {
+  DENY_COST_CENTS,
+  REVIEW_COST_CENTS,
+  computeMetrics,
+  type Metrics,
+  type ScoredRow,
+} from "@spendlab/domain/metrics";
 import { diffPolicy, type PolicyDiff } from "@spendlab/domain/diff";
 import type { PolicyConfig } from "@spendlab/domain/policy";
 import { hashConfig } from "@spendlab/domain/hash";
@@ -9,6 +15,60 @@ export const OPTIMIZER_VERSION = "coordinate-hill-climb@2";
 
 /** Minimum rows the search needs; also the minimum matured, labeled population. */
 export const MIN_DATASET_ROWS = 100;
+
+/**
+ * The one outcome the search minimizes (`optimizer-outcome-objective`). The other
+ * outcomes are caps, not objectives: bad approvals and denials are different
+ * harms and are not folded into an arbitrary weighted sum.
+ */
+export const OPTIMIZER_TARGETS = ["review_rate", "bad_approvals", "deny_rate", "review_cost"] as const;
+export type OptimizerTarget = (typeof OPTIMIZER_TARGETS)[number];
+
+/** How the bad-approval target and cap are measured for a run. */
+export const BAD_APPROVAL_MEASURES = ["rate", "amount"] as const;
+export type BadApprovalMeasure = (typeof BAD_APPROVAL_MEASURES)[number];
+
+/** Screen labels, shared by the API result and the optimizer screen. */
+export const OPTIMIZER_TARGET_LABELS: Record<OptimizerTarget, string> = {
+  review_rate: "Manual approvals",
+  bad_approvals: "Bad approvals",
+  deny_rate: "Denials",
+  review_cost: "Review cost",
+};
+
+/**
+ * The documented defaults (`policy-optimization`): manual approvals first, the
+ * rate measure, a 30% displayed target, a 20% review minimum, a 10% minimum for
+ * the other targets, +5% relative on manual and bad approvals, and +1pp on false
+ * rejections and denials.
+ */
+export const OPTIMIZER_DEFAULTS = {
+  target: "review_rate",
+  badApprovalMeasure: "rate",
+  targetReviewReduction: 0.3,
+  minReviewReduction: 0.2,
+  minObjectiveReduction: 0.1,
+  maxReviewRateRelative: 0.05,
+  maxBadApprovalRelative: 0.05,
+  maxFalseRejectionDelta: 0.01,
+  maxDenyRateDelta: 0.01,
+  seed: 1337,
+  maxEvaluations: 300,
+  maxWallClockMs: 20_000,
+} as const satisfies {
+  target: OptimizerTarget;
+  badApprovalMeasure: BadApprovalMeasure;
+  targetReviewReduction: number;
+  minReviewReduction: number;
+  minObjectiveReduction: number;
+  maxReviewRateRelative: number;
+  maxBadApprovalRelative: number;
+  maxFalseRejectionDelta: number;
+  maxDenyRateDelta: number;
+  seed: number;
+  maxEvaluations: number;
+  maxWallClockMs: number;
+};
 
 export type OptimizerDataset = {
   featureVersion: string;
@@ -25,8 +85,19 @@ export type OptimizerInput = {
   baseline: PolicyConfig;
   rows: ScoredRow[];
   selectedKnobIds: string[];
+  /** Displayed target only; feasibility uses `minReviewReduction`/`minObjectiveReduction`. */
   targetReviewReduction: number;
+  /** Minimum relative review reduction when the target is `review_rate`. */
   minReviewReduction: number;
+  /** Minimum relative reduction of the selected target for the other targets. */
+  minObjectiveReduction: number;
+  /** The objective; `review_rate` is the documented default. */
+  target: OptimizerTarget;
+  /** How bad approvals are measured for the target and the cap. */
+  badApprovalMeasure: BadApprovalMeasure;
+  /** Cap on the manual-approval (review) rate, relative to the baseline. */
+  maxReviewRateRelative: number;
+  /** Cap on the selected bad-approval measure, relative to the baseline. */
   maxBadApprovalRelative: number;
   maxFalseRejectionDelta: number;
   maxDenyRateDelta: number;
@@ -47,6 +118,13 @@ export type OptimizerFlip = {
   reason: string;
 };
 
+/** The selected target's baseline, candidate, and relative reduction on one split. */
+export type OptimizerTargetMetrics = {
+  baseline: number;
+  candidate: number;
+  reduction: number;
+};
+
 export type OptimizerResult = {
   baseline: {
     config: PolicyConfig;
@@ -62,10 +140,26 @@ export type OptimizerResult = {
     hash: string;
   };
   score: { baseline: 100; candidate: number };
+  /** The objective this run minimized. */
+  target: OptimizerTarget;
+  /** The measure the bad-approval target and cap used. */
+  badApprovalMeasure: BadApprovalMeasure;
+  /** The selected target on train, validation, and the full dataset. */
+  targetMetrics: {
+    train: OptimizerTargetMetrics;
+    validation: OptimizerTargetMetrics;
+    all: OptimizerTargetMetrics;
+  };
   feasibility: {
     feasible: boolean;
+    /** The minimum relative reduction enforced for this target. */
+    minTargetReduction: number;
     trainReviewReduction: number;
     validationReviewReduction: number;
+    trainTargetReduction: number;
+    validationTargetReduction: number;
+    trainReviewRateRelative: number;
+    validationReviewRateRelative: number;
     trainBadApprovalRelative: number;
     validationBadApprovalRelative: number;
     trainFalseRejectionDelta: number;
@@ -102,6 +196,8 @@ export type OptimizerResult = {
   selectedKnobIds: string[];
   targetReviewReduction: number;
   minReviewReduction: number;
+  minObjectiveReduction: number;
+  maxReviewRateRelative: number;
   maxBadApprovalRelative: number;
   maxFalseRejectionDelta: number;
   maxDenyRateDelta: number;
@@ -110,24 +206,76 @@ export type OptimizerResult = {
   dataset: OptimizerDataset;
 };
 
-type FastMetrics = {
+/**
+ * The outcome fields a target or a cap reads. Both `FastMetrics` (the search loop)
+ * and the full `Metrics` (the reported split metrics) satisfy it, so acceptance,
+ * the guard, and the reported result always read the same values.
+ */
+type OutcomeMetrics = {
+  reviewRate: number;
+  denyRate: number;
+  badApprovalRate: number;
+  badApprovalAmountCents: number;
+  reviewCostCents: number;
+  falseRejectionRate: number;
+};
+
+/**
+ * The search loop's accumulator. Exported so the parity test can assert it
+ * against the full `computeMetrics` (bad-approval amount and review cost).
+ */
+export type FastMetrics = OutcomeMetrics & {
   total: number;
   allow: number;
   review: number;
   deny: number;
-  reviewRate: number;
-  denyRate: number;
   badApprovals: number;
-  badApprovalRate: number;
   falseRejections: number;
-  falseRejectionRate: number;
 };
 
-function measureFast(config: PolicyConfig, rows: ScoredRow[]): FastMetrics {
+/** The bad-approval value on the operator's chosen measure. */
+export function badApprovalValue(
+  metrics: Pick<OutcomeMetrics, "badApprovalRate" | "badApprovalAmountCents">,
+  measure: BadApprovalMeasure,
+): number {
+  return measure === "amount" ? metrics.badApprovalAmountCents : metrics.badApprovalRate;
+}
+
+/** The value of the selected target: what the search accepts, sorts, and scores. */
+export function targetValue(
+  metrics: OutcomeMetrics,
+  target: OptimizerTarget,
+  measure: BadApprovalMeasure,
+): number {
+  switch (target) {
+    case "bad_approvals":
+      return badApprovalValue(metrics, measure);
+    case "deny_rate":
+      return metrics.denyRate;
+    case "review_cost":
+      return metrics.reviewCostCents;
+    case "review_rate":
+      return metrics.reviewRate;
+  }
+}
+
+/** Whether the target is reported as a rate or as money (USD cents). */
+export function targetUnit(target: OptimizerTarget, measure: BadApprovalMeasure): "rate" | "cents" {
+  if (target === "review_cost") return "cents";
+  if (target === "bad_approvals") return measure === "amount" ? "cents" : "rate";
+  return "rate";
+}
+
+/**
+ * The fast path: one evaluator pass per candidate, the same outcomes
+ * `computeMetrics` reports, without the categories, reasons, and per-row detail.
+ */
+export function fastMetrics(config: PolicyConfig, rows: ScoredRow[]): FastMetrics {
   let allow = 0;
   let review = 0;
   let deny = 0;
   let badApprovals = 0;
+  let badApprovalAmountCents = 0;
   let falseRejections = 0;
 
   for (const row of rows) {
@@ -136,7 +284,10 @@ function measureFast(config: PolicyConfig, rows: ScoredRow[]): FastMetrics {
     const clean = row.riskOutcome === "clean";
     if (action === "allow") {
       allow += 1;
-      if (bad) badApprovals += 1;
+      if (bad) {
+        badApprovals += 1;
+        badApprovalAmountCents += row.amountCents;
+      }
     } else if (action === "review") {
       review += 1;
       if (clean) falseRejections += 1;
@@ -156,6 +307,9 @@ function measureFast(config: PolicyConfig, rows: ScoredRow[]): FastMetrics {
     denyRate: total === 0 ? 0 : deny / total,
     badApprovals,
     badApprovalRate: allow === 0 ? 0 : badApprovals / allow,
+    badApprovalAmountCents,
+    // The same $12/$2 assumption `computeMetrics` reports (domain metrics).
+    reviewCostCents: review * REVIEW_COST_CENTS + deny * DENY_COST_CENTS,
     falseRejections,
     falseRejectionRate: total === 0 ? 0 : falseRejections / total,
   };
@@ -179,8 +333,8 @@ function splitRows(rows: ScoredRow[]) {
 }
 
 /**
- * The search only sees matured labels: `unknown` rows never reach the splits, the in-loop
- * guard, the reported metrics, the flips, or the history.
+ * The search only sees matured labels: `unknown` rows never reach the splits, the
+ * in-loop guard, the reported metrics, the flips, or the history.
  */
 function maturedRows(rows: ScoredRow[]): ScoredRow[] {
   return rows.filter((row) => row.riskOutcome !== "unknown");
@@ -193,6 +347,125 @@ function relativeReduction(candidate: number, baseline: number): number {
 function relativeIncrease(candidate: number, baseline: number): number {
   return baseline === 0 ? (candidate === 0 ? 0 : Number.POSITIVE_INFINITY) : candidate / baseline - 1;
 }
+
+/**
+ * Score normalized to the baseline target: 100 is the baseline, lower is better.
+ *
+ * Review mode keeps the score it has always reported (a zero-review baseline
+ * scores 100). The other targets score 100 only when a zero baseline is matched,
+ * and 0 when it is exceeded, so a zero baseline never reads as an improvement.
+ */
+export function optimizerScore(
+  target: OptimizerTarget,
+  baseline: number,
+  candidate: number,
+): number {
+  if (baseline === 0) return target === "review_rate" ? 100 : candidate === 0 ? 100 : 0;
+  return (candidate / baseline) * 100;
+}
+
+/** The minimum relative reduction the selected target must reach on both splits. */
+function minTargetReduction(input: OptimizerInput): number {
+  return input.target === "review_rate" ? input.minReviewReduction : input.minObjectiveReduction;
+}
+
+/** The cap values one candidate is measured against, on one split. */
+type GuardReport = {
+  reviewRateRelative: number;
+  badApprovalRelative: number;
+  falseRejectionDelta: number;
+  denyRateDelta: number;
+  /** Per-cap outcome; the search and the reported violations share one tolerance. */
+  reviewRateExceeded: boolean;
+  badApprovalExceeded: boolean;
+  falseRejectionExceeded: boolean;
+  denyRateExceeded: boolean;
+  /** True when any cap is exceeded; the violations themselves are named by the caller. */
+  violated: boolean;
+};
+
+const CAP_EPSILON = 1e-9;
+
+/**
+ * The four caps, relative to the split's baseline: manual approvals on the review
+ * rate, bad approvals on the selected measure, false rejections, and denials.
+ */
+function guardReport(
+  candidate: OutcomeMetrics,
+  baseline: OutcomeMetrics,
+  input: Pick<
+    OptimizerInput,
+    | "badApprovalMeasure"
+    | "maxReviewRateRelative"
+    | "maxBadApprovalRelative"
+    | "maxFalseRejectionDelta"
+    | "maxDenyRateDelta"
+  >,
+): GuardReport {
+  const reviewRateRelative = relativeIncrease(candidate.reviewRate, baseline.reviewRate);
+  const badApprovalRelative = relativeIncrease(
+    badApprovalValue(candidate, input.badApprovalMeasure),
+    badApprovalValue(baseline, input.badApprovalMeasure),
+  );
+  const falseRejectionDelta = candidate.falseRejectionRate - baseline.falseRejectionRate;
+  const denyRateDelta = candidate.denyRate - baseline.denyRate;
+  const reviewRateExceeded = reviewRateRelative > input.maxReviewRateRelative + CAP_EPSILON;
+  const badApprovalExceeded = badApprovalRelative > input.maxBadApprovalRelative + CAP_EPSILON;
+  const falseRejectionExceeded = falseRejectionDelta > input.maxFalseRejectionDelta + CAP_EPSILON;
+  const denyRateExceeded = denyRateDelta > input.maxDenyRateDelta + CAP_EPSILON;
+  return {
+    reviewRateRelative,
+    badApprovalRelative,
+    falseRejectionDelta,
+    denyRateDelta,
+    reviewRateExceeded,
+    badApprovalExceeded,
+    falseRejectionExceeded,
+    denyRateExceeded,
+    violated:
+      reviewRateExceeded || badApprovalExceeded || falseRejectionExceeded || denyRateExceeded,
+  };
+}
+
+/** The violations a split contributes: target minimum first, then every cap. */
+function splitViolations(
+  report: GuardReport,
+  targetReduction: number,
+  minReduction: number,
+  input: OptimizerInput,
+  split: "TRAIN" | "VALIDATION",
+): string[] {
+  const violations: string[] = [];
+  if (targetReduction < minReduction) {
+    violations.push(`${split}_${input.target === "review_rate" ? "REVIEW" : "TARGET"}_REDUCTION`);
+  }
+  if (report.reviewRateExceeded) violations.push(`${split}_REVIEW_RATE`);
+  if (report.badApprovalExceeded) violations.push(`${split}_BAD_APPROVAL`);
+  if (report.falseRejectionExceeded) violations.push(`${split}_FALSE_REJECTION`);
+  if (report.denyRateExceeded) violations.push(`${split}_DENY_RATE`);
+  return violations;
+}
+
+type TopCandidate = {
+  config: PolicyConfig;
+  train: FastMetrics;
+  validationFast: FastMetrics;
+  hash: string;
+  trainReduction: number;
+  validationReduction: number;
+  trainTargetReduction: number;
+  validationTargetReduction: number;
+  trainReviewRateRelative: number;
+  validationReviewRateRelative: number;
+  trainBadRelative: number;
+  validationBadRelative: number;
+  trainFalseDelta: number;
+  validationFalseDelta: number;
+  trainDenyDelta: number;
+  validationDenyDelta: number;
+  violations: string[];
+  feasible: boolean;
+};
 
 export function runOptimizer(input: OptimizerInput): OptimizerResult {
   const startedAt = Date.now();
@@ -210,8 +483,13 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
     .filter((knob): knob is Knob => Boolean(knob));
   if (selectedKnobs.length === 0) throw new Error("NO_KNOBS_SELECTED");
 
-  const baselineTrainFast = measureFast(input.baseline, train);
-  const baselineValidationFast = measureFast(input.baseline, validation);
+  const minReduction = minTargetReduction(input);
+  const targetOf = (metrics: OutcomeMetrics) =>
+    targetValue(metrics, input.target, input.badApprovalMeasure);
+
+  const baselineTrainFast = fastMetrics(input.baseline, train);
+  const baselineValidationFast = fastMetrics(input.baseline, validation);
+  const baselineTrainTarget = targetOf(baselineTrainFast);
 
   const seen = new Set<string>([hashConfig(input.baseline)]);
   const candidates: { config: PolicyConfig; train: FastMetrics; hash: string }[] = [
@@ -220,7 +498,7 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
   const history: OptimizerResult["history"] = [];
 
   let currentConfig = input.baseline;
-  let currentTrain = baselineTrainFast;
+  let currentTarget = baselineTrainTarget;
   let evalCount = 0;
   let elapsedMs = 0;
   let exhausted = false;
@@ -229,14 +507,10 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
     if (knob.kind === "number" && knob.step) steps.set(knob.id, knob.step);
   }
 
-  const guard = (metrics: FastMetrics) =>
-    metrics.badApprovalRate <= baselineTrainFast.badApprovalRate * (1 + input.maxBadApprovalRelative) + 1e-9 &&
-    metrics.falseRejectionRate <=
-      baselineTrainFast.falseRejectionRate + input.maxFalseRejectionDelta + 1e-9 &&
-    metrics.denyRate <= baselineTrainFast.denyRate + input.maxDenyRateDelta + 1e-9;
+  const guard = (metrics: FastMetrics) => !guardReport(metrics, baselineTrainFast, input).violated;
 
   while (evalCount < input.maxEvaluations && elapsedMs < input.maxWallClockMs) {
-    let best: { config: PolicyConfig; train: FastMetrics; hash: string } | null = null;
+    let best: { config: PolicyConfig; train: FastMetrics; hash: string; target: number } | null = null;
 
     for (const knob of selectedKnobs) {
       const currentValue = getKnobValue(currentConfig, knob.id);
@@ -258,12 +532,14 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
         const hash = hashConfig(config);
         if (seen.has(hash)) continue;
         seen.add(hash);
-        const metrics = measureFast(config, train);
+        const metrics = fastMetrics(config, train);
         evalCount += 1;
         candidates.push({ config, train: metrics, hash });
-        if (guard(metrics) && metrics.reviewRate < currentTrain.reviewRate) {
-          if (!best || metrics.reviewRate < best.train.reviewRate) {
-            best = { config, train: metrics, hash };
+        // Strict improvement in the selected target that passes every cap.
+        const candidateTarget = targetOf(metrics);
+        if (guard(metrics) && candidateTarget < currentTarget) {
+          if (!best || candidateTarget < best.target) {
+            best = { config, train: metrics, hash, target: candidateTarget };
           }
         }
         if (evalCount >= input.maxEvaluations || Date.now() - startedAt >= input.maxWallClockMs) {
@@ -275,9 +551,10 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
     }
 
     if (best) {
+      const accepted = best;
       const knob = selectedKnobs.find((item) => {
         const before = getKnobValue(currentConfig, item.id);
-        const after = getKnobValue(best!.config, item.id);
+        const after = getKnobValue(accepted.config, item.id);
         return before !== after;
       });
       if (knob) {
@@ -286,13 +563,13 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
           knobId: knob.id,
           knobLabel: knob.label,
           before: getKnobValue(currentConfig, knob.id),
-          after: getKnobValue(best.config, knob.id),
-          reviewRate: best.train.reviewRate,
-          badApprovalRate: best.train.badApprovalRate,
+          after: getKnobValue(accepted.config, knob.id),
+          reviewRate: accepted.train.reviewRate,
+          badApprovalRate: accepted.train.badApprovalRate,
         });
       }
-      currentConfig = best.config;
-      currentTrain = best.train;
+      currentConfig = accepted.config;
+      currentTarget = accepted.target;
     } else {
       let changed = false;
       for (const knob of selectedKnobs) {
@@ -316,67 +593,66 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
 
   const feasibleCandidates = candidates
     .filter((candidate) => guard(candidate.train))
-    .sort((a, b) => a.train.reviewRate - b.train.reviewRate)
+    .sort((a, b) => targetOf(a.train) - targetOf(b.train))
     .slice(0, 10);
 
-  const top = (feasibleCandidates.length > 0 ? feasibleCandidates : candidates).map((candidate) => {
-    const validationFast = measureFast(candidate.config, validation);
-    const trainReduction = relativeReduction(candidate.train.reviewRate, baselineTrainFast.reviewRate);
-    const validationReduction = relativeReduction(
-      validationFast.reviewRate,
-      baselineValidationFast.reviewRate,
-    );
-    const trainBadRelative = relativeIncrease(
-      candidate.train.badApprovalRate,
-      baselineTrainFast.badApprovalRate,
-    );
-    const validationBadRelative = relativeIncrease(
-      validationFast.badApprovalRate,
-      baselineValidationFast.badApprovalRate,
-    );
-    const trainFalseDelta = candidate.train.falseRejectionRate - baselineTrainFast.falseRejectionRate;
-    const validationFalseDelta =
-      validationFast.falseRejectionRate - baselineValidationFast.falseRejectionRate;
-    const trainDenyDelta = candidate.train.denyRate - baselineTrainFast.denyRate;
-    const validationDenyDelta = validationFast.denyRate - baselineValidationFast.denyRate;
-    const violations: string[] = [];
-    if (trainReduction < input.minReviewReduction) violations.push("TRAIN_REVIEW_REDUCTION");
-    if (validationReduction < input.minReviewReduction) violations.push("VALIDATION_REVIEW_REDUCTION");
-    if (trainBadRelative > input.maxBadApprovalRelative) violations.push("TRAIN_BAD_APPROVAL");
-    if (validationBadRelative > input.maxBadApprovalRelative) violations.push("VALIDATION_BAD_APPROVAL");
-    if (trainFalseDelta > input.maxFalseRejectionDelta) violations.push("TRAIN_FALSE_REJECTION");
-    if (validationFalseDelta > input.maxFalseRejectionDelta) violations.push("VALIDATION_FALSE_REJECTION");
-    if (trainDenyDelta > input.maxDenyRateDelta) violations.push("TRAIN_DENY_RATE");
-    if (validationDenyDelta > input.maxDenyRateDelta) violations.push("VALIDATION_DENY_RATE");
-    return {
-      ...candidate,
-      validationFast,
-      trainReduction,
-      validationReduction,
-      trainBadRelative,
-      validationBadRelative,
-      trainFalseDelta,
-      validationFalseDelta,
-      trainDenyDelta,
-      validationDenyDelta,
-      violations,
-      feasible: violations.length === 0,
-    };
-  });
+  const top: TopCandidate[] = (feasibleCandidates.length > 0 ? feasibleCandidates : candidates).map(
+    (candidate) => {
+      const validationFast = fastMetrics(candidate.config, validation);
+      const trainReport = guardReport(candidate.train, baselineTrainFast, input);
+      const validationReport = guardReport(validationFast, baselineValidationFast, input);
+      const trainReduction = relativeReduction(candidate.train.reviewRate, baselineTrainFast.reviewRate);
+      const validationReduction = relativeReduction(
+        validationFast.reviewRate,
+        baselineValidationFast.reviewRate,
+      );
+      const trainTargetReduction = relativeReduction(targetOf(candidate.train), baselineTrainTarget);
+      const validationTargetReduction = relativeReduction(
+        targetOf(validationFast),
+        targetOf(baselineValidationFast),
+      );
+      const violations = [
+        ...splitViolations(trainReport, trainTargetReduction, minReduction, input, "TRAIN"),
+        ...splitViolations(validationReport, validationTargetReduction, minReduction, input, "VALIDATION"),
+      ];
+      return {
+        ...candidate,
+        validationFast,
+        trainReduction,
+        validationReduction,
+        trainTargetReduction,
+        validationTargetReduction,
+        trainReviewRateRelative: trainReport.reviewRateRelative,
+        validationReviewRateRelative: validationReport.reviewRateRelative,
+        trainBadRelative: trainReport.badApprovalRelative,
+        validationBadRelative: validationReport.badApprovalRelative,
+        trainFalseDelta: trainReport.falseRejectionDelta,
+        validationFalseDelta: validationReport.falseRejectionDelta,
+        trainDenyDelta: trainReport.denyRateDelta,
+        validationDenyDelta: validationReport.denyRateDelta,
+        violations,
+        feasible: violations.length === 0,
+      };
+    },
+  );
 
   top.sort((a, b) => {
     if (a.feasible !== b.feasible) return a.feasible ? -1 : 1;
-    if (a.feasible) return a.validationFast.reviewRate - b.validationFast.reviewRate;
-    return a.train.reviewRate - b.train.reviewRate;
+    if (a.feasible) return targetOf(a.validationFast) - targetOf(b.validationFast);
+    return targetOf(a.train) - targetOf(b.train);
   });
 
-  const chosen = top[0] ?? {
+  const chosen: TopCandidate = top[0] ?? {
     config: input.baseline,
     train: baselineTrainFast,
     validationFast: baselineValidationFast,
     hash: hashConfig(input.baseline),
     trainReduction: 0,
     validationReduction: 0,
+    trainTargetReduction: 0,
+    validationTargetReduction: 0,
+    trainReviewRateRelative: 0,
+    validationReviewRateRelative: 0,
     trainBadRelative: 0,
     validationBadRelative: 0,
     trainFalseDelta: 0,
@@ -427,37 +703,49 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
     candidateValidation.reviewRate,
     baselineValidation.reviewRate,
   );
-  const trainBadApprovalRelative = relativeIncrease(
-    candidateTrain.badApprovalRate,
-    baselineTrain.badApprovalRate,
+  const trainTargetReduction = relativeReduction(
+    targetOf(candidateTrain),
+    targetOf(baselineTrain),
   );
-  const validationBadApprovalRelative = relativeIncrease(
-    candidateValidation.badApprovalRate,
-    baselineValidation.badApprovalRate,
+  const validationTargetReduction = relativeReduction(
+    targetOf(candidateValidation),
+    targetOf(baselineValidation),
   );
-  const trainFalseRejectionDelta = candidateTrain.falseRejectionRate - baselineTrain.falseRejectionRate;
-  const validationFalseRejectionDelta =
-    candidateValidation.falseRejectionRate - baselineValidation.falseRejectionRate;
-  const trainDenyRateDelta = candidateTrain.denyRate - baselineTrain.denyRate;
-  const validationDenyRateDelta = candidateValidation.denyRate - baselineValidation.denyRate;
-  const violations: string[] = [];
-  if (trainReviewReduction < input.minReviewReduction) violations.push("TRAIN_REVIEW_REDUCTION");
-  if (validationReviewReduction < input.minReviewReduction) violations.push("VALIDATION_REVIEW_REDUCTION");
-  if (trainBadApprovalRelative > input.maxBadApprovalRelative) violations.push("TRAIN_BAD_APPROVAL");
-  if (validationBadApprovalRelative > input.maxBadApprovalRelative)
-    violations.push("VALIDATION_BAD_APPROVAL");
-  if (trainFalseRejectionDelta > input.maxFalseRejectionDelta) violations.push("TRAIN_FALSE_REJECTION");
-  if (validationFalseRejectionDelta > input.maxFalseRejectionDelta)
-    violations.push("VALIDATION_FALSE_REJECTION");
-  if (trainDenyRateDelta > input.maxDenyRateDelta) violations.push("TRAIN_DENY_RATE");
-  if (validationDenyRateDelta > input.maxDenyRateDelta) violations.push("VALIDATION_DENY_RATE");
+  const trainReport = guardReport(candidateTrain, baselineTrain, input);
+  const validationReport = guardReport(candidateValidation, baselineValidation, input);
+  const violations = [
+    ...splitViolations(trainReport, trainTargetReduction, minReduction, input, "TRAIN"),
+    ...splitViolations(validationReport, validationTargetReduction, minReduction, input, "VALIDATION"),
+  ];
 
   const warnings: string[] = [];
   if (violations.length > 0) warnings.push("NO_FEASIBLE_CANDIDATE");
   if (exhausted) warnings.push("BUDGET_EXHAUSTED");
-  if (chosen.trainReduction < input.minReviewReduction) warnings.push("INSUFFICIENT_REVIEW_REDUCTION");
+  if (input.target === "review_rate") {
+    if (trainReviewReduction < input.minReviewReduction) warnings.push("INSUFFICIENT_REVIEW_REDUCTION");
+  } else if (trainTargetReduction < minReduction) {
+    warnings.push("INSUFFICIENT_TARGET_REDUCTION");
+  }
   if (totalFlips === 0) warnings.push("NO_FLIPS");
   if (chosen.hash === hashConfig(input.baseline)) warnings.push("BASELINE_RETURNED");
+
+  const targetMetrics: OptimizerResult["targetMetrics"] = {
+    train: {
+      baseline: targetOf(baselineTrain),
+      candidate: targetOf(candidateTrain),
+      reduction: trainTargetReduction,
+    },
+    validation: {
+      baseline: targetOf(baselineValidation),
+      candidate: targetOf(candidateValidation),
+      reduction: validationTargetReduction,
+    },
+    all: {
+      baseline: targetOf(baselineAll),
+      candidate: targetOf(candidateAll),
+      reduction: relativeReduction(targetOf(candidateAll), targetOf(baselineAll)),
+    },
+  };
 
   return {
     baseline: {
@@ -475,18 +763,30 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
     },
     score: {
       baseline: 100,
-      candidate: baselineAll.reviewRate === 0 ? 100 : (candidateAll.reviewRate / baselineAll.reviewRate) * 100,
+      candidate: optimizerScore(
+        input.target,
+        targetMetrics.all.baseline,
+        targetMetrics.all.candidate,
+      ),
     },
+    target: input.target,
+    badApprovalMeasure: input.badApprovalMeasure,
+    targetMetrics,
     feasibility: {
       feasible: violations.length === 0,
+      minTargetReduction: minReduction,
       trainReviewReduction,
       validationReviewReduction,
-      trainBadApprovalRelative,
-      validationBadApprovalRelative,
-      trainFalseRejectionDelta,
-      validationFalseRejectionDelta,
-      trainDenyRateDelta,
-      validationDenyRateDelta,
+      trainTargetReduction,
+      validationTargetReduction,
+      trainReviewRateRelative: trainReport.reviewRateRelative,
+      validationReviewRateRelative: validationReport.reviewRateRelative,
+      trainBadApprovalRelative: trainReport.badApprovalRelative,
+      validationBadApprovalRelative: validationReport.badApprovalRelative,
+      trainFalseRejectionDelta: trainReport.falseRejectionDelta,
+      validationFalseRejectionDelta: validationReport.falseRejectionDelta,
+      trainDenyRateDelta: trainReport.denyRateDelta,
+      validationDenyRateDelta: validationReport.denyRateDelta,
       violations,
     },
     policyDiffs: diffPolicy(input.baseline, chosen.config),
@@ -509,6 +809,8 @@ export function runOptimizer(input: OptimizerInput): OptimizerResult {
     selectedKnobIds: selectedKnobs.map((knob) => knob.id),
     targetReviewReduction: input.targetReviewReduction,
     minReviewReduction: input.minReviewReduction,
+    minObjectiveReduction: input.minObjectiveReduction,
+    maxReviewRateRelative: input.maxReviewRateRelative,
     maxBadApprovalRelative: input.maxBadApprovalRelative,
     maxFalseRejectionDelta: input.maxFalseRejectionDelta,
     maxDenyRateDelta: input.maxDenyRateDelta,

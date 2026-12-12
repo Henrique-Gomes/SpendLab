@@ -721,6 +721,23 @@ describe("POST /api/optimize", () => {
     expect(body.budget.maxEvaluations).toBe(300);
     expect(body.budget.maxWallClockMs).toBe(20_000);
     expect(body.algorithmVersion).toBe("coordinate-hill-climb@2");
+    // The documented defaults: manual approvals, the rate measure, and the caps.
+    expect(body).toMatchObject({
+      target: "review_rate",
+      badApprovalMeasure: "rate",
+      targetReviewReduction: 0.3,
+      minReviewReduction: 0.2,
+      minObjectiveReduction: 0.1,
+      maxReviewRateRelative: 0.05,
+      maxBadApprovalRelative: 0.05,
+      maxFalseRejectionDelta: 0.01,
+      maxDenyRateDelta: 0.01,
+      seed: 1337,
+    });
+    expect(body.targetMetrics.train.baseline).toBe(body.baseline.train.reviewRate);
+    expect(body.targetMetrics.train.candidate).toBe(body.candidate.train.reviewRate);
+    expect(body.targetMetrics.all.baseline).toBe(body.baseline.all.reviewRate);
+    expect(body.feasibility.minTargetReduction).toBe(0.2);
     expect(body.selectedKnobIds).toEqual([
       "rules.afterHours",
       "rules.weekend",
@@ -770,6 +787,56 @@ describe("POST /api/optimize", () => {
       seed: 42,
     });
     expect(body.budget).toMatchObject({ maxEvaluations: 50, maxWallClockMs: 5_000 });
+  });
+
+  it("accepts a non-review target, the amount measure, and the caps", async () => {
+    const rows = optimizerRows();
+    const response = await buildApp({
+      analytics: makeAnalytics({ rows }),
+    }).inject({
+      method: "POST",
+      url: OPTIMIZE_PATH,
+      payload: {
+        baselineVersionId: "pv_baseline",
+        target: "bad_approvals",
+        badApprovalMeasure: "amount",
+        minObjectiveReduction: 0.05,
+        maxReviewRateRelative: 0.02,
+        maxBadApprovalRelative: 0.03,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as OptimizationBody;
+    expect(body).toMatchObject({
+      target: "bad_approvals",
+      badApprovalMeasure: "amount",
+      minObjectiveReduction: 0.05,
+      maxReviewRateRelative: 0.02,
+      maxBadApprovalRelative: 0.03,
+      minReviewReduction: 0.2,
+    });
+    expect(body.feasibility.minTargetReduction).toBe(0.05);
+    expect(body.targetMetrics.train.baseline).toBe(body.baseline.train.badApprovalAmountCents);
+    expect(body.targetMetrics.train.candidate).toBe(body.candidate.train.badApprovalAmountCents);
+  });
+
+  it("returns 400 INVALID_PAYLOAD for an unknown target or measure", async () => {
+    const unknownTarget = await buildApp().inject({
+      method: "POST",
+      url: OPTIMIZE_PATH,
+      payload: { baselineVersionId: "pv_baseline", target: "risk_catch" },
+    });
+    expect(unknownTarget.statusCode).toBe(400);
+    expect((unknownTarget.json() as ErrorEnvelope).error.code).toBe("INVALID_PAYLOAD");
+
+    const unknownMeasure = await buildApp().inject({
+      method: "POST",
+      url: OPTIMIZE_PATH,
+      payload: { baselineVersionId: "pv_baseline", badApprovalMeasure: "count" },
+    });
+    expect(unknownMeasure.statusCode).toBe(400);
+    expect((unknownMeasure.json() as ErrorEnvelope).error.code).toBe("INVALID_PAYLOAD");
   });
 
   it("returns 400 INVALID_PAYLOAD for an out-of-range budget", async () => {

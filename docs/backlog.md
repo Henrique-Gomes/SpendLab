@@ -72,7 +72,6 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 
 ## Open questions
 
-- Should the optimizer enforce `targetReviewReduction`, or should the target be removed from the request?
 - Should activation require an approval step or RBAC before the sandbox becomes a production workflow?
 - When does the 19 MB response become a product problem rather than a demo detail?
 - Should the approval tables be removed until an approval path exists?

@@ -1077,6 +1077,24 @@ describeWithStores("simopt API against disposable stores", () => {
       expect(round1(first.body.candidate.all.denyRate)).toBe(OPTIMIZER_DENY_RATE);
       expect(first.body.score.baseline).toBe(100);
       expect(Math.round(first.body.score.candidate * 10) / 10).toBe(35.2);
+      // The target contract defaults to manual approvals with the documented caps.
+      expect(first.body).toMatchObject({
+        target: "review_rate",
+        badApprovalMeasure: "rate",
+        maxReviewRateRelative: 0.05,
+        maxBadApprovalRelative: 0.05,
+        maxFalseRejectionDelta: 0.01,
+        maxDenyRateDelta: 0.01,
+        minReviewReduction: 0.2,
+        minObjectiveReduction: 0.1,
+      });
+      expect(first.body.feasibility.minTargetReduction).toBe(0.2);
+      expect(first.body.targetMetrics.all.baseline).toBe(first.body.baseline.all.reviewRate);
+      expect(first.body.targetMetrics.all.candidate).toBe(first.body.candidate.all.reviewRate);
+      expect(first.body.targetMetrics.train.reduction).toBeCloseTo(
+        first.body.feasibility.trainReviewReduction,
+        10,
+      );
       expect(first.body.policyDiffs).toHaveLength(3);
       expect(first.body.selectedKnobIds).toEqual([
         "rules.afterHours",
@@ -1104,6 +1122,39 @@ describeWithStores("simopt API against disposable stores", () => {
       expect(second.body.candidate.all).toEqual(first.body.candidate.all);
       expect(second.body.history).toEqual(first.body.history);
       expect(second.body.policyDiffs).toEqual(first.body.policyDiffs);
+    },
+    OPTIMIZATION_TIMEOUT_MS,
+  );
+
+  it(
+    "optimizes a non-review target on the seeded dataset",
+    async () => {
+      const response = await api<OptimizationBody>("POST", "/api/optimize", {
+        baselineVersionId: BASELINE_VERSION_ID,
+        target: "review_cost",
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.body.target).toBe("review_cost");
+      expect(response.body.badApprovalMeasure).toBe("rate");
+      expect(response.body.feasibility.feasible).toBe(true);
+      expect(response.body.feasibility.violations).toEqual([]);
+      expect(response.body.targetMetrics.all.baseline).toBe(
+        response.body.baseline.all.reviewCostCents,
+      );
+      expect(response.body.targetMetrics.all.candidate).toBe(
+        response.body.candidate.all.reviewCostCents,
+      );
+      // The review-cost target keeps the review minimum out and uses the 10% objective one.
+      expect(response.body.feasibility.minTargetReduction).toBe(0.1);
+      expect(Math.round(response.body.score.candidate * 10) / 10).toBe(
+        Math.round(
+          (response.body.candidate.all.reviewCostCents /
+            response.body.baseline.all.reviewCostCents) *
+            1000,
+        ) / 10,
+      );
+      expect(response.body.policyDiffs).toHaveLength(3);
     },
     OPTIMIZATION_TIMEOUT_MS,
   );

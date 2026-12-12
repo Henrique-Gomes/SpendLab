@@ -133,10 +133,13 @@ Per-store: `db:{generate,migrate}:{ledger,control,analytics}` and `db:seed:ledge
 
 ## Optimizer
 
-- Input: baseline config, selected knobs, target/min review cut, guardrails, seed, budgets.
-- Search: train-only coordinate hill climb, step halving; top candidates validated at the end.
-- Output: candidate config, metrics, policy diffs, flips sample, feasibility, history.
-- Guardrails: bad approvals +5% relative, false rejections +1pp, deny rate +1pp.
+- Input: baseline config, selected knobs, one target, the bad-approval measure, target/min cuts, caps, seed, budgets.
+- Target: `review_rate` (default, manual approvals), `bad_approvals`, `deny_rate`, or `review_cost`; bad approvals measured by `rate` (default) or `amount`.
+- Search: train-only coordinate hill climb, step halving; it accepts a strict improvement in the selected target that passes every cap; top candidates validated at the end.
+- Output: candidate config, metrics, the target, measure, caps, per-split target values and reductions, policy diffs, flips sample, feasibility, history.
+- Caps: manual approvals +5% relative, bad approvals +5% relative on the selected measure, false rejections +1pp, denials +1pp.
+- Minimum target reduction: 20% for review mode (`minReviewReduction`), 10% otherwise (`minObjectiveReduction`); `targetReviewReduction` is displayed only.
+- Review cost is $12 per manual review + $2 per denial, in both the metrics and the cost target.
 - Default knobs: after-hours, weekend, new-merchant toggles (3 changes).
 - No result persistence; accept posts the config to `POST /api/policies/:id/versions`.
 
@@ -145,7 +148,7 @@ Per-store: `db:{generate,migrate}:{ledger,control,analytics}` and `db:seed:ledge
 - 30,010 transactions; 107 employees; 207 merchants; 2025 window.
 - Total spend $4,640,582.00; review rate 57.9%; bad approvals 11.8%; review cost $212,072.
 - Fingerprint `63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`.
-- Default optimizer: 7 evaluations, ~1–2s, 20.4% review, 5.8% bad approvals, 6.1% deny.
+- Default optimizer (manual approvals, three default knobs): 7 evaluations, ~1–2s, 20.4% review, 5.8% bad approvals, 6.1% deny.
 - The seed loads the ledger through the ingest path and publishes one event per transaction. The fingerprint is ledger-side; after a drain, analytics rows must match the reference feature rows.
 
 ## Local notes

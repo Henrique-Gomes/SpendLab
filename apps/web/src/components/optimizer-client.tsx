@@ -6,6 +6,13 @@ import { useRouter } from "next/navigation";
 import { fetchPolicies, postJson } from "@/lib/client";
 import type { PolicyVersionView } from "@/lib/ui-types";
 import type { OptimizerResult } from "@spendlab/optimizer/search";
+import {
+  OPTIMIZER_TARGETS,
+  OPTIMIZER_TARGET_LABELS,
+  targetUnit,
+  type BadApprovalMeasure,
+  type OptimizerTarget,
+} from "@spendlab/optimizer/search";
 import { DEFAULT_KNOB_IDS, KNOBS } from "@spendlab/optimizer/knobs";
 import { classNames, money, number, percent } from "@/lib/format";
 import type { Metrics } from "@spendlab/domain/metrics";
@@ -64,12 +71,26 @@ function metricTableRows(result: OptimizerResult) {
   return [
     { label: "Review rate", baseline: baseline.reviewRate, candidate: candidate.reviewRate, format: (value: number) => percent(value) },
     { label: "Bad approvals", baseline: baseline.badApprovalRate, candidate: candidate.badApprovalRate, format: (value: number) => percent(value) },
+    { label: "Bad approval amount", baseline: baseline.badApprovalAmountCents, candidate: candidate.badApprovalAmountCents, format: (value: number) => money(value) },
     { label: "Allow rate", baseline: baseline.allowRate, candidate: candidate.allowRate, format: (value: number) => percent(value) },
     { label: "Deny rate", baseline: baseline.denyRate, candidate: candidate.denyRate, format: (value: number) => percent(value) },
     { label: "False rejections", baseline: baseline.falseRejectionRate, candidate: candidate.falseRejectionRate, format: (value: number) => percent(value) },
     { label: "Review cost", baseline: baseline.reviewCostCents, candidate: candidate.reviewCostCents, format: (value: number) => money(value) },
     { label: "Spend coverage", baseline: baseline.spendCoverage, candidate: candidate.spendCoverage, format: (value: number) => percent(value) },
   ];
+}
+
+/** The selected target's label, with its measure when it is bad approvals. */
+function targetLabel(result: OptimizerResult): string {
+  const label = OPTIMIZER_TARGET_LABELS[result.target];
+  return result.target === "bad_approvals" ? `${label} (${result.badApprovalMeasure})` : label;
+}
+
+/** The selected target renders as a rate or as money. */
+function targetFormat(result: OptimizerResult): (value: number) => string {
+  return targetUnit(result.target, result.badApprovalMeasure) === "cents"
+    ? (value: number) => money(value)
+    : (value: number) => percent(value);
 }
 
 type OptimizerResultState = "already-optimal" | "feasible" | "best-effort";
@@ -94,6 +115,8 @@ export function OptimizerResultCard({
 }) {
   const state = classifyOptimizerResult(result);
   const alreadyOptimal = state === "already-optimal";
+  const formatTarget = targetFormat(result);
+  const target = targetLabel(result);
 
   const eyebrow = alreadyOptimal ? "Already optimal" : state === "feasible" ? "Feasible candidate" : "Best effort";
   const heading = alreadyOptimal
@@ -117,8 +140,9 @@ export function OptimizerResultCard({
                 {number(result.flipped.total)} decisions flipped
               </p>
               <p className="mt-2 max-w-xl text-xs leading-5 text-slate-600">
-                The search found no change to the selected knobs that improves the review rate without breaking the
-                guardrails, so the current policy is already optimal. There is no candidate to accept as a draft.
+                The search found no change to the selected knobs that improves{" "}
+                {target.toLowerCase()} without breaking the caps, so the current policy is already optimal.
+                There is no candidate to accept as a draft.
               </p>
             </>
           ) : (
@@ -147,24 +171,35 @@ export function OptimizerResultCard({
           </summary>
           <dl className="mt-3 grid gap-2 text-[11px] leading-5 text-slate-600">
             <div className="flex gap-2">
-              <dt className="w-24 shrink-0 font-semibold text-slate-500">Warnings</dt>
+              <dt className="w-28 shrink-0 font-semibold text-slate-500">Target</dt>
+              <dd className="min-w-0">
+                {target} · train {formatTarget(result.targetMetrics.train.baseline)} →{" "}
+                {formatTarget(result.targetMetrics.train.candidate)} · validation{" "}
+                {formatTarget(result.targetMetrics.validation.baseline)} →{" "}
+                {formatTarget(result.targetMetrics.validation.candidate)}
+              </dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-28 shrink-0 font-semibold text-slate-500">Warnings</dt>
               <dd className="min-w-0">{result.warnings.length > 0 ? result.warnings.join(", ") : "None"}</dd>
             </div>
             <div className="flex gap-2">
-              <dt className="w-24 shrink-0 font-semibold text-slate-500">Violations</dt>
+              <dt className="w-28 shrink-0 font-semibold text-slate-500">Violations</dt>
               <dd className="min-w-0 text-rose-700">
                 {result.feasibility.violations.length > 0 ? result.feasibility.violations.join(", ") : "None"}
               </dd>
             </div>
             <div className="flex gap-2">
-              <dt className="w-24 shrink-0 font-semibold text-slate-500">Review cut</dt>
+              <dt className="w-28 shrink-0 font-semibold text-slate-500">Caps</dt>
               <dd className="min-w-0">
-                Train {percent(result.feasibility.trainReviewReduction)} · validation{" "}
-                {percent(result.feasibility.validationReviewReduction)}
+                Manual approvals ≤ +{percent(result.maxReviewRateRelative, 0)} relative · bad approvals ≤ +
+                {percent(result.maxBadApprovalRelative, 0)} relative ({result.badApprovalMeasure}) · false
+                rejections +{percent(result.maxFalseRejectionDelta, 0)}pp · denials +
+                {percent(result.maxDenyRateDelta, 0)}pp
               </dd>
             </div>
             <div className="flex gap-2">
-              <dt className="w-24 shrink-0 font-semibold text-slate-500">Budget</dt>
+              <dt className="w-28 shrink-0 font-semibold text-slate-500">Budget</dt>
               <dd className="min-w-0">
                 {result.budget.evaluations} / {result.budget.maxEvaluations} evaluations ·{" "}
                 {(result.budget.elapsedMs / 1000).toFixed(1)}s of{" "}
@@ -178,13 +213,16 @@ export function OptimizerResultCard({
         <>
           <div className="mt-4 grid gap-2 text-xs text-slate-600 sm:grid-cols-3">
             <span>
-              Train review cut <strong>{percent(result.feasibility.trainReviewReduction)}</strong>
+              {target} cut <strong>{percent(result.feasibility.trainTargetReduction)}</strong> train ·{" "}
+              <strong>{percent(result.feasibility.validationTargetReduction)}</strong> validation
             </span>
             <span>
-              Validation review cut <strong>{percent(result.feasibility.validationReviewReduction)}</strong>
+              {target}: <strong>{formatTarget(result.targetMetrics.train.baseline)}</strong> →{" "}
+              <strong>{formatTarget(result.targetMetrics.train.candidate)}</strong> train
             </span>
             <span>
-              Changes <strong>{result.policyDiffs.length}</strong>
+              Retained review cut <strong>{percent(result.feasibility.trainReviewReduction)}</strong> · changes{" "}
+              <strong>{result.policyDiffs.length}</strong>
             </span>
           </div>
           {result.warnings.length > 0 ? (
@@ -206,8 +244,11 @@ export function OptimizerClient() {
   const [versions, setVersions] = useState<VersionOption[]>([]);
   const [baselineId, setBaselineId] = useState("");
   const [selectedKnobs, setSelectedKnobs] = useState<Set<string>>(() => new Set(DEFAULT_KNOB_IDS));
-  const [target, setTarget] = useState(30);
+  const [target, setTarget] = useState<OptimizerTarget>("review_rate");
+  const [badApprovalMeasure, setBadApprovalMeasure] = useState<BadApprovalMeasure>("rate");
+  const [targetReviewReduction, setTargetReviewReduction] = useState(30);
   const [minimum, setMinimum] = useState(20);
+  const [manualCap, setManualCap] = useState(5);
   const [badApproval, setBadApproval] = useState(5);
   const [falseRejection, setFalseRejection] = useState(1);
   const [denyRate, setDenyRate] = useState(1);
@@ -257,6 +298,12 @@ export function OptimizerClient() {
     });
   };
 
+  /** The review target keeps the 20% review minimum; the other targets use 10%. */
+  const selectTarget = (next: OptimizerTarget) => {
+    setTarget(next);
+    setMinimum(next === "review_rate" ? 20 : 10);
+  };
+
   const run = async () => {
     if (!baselineId) return;
     if (selectedKnobs.size === 0) {
@@ -267,11 +314,17 @@ export function OptimizerClient() {
     setError(null);
     setResult(null);
     try {
+      const reviewMinimum = target === "review_rate" ? minimum / 100 : 0.2;
+      const objectiveMinimum = target === "review_rate" ? 0.1 : minimum / 100;
       const payload = await postJson<OptimizerResult>("/api/optimize", {
         baselineVersionId: baselineId,
         knobIds: [...selectedKnobs],
-        targetReviewReduction: target / 100,
-        minReviewReduction: minimum / 100,
+        target,
+        badApprovalMeasure,
+        targetReviewReduction: targetReviewReduction / 100,
+        minReviewReduction: reviewMinimum,
+        minObjectiveReduction: objectiveMinimum,
+        maxReviewRateRelative: manualCap / 100,
         maxBadApprovalRelative: badApproval / 100,
         maxFalseRejectionDelta: falseRejection / 100,
         maxDenyRateDelta: denyRate / 100,
@@ -314,8 +367,8 @@ export function OptimizerClient() {
     <div>
       <PageHeader
         eyebrow="Optimizer"
-        title="Find a better policy, with guardrails"
-        description="A deterministic coordinate hill climb over the knobs you select. It searches on the training window, validates the finalists, and returns a proposal without changing the active policy."
+        title="Find a better policy, with caps"
+        description="Pick one outcome to minimize — manual approvals, bad approvals, denials, or review cost — and hold the others under caps. A deterministic coordinate hill climb searches the training window, validates the finalists, and returns a proposal without changing the active policy."
         actions={
           <>
             <Link className={buttonSecondaryClass} href="/simulator">
@@ -377,24 +430,72 @@ export function OptimizerClient() {
 
           <div className="mt-6 grid grid-cols-2 gap-3">
             <label className="block">
+              <span className={labelClass}>Optimize for</span>
+              <select
+                className={`${inputClass} mt-1`}
+                value={target}
+                onChange={(event) => selectTarget(event.target.value as OptimizerTarget)}
+              >
+                {OPTIMIZER_TARGETS.map((value) => (
+                  <option key={value} value={value}>
+                    {OPTIMIZER_TARGET_LABELS[value]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block">
+              <span className={labelClass}>Bad approvals as</span>
+              <select
+                className={`${inputClass} mt-1`}
+                value={badApprovalMeasure}
+                onChange={(event) => setBadApprovalMeasure(event.target.value as BadApprovalMeasure)}
+              >
+                <option value="rate">Rate</option>
+                <option value="amount">Amount</option>
+              </select>
+            </label>
+            <label className="block">
               <span className={labelClass}>Target review cut</span>
               <div className="relative mt-1">
-                <input className={inputClass} type="number" min={1} max={90} value={target} onChange={(event) => setTarget(Number(event.target.value))} />
+                <input className={inputClass} type="number" min={1} max={90} value={targetReviewReduction} onChange={(event) => setTargetReviewReduction(Number(event.target.value))} />
                 <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">%</span>
               </div>
             </label>
             <label className="block">
-              <span className={labelClass}>Minimum cut</span>
+              <span className={labelClass}>
+                {target === "review_rate" ? "Minimum review cut" : "Minimum target cut"}
+              </span>
               <div className="relative mt-1">
                 <input className={inputClass} type="number" min={1} max={90} value={minimum} onChange={(event) => setMinimum(Number(event.target.value))} />
                 <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">%</span>
               </div>
             </label>
             <label className="block">
-              <span className={labelClass}>Bad approval creep</span>
+              <span className={labelClass}>Manual approvals cap</span>
+              <div className="relative mt-1">
+                <input className={inputClass} type="number" min={0} max={100} value={manualCap} onChange={(event) => setManualCap(Number(event.target.value))} />
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">%</span>
+              </div>
+            </label>
+            <label className="block">
+              <span className={labelClass}>Bad approvals cap</span>
               <div className="relative mt-1">
                 <input className={inputClass} type="number" min={0} max={100} value={badApproval} onChange={(event) => setBadApproval(Number(event.target.value))} />
                 <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">%</span>
+              </div>
+            </label>
+            <label className="block">
+              <span className={labelClass}>False rejection cap</span>
+              <div className="relative mt-1">
+                <input className={inputClass} type="number" min={0} max={10} value={falseRejection} onChange={(event) => setFalseRejection(Number(event.target.value))} />
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">pp</span>
+              </div>
+            </label>
+            <label className="block">
+              <span className={labelClass}>Deny rate cap</span>
+              <div className="relative mt-1">
+                <input className={inputClass} type="number" min={0} max={10} value={denyRate} onChange={(event) => setDenyRate(Number(event.target.value))} />
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">pp</span>
               </div>
             </label>
             <label className="block">
@@ -403,25 +504,13 @@ export function OptimizerClient() {
             </label>
           </div>
           <p className="mt-3 text-[11px] leading-5 text-slate-400">
-            Guardrails: false rejections +{falseRejection}pp and denials +{denyRate}pp. The search never sees the validation
-            window.
+            Caps are relative to the baseline: manual approvals +{manualCap}%, bad approvals ({badApprovalMeasure}) +
+            {badApproval}%, false rejections +{falseRejection}pp, denials +{denyRate}pp. The target review cut is a
+            displayed goal; the minimum decides feasibility. The search never sees the validation window.
           </p>
-          <div className="mt-3 grid grid-cols-2 gap-3">
-            <label className="block">
-              <span className={labelClass}>False rejection guard</span>
-              <div className="relative mt-1">
-                <input className={inputClass} type="number" min={0} max={10} value={falseRejection} onChange={(event) => setFalseRejection(Number(event.target.value))} />
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">pp</span>
-              </div>
-            </label>
-            <label className="block">
-              <span className={labelClass}>Deny guard</span>
-              <div className="relative mt-1">
-                <input className={inputClass} type="number" min={0} max={10} value={denyRate} onChange={(event) => setDenyRate(Number(event.target.value))} />
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">pp</span>
-              </div>
-            </label>
-          </div>
+          <p className="mt-1 text-[11px] leading-5 text-slate-400">
+            Review cost assumes $12 per manual review and $2 per automatic denial.
+          </p>
           <button className={`${buttonPrimaryClass} mt-4 w-full`} onClick={run} disabled={running || !baselineId} type="button">
             {running ? "Searching…" : "Run optimizer"}
           </button>

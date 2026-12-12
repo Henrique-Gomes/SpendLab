@@ -124,13 +124,13 @@ npm run clickhouse:bootstrap   # safe to run any number of times
 1. Dashboard: baseline review rate, bad approvals, review cost, dataset and pipeline state.
 2. Simulator: run the active policy over the analytics feature rows; open any decision to see its checks.
 3. Single-transaction builder (`/simulator/one`): fill every policy input, derive the time fields from the occurrence timestamp, and evaluate one hypothetical transaction. The action, reason, matched and suppressed hits, and every check appear in place; nothing is stored and a reload discards the result.
-4. Optimizer: select knobs, run the guarded search, inspect the diff and flips.
+4. Optimizer: select knobs, pick the target and the bad-approval measure, set the caps, run the search, inspect the target cut, the diff, and the flips.
 5. Accept the candidate as a draft from the optimizer.
 6. Re-run the simulator with the draft against v1.
 7. Activate the draft; the dashboard and simulator default to it.
 8. Reset: counts, analytics rows, the fingerprint, and the active `pv_baseline` policy return to the seeded baseline after a drain.
 
-Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run reaches 20.4% review with lower bad approvals and an unchanged deny rate.
+Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run — target manual approvals, measure rate — reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
 ## Labels and the risk score
 
@@ -220,10 +220,28 @@ Label fields in responses:
 
 ## Optimizer contract
 
-- Deterministic coordinate hill climb over selected knobs.
+- One selectable target per run: manual approvals (`review_rate`, default), bad approvals
+  (`bad_approvals`), denials (`deny_rate`), or review cost (`review_cost`). Bad approvals are
+  measured as a rate (default) or an amount, chosen per run; the target and the cap use the
+  same measure.
+- Deterministic coordinate hill climb over selected knobs: it accepts only a strict
+  improvement in the selected target that passes every cap, halves numeric steps when no
+  neighbor improves, and uses no random numbers.
 - Train/validation time split; validation never guides the search.
-- Guardrails: bad approvals ≤ +5% relative, false rejections +1pp, deny rate +1pp.
-- Returns candidate config, train/validation/full metrics, diffs, flips, feasibility and budget.
+- Caps, all relative to the split's baseline: manual approvals at most +5%
+  (`maxReviewRateRelative`), bad approvals on the selected measure at most +5%
+  (`maxBadApprovalRelative`), false rejections at most +1pp (`maxFalseRejectionDelta`), and
+  denials at most +1pp (`maxDenyRateDelta`).
+- Minimum target reduction: 20% for manual approvals (`minReviewReduction`), 10% for the
+  other targets (`minObjectiveReduction`), on train and validation. `targetReviewReduction`
+  (30% by default) is a displayed goal only — it never decides feasibility.
+- Review cost is `1200 × reviews + 200 × denials` cents, i.e. **$12 per manual review and $2
+  per automatic denial**; the review-cost target and the reported metrics use the same
+  assumption.
+- Returns candidate config, train/validation/full metrics, the target, measure, caps, the
+  per-split target values and reductions, diffs, flips, feasibility and budget. The score is
+  normalized to the baseline target (baseline 100, lower is better); review mode keeps the
+  review-rate score it has always reported.
 - Accepting creates exactly one draft; activation is a separate explicit step; no `Run` record.
 - Hard wall-clock budget; no retries, no background job.
 

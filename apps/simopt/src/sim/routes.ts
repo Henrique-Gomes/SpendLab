@@ -54,7 +54,13 @@ import type { LedgerClient } from "../ledger/client.js";
 import { pipelineState } from "../pipeline/state.js";
 import type { PolicyService } from "../policies/service.js";
 import { DEFAULT_KNOB_IDS } from "@spendlab/optimizer/knobs";
-import { runOptimizer, type OptimizerResult } from "@spendlab/optimizer/search";
+import {
+  BAD_APPROVAL_MEASURES,
+  OPTIMIZER_DEFAULTS,
+  OPTIMIZER_TARGETS,
+  runOptimizer,
+  type OptimizerResult,
+} from "@spendlab/optimizer/search";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
 import {
   evaluateHypothetical,
@@ -120,14 +126,40 @@ const optimizeSchema = z.object({
   baselineVersionId: z.string().min(1),
   labelAsOf: z.string().optional().nullable(),
   knobIds: z.array(z.string()).min(1).max(20).optional(),
-  targetReviewReduction: z.number().min(0).max(0.9).default(0.3),
-  minReviewReduction: z.number().min(0).max(0.9).default(0.2),
-  maxBadApprovalRelative: z.number().min(0).max(1).default(0.05),
-  maxFalseRejectionDelta: z.number().min(0).max(0.1).default(0.01),
-  maxDenyRateDelta: z.number().min(0).max(0.1).default(0.01),
-  seed: z.number().int().default(1337),
-  maxEvaluations: z.number().int().min(10).max(600).default(300),
-  maxWallClockMs: z.number().int().min(1000).max(30000).default(20000),
+  /** The one objective; manual approvals is the documented default. */
+  target: z.enum(OPTIMIZER_TARGETS).default(OPTIMIZER_DEFAULTS.target),
+  /** How the bad-approval target and cap are measured. */
+  badApprovalMeasure: z.enum(BAD_APPROVAL_MEASURES).default(OPTIMIZER_DEFAULTS.badApprovalMeasure),
+  targetReviewReduction: z
+    .number()
+    .min(0)
+    .max(0.9)
+    .default(OPTIMIZER_DEFAULTS.targetReviewReduction),
+  minReviewReduction: z.number().min(0).max(0.9).default(OPTIMIZER_DEFAULTS.minReviewReduction),
+  minObjectiveReduction: z
+    .number()
+    .min(0)
+    .max(0.9)
+    .default(OPTIMIZER_DEFAULTS.minObjectiveReduction),
+  maxReviewRateRelative: z
+    .number()
+    .min(0)
+    .max(1)
+    .default(OPTIMIZER_DEFAULTS.maxReviewRateRelative),
+  maxBadApprovalRelative: z
+    .number()
+    .min(0)
+    .max(1)
+    .default(OPTIMIZER_DEFAULTS.maxBadApprovalRelative),
+  maxFalseRejectionDelta: z
+    .number()
+    .min(0)
+    .max(0.1)
+    .default(OPTIMIZER_DEFAULTS.maxFalseRejectionDelta),
+  maxDenyRateDelta: z.number().min(0).max(0.1).default(OPTIMIZER_DEFAULTS.maxDenyRateDelta),
+  seed: z.number().int().default(OPTIMIZER_DEFAULTS.seed),
+  maxEvaluations: z.number().int().min(10).max(600).default(OPTIMIZER_DEFAULTS.maxEvaluations),
+  maxWallClockMs: z.number().int().min(1000).max(30000).default(OPTIMIZER_DEFAULTS.maxWallClockMs),
 });
 
 /** The pre-split date parser: empty is undefined, unparsable is `INVALID_DATE`. */
@@ -299,8 +331,12 @@ export function registerSimRoutes(app: FastifyInstance, deps: SimRouteDeps): voi
         baseline,
         rows: rows.map((row) => toScoredRow(row, labels.get(row.transactionId))),
         selectedKnobIds: parsed.data.knobIds ?? DEFAULT_KNOB_IDS,
+        target: parsed.data.target,
+        badApprovalMeasure: parsed.data.badApprovalMeasure,
         targetReviewReduction: parsed.data.targetReviewReduction,
         minReviewReduction: parsed.data.minReviewReduction,
+        minObjectiveReduction: parsed.data.minObjectiveReduction,
+        maxReviewRateRelative: parsed.data.maxReviewRateRelative,
         maxBadApprovalRelative: parsed.data.maxBadApprovalRelative,
         maxFalseRejectionDelta: parsed.data.maxFalseRejectionDelta,
         maxDenyRateDelta: parsed.data.maxDenyRateDelta,

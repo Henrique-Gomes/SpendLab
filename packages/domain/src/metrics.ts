@@ -42,6 +42,14 @@ export type Metrics = {
 
 const rate = (part: number, total: number) => (total === 0 ? 0 : part / total);
 
+/**
+ * The review-cost assumption: a manual review costs $12 and an automatic denial
+ * $2. The optimizer's fast path reads the same constants, so a review-cost
+ * target and the reported metrics can never drift apart.
+ */
+export const REVIEW_COST_CENTS = 1_200;
+export const DENY_COST_CENTS = 200;
+
 const isBad = (row: ScoredRow) => row.riskOutcome === "bad";
 const isClean = (row: ScoredRow) => row.riskOutcome === "clean";
 const isLabeled = (row: ScoredRow) => isBad(row) || isClean(row);
@@ -130,7 +138,7 @@ export function computeMetrics(results: ScoredDecision[]): Metrics {
     badApprovals,
     badApprovalRate: rate(badApprovals, labeledAllows),
     badApprovalAmountCents,
-    reviewCostCents: review * 1_200 + deny * 200,
+    reviewCostCents: review * REVIEW_COST_CENTS + deny * DENY_COST_CENTS,
     falseRejections,
     falseRejectionRate: rate(falseRejections, labeled),
     unnecessaryReviews,
