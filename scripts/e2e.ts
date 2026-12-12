@@ -18,6 +18,8 @@
  *
  *   GET    /api/health                          health via the proxy (simopt)
  *   GET    /ledger/health                       health via the proxy (ledger)
+ *   GET    /ledger/master-data                  seeded master data for the manual builder
+ *   POST   /ledger/transactions                 one manual transaction; consumed into a feature row
  *   POST   /api/data/reset                      orchestrated reset; drains synchronously
  *   GET    /api/policies                        seeded baseline policy
  *   POST   /api/simulate                        30k baseline replay
@@ -74,6 +76,9 @@ const RESET_TIMEOUT_MS = Number(process.env.RESET_TIMEOUT_MS ?? 300_000);
 
 /** The documented seed size and dataset identity. */
 const SEEDED_TRANSACTIONS = 30_010;
+const SEEDED_EMPLOYEES = 107;
+const SEEDED_MERCHANTS = 207;
+const SEEDED_DEPARTMENTS = 8;
 const REFERENCE_FINGERPRINT = "63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb";
 
 /** The seeded baseline policy identity (`npm run db:seed:simopt`). */
@@ -273,19 +278,69 @@ interface MetricsBody {
 
 interface SimulationBody {
   metrics: MetricsBody;
-  decisions: unknown[];
+  decisions: { transactionId: string; action: string }[];
   dataset: { rows: number; lag: number | null; ingest: { processedEventCount: number } };
 }
 
 interface SummaryBody {
   dataset: { fingerprint: string; rowCount: number } | null;
+  labels: {
+    labelAsOf: string;
+    labeledRows: number;
+    unknownRows: number;
+    coverage: number;
+  } | null;
   policy: {
     id: string;
     name: string;
     activeVersion: { id: string; name: string; description: string | null } | null;
   } | null;
+  transactions: { count: number; amountCents: number; lastAt: string | null };
   featureRows: number;
+  ledger: { status: string; transactions: number | null };
   lag: number | null;
+}
+
+interface MasterDataRow {
+  id: string;
+  name: string;
+}
+
+interface MasterDataBody {
+  departments: MasterDataRow[];
+  employees: {
+    id: string;
+    name: string;
+    departmentId: string;
+    departmentName: string;
+    seniority: string;
+    country: string;
+  }[];
+  merchants: {
+    id: string;
+    name: string;
+    category: string;
+    country: string;
+    approvedVendor: boolean;
+  }[];
+}
+
+interface IngestAcceptedBody {
+  accepted: number;
+  rejected: number;
+}
+
+interface StoredEvaluationBody {
+  row: {
+    transactionId: string;
+    riskOutcome: string;
+    riskType: string;
+    outcomeSource: string;
+    labelMaturedAt: string;
+    riskScore: number;
+  };
+  decision: { action: string };
+  policyVersion: { id: string; version: number; status: string };
 }
 
 interface OptimizationBody {
@@ -378,6 +433,33 @@ async function reset(label: string): Promise<ResetBody> {
   assert.equal(body.lag, 0, "the reset reported non-zero lag");
   assert.equal(body.cleared.baselineRestored, true, "the reset did not restore the seeded baseline");
   return body;
+}
+
+/**
+ * Wait for the consumer to apply the queued manual event.
+ *
+ * `POST /ledger/transactions` answers once the ledger has committed and published.
+ * The consumer applies the event in its own process, so between those two moments
+ * the data summary reports a ledger count one higher than the feature-row count:
+ * that difference *is* the accepted-but-not-yet-consumed state. The step polls the
+ * summary (bounded) instead of assuming a synchronous drain; the product exposes
+ * no polling contract and the builder does not wait, but a test may.
+ */
+async function waitForCaughtUp(label: string, timeoutMs = 90_000): Promise<SummaryBody> {
+  const startedAt = performance.now();
+  for (;;) {
+    const summary = await request<SummaryBody>("/api/data/summary", { timeoutMs: 30_000 });
+    if (summary.lag === 0) {
+      return summary;
+    }
+    if (performance.now() - startedAt > timeoutMs) {
+      throw new Error(
+        `${label}: lag stayed at ${summary.lag} for ${Math.round(timeoutMs / 1000)} s; ` +
+          "the consumer did not apply the event",
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
 }
 
 async function main() {
@@ -986,9 +1068,211 @@ async function main() {
   );
   log("draft path after Save and Activate", `${postActivateDraft.version.id} stays a draft`);
 
-  // 13. Final reset: the dataset **and** the baseline policy come back, so the
+  // 13. Manual transaction (`manual-transaction`): the data screen's builder
+  //     reads the ledger's seeded master data, posts exactly one transaction
+  //     through the unchanged intake, and the pipeline consumes it into one
+  //     unlabeled feature row. Accepted and consumed are different states — lag is
+  //     what separates them — and the reset at the end removes the row again.
+  const masterData = await request<MasterDataBody>("/ledger/master-data", { timeoutMs: 30_000 });
+  assert.equal(masterData.departments.length, SEEDED_DEPARTMENTS, "the master-data read lost departments");
+  assert.equal(masterData.employees.length, SEEDED_EMPLOYEES, "the master-data read lost employees");
+  assert.equal(masterData.merchants.length, SEEDED_MERCHANTS, "the master-data read lost merchants");
+  const employee = masterData.employees[0];
+  const merchant = masterData.merchants[0];
+  assert.ok(employee !== undefined && merchant !== undefined, "the master-data read returned no selectable row");
+  // Every field the builder puts in the payload is present.
+  for (const field of ["id", "name", "departmentId", "departmentName", "seniority", "country"] as const) {
+    assert.ok(employee[field].length > 0, `the master-data employee is missing ${field}`);
+  }
+  assert.ok(merchant.category.length > 0 && merchant.country.length > 0, "the merchant is incomplete");
+  assert.equal(typeof merchant.approvedVendor, "boolean", "the merchant lost its approved-vendor flag");
+  // The listing is read-only: no write verb is exposed on it.
+  const masterDataWrite = await failure("/ledger/master-data", {
+    method: "POST",
+    body: JSON.stringify({ employees: [] }),
+  });
+  assert.equal(masterDataWrite.status, 404, "POST /ledger/master-data is a write path");
+  log(
+    "master data via the proxy",
+    `${masterData.departments.length} departments, ${masterData.employees.length} employees, ` +
+      `${masterData.merchants.length} merchants, read-only`,
+  );
+
+  const beforeManual = await request<SummaryBody>("/api/data/summary");
+  assert.equal(beforeManual.ledger.transactions, SEEDED_TRANSACTIONS, "the ledger is not at the seeded size");
+  assert.equal(beforeManual.featureRows, SEEDED_TRANSACTIONS, "the analytics store is not at the seeded size");
+  assert.equal(beforeManual.lag, 0, "the pipeline was behind before the manual transaction");
+  assert.ok(beforeManual.labels !== null, "the summary reported no label coverage");
+
+  // One transaction, in the ledger's intake contract, with no label field: the
+  // ledger applies `unknown` / `none` / `pending` and the row is never clean/bad.
+  const manualId = `txn_manual_e2e_${Date.now().toString(36)}`;
+  const manualOccurredAt = "2025-12-15T10:00:00.000Z";
+  const accepted = await request<IngestAcceptedBody>("/ledger/transactions", {
+    method: "POST",
+    expectStatus: 201,
+    body: JSON.stringify({
+      transactions: [
+        {
+          id: manualId,
+          occurredAt: manualOccurredAt,
+          amountCents: 12_345,
+          currency: "USD",
+          description: "Manual e2e transaction",
+          isStory: false,
+          employee: {
+            id: employee.id,
+            name: employee.name,
+            departmentId: employee.departmentId,
+            departmentName: employee.departmentName,
+            seniority: employee.seniority,
+            country: employee.country,
+          },
+          merchant: {
+            id: merchant.id,
+            name: merchant.name,
+            category: merchant.category,
+            country: merchant.country,
+            approvedVendor: merchant.approvedVendor,
+          },
+        },
+      ],
+    }),
+  });
+  assert.equal(accepted.accepted, 1, "the ledger did not accept the manual transaction");
+  assert.equal(accepted.rejected, 0, "the ledger rejected the manual transaction");
+  log("manual transaction accepted", `${manualId} · ${manualOccurredAt} · 12345 USD`);
+
+  // Accepted ≠ consumed: the ledger count grew immediately; the feature row exists
+  // only once lag reaches zero. While lag is non-zero the row must not be readable.
+  const afterAccept = await request<SummaryBody>("/api/data/summary");
+  assert.equal(
+    afterAccept.ledger.transactions,
+    SEEDED_TRANSACTIONS + 1,
+    "the ledger total did not grow by one after the accepted transaction",
+  );
+  assert.equal(
+    afterAccept.featureRows + (afterAccept.lag ?? 0),
+    SEEDED_TRANSACTIONS + 1,
+    "the feature-row count and lag do not account for the accepted transaction",
+  );
+  const pendingAtAccept = (afterAccept.lag ?? 0) > 0;
+  if (pendingAtAccept) {
+    const notYet = await failure(
+      `/api/evaluate?policyVersionId=${live.version.id}&transactionId=${manualId}`,
+      {},
+    );
+    assert.equal(notYet.status, 404, "the manual feature row was readable before lag reached zero");
+    assert.equal(notYet.code, "TRANSACTION_NOT_FOUND");
+    log("accepted, not yet consumed", `lag ${afterAccept.lag}, the feature row does not exist yet`);
+  } else {
+    log("accepted and already consumed", `lag 0, ${afterAccept.featureRows} feature rows`);
+  }
+
+  const consumed = await waitForCaughtUp("manual transaction consumption");
+  assert.equal(consumed.lag, 0, "the consumer did not catch up after the manual transaction");
+  assert.equal(
+    consumed.featureRows,
+    SEEDED_TRANSACTIONS + 1,
+    "the manual transaction did not become exactly one feature row",
+  );
+  assert.equal(consumed.ledger.transactions, SEEDED_TRANSACTIONS + 1);
+  assert.equal(consumed.transactions.count, SEEDED_TRANSACTIONS + 1);
+  log("manual transaction consumed", `${consumed.featureRows} feature rows, lag ${consumed.lag}`);
+
+  // The stored row is unlabeled: no fabricated outcome, no invented risk score.
+  const storedManual = await request<StoredEvaluationBody>(
+    `/api/evaluate?policyVersionId=${live.version.id}&transactionId=${manualId}`,
+  );
+  assert.equal(storedManual.row.transactionId, manualId, "the evaluated row is not the manual transaction");
+  assert.equal(storedManual.row.riskOutcome, "unknown", "the manual row was labeled at intake");
+  assert.equal(storedManual.row.riskType, "none", "the manual row invented a risk type");
+  assert.equal(storedManual.row.outcomeSource, "pending", "the manual row invented an outcome source");
+  assert.equal(storedManual.row.riskScore, 0, "the manual row invented a risk score");
+  log(
+    "manual feature row is unlabeled",
+    `${storedManual.row.riskOutcome}/${storedManual.row.outcomeSource}, decision ${storedManual.decision.action}`,
+  );
+
+  // Label coverage: the manual row is unknown, never clean or bad.
+  const beforeLabels = beforeManual.labels;
+  const afterLabels = consumed.labels;
+  assert.ok(beforeLabels !== null && afterLabels !== null);
+  assert.equal(
+    afterLabels.labeledRows,
+    beforeLabels.labeledRows,
+    "the unlabeled manual row was counted as labeled",
+  );
+  assert.equal(
+    afterLabels.unknownRows,
+    beforeLabels.unknownRows + 1,
+    "the manual row is not reported as unknown",
+  );
+  log(
+    "label coverage",
+    `${afterLabels.labeledRows} labeled, ${afterLabels.unknownRows} unknown (was ${beforeLabels.unknownRows})`,
+  );
+
+  // It is available to a simulation that selects its range.
+  const manualReplay = await request<SimulationBody>("/api/simulate", {
+    method: "POST",
+    body: JSON.stringify({
+      policyVersionId: live.version.id,
+      baselineVersionId: active.id,
+      from: "2025-12-01T00:00:00.000Z",
+      to: "2025-12-31T23:59:59.999Z",
+    }),
+  });
+  assert.equal(manualReplay.decisions.length, 1, "the simulation range did not select exactly the manual row");
+  assert.equal(manualReplay.decisions[0]?.transactionId, manualId, "the simulation did not evaluate the manual row");
+  assert.equal(manualReplay.dataset.lag, 0);
+  log(
+    "manual transaction in a simulation",
+    `${manualReplay.decisions.length} decision, ${manualReplay.decisions[0]?.action}`,
+  );
+
+  // One id, one row: re-posting it is a duplicate reject, which is why the form
+  // mints a new id for every submission.
+  const duplicate = await request<IngestAcceptedBody>("/ledger/transactions", {
+    method: "POST",
+    expectStatus: 201,
+    body: JSON.stringify({
+      transactions: [
+        {
+          id: manualId,
+          occurredAt: manualOccurredAt,
+          amountCents: 12_345,
+          currency: "USD",
+          description: "Manual e2e transaction",
+          employee: {
+            id: employee.id,
+            name: employee.name,
+            departmentId: employee.departmentId,
+            departmentName: employee.departmentName,
+            seniority: employee.seniority,
+            country: employee.country,
+          },
+          merchant: {
+            id: merchant.id,
+            name: merchant.name,
+            category: merchant.category,
+            country: merchant.country,
+            approvedVendor: merchant.approvedVendor,
+          },
+        },
+      ],
+    }),
+  });
+  assert.equal(duplicate.accepted, 0, "re-posting the manual id created a second row");
+  assert.equal(duplicate.rejected, 1);
+  const afterDuplicate = await request<SummaryBody>("/api/data/summary");
+  assert.equal(afterDuplicate.ledger.transactions, SEEDED_TRANSACTIONS + 1, "the duplicate was committed");
+  log("duplicate manual id", "rejected, no new ledger row");
+
+  // 14. Final reset: the dataset **and** the baseline policy come back, so the
   //     activated versions must be gone, `pv_baseline` active, the stable policy
-  //     name unchanged, and the baseline version metadata restored.
+  //     name unchanged, and the baseline version metadata restored. The manual
+  //     transaction goes with them: its ledger row and its feature row.
   await reset("final");
   const restored = await request<PolicyBody>(`/api/policies/${BASELINE_POLICY_ID}`);
   assert.equal(restored.policy.name, BASELINE_POLICY_NAME, "the final reset lost the stable policy name");
@@ -1044,6 +1328,25 @@ async function main() {
   log(
     "data summary",
     `${summary.featureRows} ClickHouse rows, lag ${summary.lag}, ${summary.policy?.activeVersion?.id} active`,
+  );
+
+  // The reset removed the manual transaction and its analytics row.
+  assert.equal(summary.ledger.transactions, SEEDED_TRANSACTIONS, "the reset kept the manual ledger row");
+  const restoredLedger = await request<LedgerHealthBody>("/ledger/health", { timeoutMs: 30_000 });
+  assert.equal(
+    restoredLedger.dataset?.transactions,
+    SEEDED_TRANSACTIONS,
+    "the ledger still holds the manual transaction after the reset",
+  );
+  const removedManual = await failure(
+    `/api/evaluate?policyVersionId=${BASELINE_VERSION_ID}&transactionId=${manualId}`,
+    {},
+  );
+  assert.equal(removedManual.status, 404, "the manual feature row survived the reset");
+  assert.equal(removedManual.code, "TRANSACTION_NOT_FOUND");
+  log(
+    "manual transaction removed by the reset",
+    `${restoredLedger.dataset?.transactions} ledger rows, ${summary.featureRows} feature rows, ${manualId} gone`,
   );
 
   // The restored baseline is the seeded one, not just a row with the right id:

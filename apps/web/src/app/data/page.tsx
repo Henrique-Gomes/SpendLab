@@ -4,6 +4,7 @@ import { getDataSummary, getSimoptHealth, listPolicies } from "@/lib/services";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
 import { pipelinePanel } from "@/lib/pipeline";
+import { ManualTransactionBuilder } from "@/components/manual-transaction-builder";
 import { PipelinePanel } from "@/components/pipeline-panel";
 import { ResetButton } from "@/components/reset-button";
 import { MetricCard, PageHeader, cardClass, eyebrowClass, monoClass } from "@/components/ui";
@@ -67,7 +68,16 @@ export default async function DataPage() {
         />
       </div>
 
-      <PipelinePanel view={pipeline} className="mt-6" />
+      {/* The anchor the manual transaction builder's "View the pipeline" links to. */}
+      <div id="pipeline">
+        <PipelinePanel view={pipeline} className="mt-6" />
+      </div>
+
+      {/* One real transaction through the ledger's intake (`manual-transaction`):
+          the accepted response plus the pipeline numbers the 201 cannot know. */}
+      <div className="mt-6">
+        <ManualTransactionBuilder />
+      </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[1.2fr_0.8fr]">
         <section className={`${cardClass} p-6`}>

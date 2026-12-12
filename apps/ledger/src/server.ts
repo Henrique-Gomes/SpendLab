@@ -5,6 +5,8 @@
  *
  * - `POST /transactions` validates and persists batches atomically, then
  *   publishes one `TransactionCreated` v1 event per committed row;
+ * - `GET /master-data` is the read-only master-data listing the data screen's
+ *   transaction builder selects from (`manual-transaction`);
  * - `GET /health` probes `db-ledger` and `db-queue` and reports the seeded
  *   totals (counts plus the `LedgerMeta` seed identity);
  * - `POST /admin/reset` truncates the ledger, purges the queue, reseeds through
@@ -30,6 +32,8 @@ import {
 import { createPgBossPublisher } from "./events/publisher.js";
 import { LEDGER_STORE_NAME, QUEUE_STORE_NAME, registerHealthRoutes } from "./health/routes.js";
 import { createLedgerStore } from "./ledger-store.js";
+import { registerMasterDataRoutes } from "./master-data/routes.js";
+import { createPrismaMasterDataStore } from "./master-data/store.js";
 import { createPrismaLedgerMetaStore } from "./seed/ledger-meta.js";
 import { seedLedger } from "./seed/seed.js";
 import { createPostgresStore, type Store } from "./stores.js";
@@ -63,9 +67,11 @@ export function buildServer(
   ];
 
   // Maintenance access (health totals, reset truncate) and the intake writer are
-  // separate clients: neither path can starve the other.
+  // separate clients: neither path can starve the other. The master-data reader
+  // is a third, read-only one for the transaction builder.
   const ledgerStore = createLedgerStore(config.ledgerDatabaseUrl);
   const transactionWriter = createPrismaTransactionWriter(config.ledgerDatabaseUrl);
+  const masterData = createPrismaMasterDataStore(config.ledgerDatabaseUrl);
 
   // The publisher is created eagerly but connects lazily on the first publish, so
   // an unreachable db-queue costs a log line, not a failed request.
@@ -88,6 +94,7 @@ export function buildServer(
       ...stores.map((store) => store.close()),
       ledgerStore.close(),
       transactionWriter.close(),
+      masterData.close(),
       publisher.close(),
       ledgerMeta.close(),
       queuePurger.close(),
@@ -111,6 +118,7 @@ export function buildServer(
   });
 
   registerTransactionRoutes(app, { ingest });
+  registerMasterDataRoutes(app, { store: masterData });
 
   return app;
 }

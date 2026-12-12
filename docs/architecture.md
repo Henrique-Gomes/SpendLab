@@ -686,7 +686,7 @@ though the path also matches a page route.
 | --- | --- | --- | --- |
 | any | `/api/health` | `GET simopt /health` | Product health path; exact entry so the wildcard does not request simopt's `/api/health` |
 | any | `/api/*` | `simopt /api/*` | Product API: policies, simulate, evaluate, optimize, data summary, data reset |
-| any | `/ledger/*` | `ledger /*` | Ledger surface: `/ledger/health` → ledger `GET /health`, `/ledger/admin/reset` → ledger `POST /admin/reset` |
+| any | `/ledger/*` | `ledger /*` | Ledger surface: `/ledger/health` → ledger `GET /health`, `/ledger/master-data` → ledger `GET /master-data` (manual transaction builder), `/ledger/transactions` → ledger `POST /transactions`, `/ledger/admin/reset` → ledger `POST /admin/reset` |
 
 The proxy timeout is raised to 240 s (`experimental.proxyTimeout`) because the synchronous reset drains
 the republished event stream before answering (~2 min at 30k rows) and Next's 30 s default would cut
@@ -716,6 +716,7 @@ it off.
 | Method | Path | Purpose | Owning capability | Route module |
 | --- | --- | --- | --- | --- |
 | POST | `/transactions` | Batch intake: validate, commit atomically, then publish one event per committed row. `201` even when the publish failed | `ledger-ingestion` | [`transactions/routes.ts`](../apps/ledger/src/transactions/routes.ts) |
+| GET | `/master-data` | Read-only departments, employees (with department), and merchants for the data screen's manual transaction builder. `503` when `db-ledger` is unreadable; no write path | `ledger-ingestion`, `dashboard` | [`master-data/routes.ts`](../apps/ledger/src/master-data/routes.ts) |
 | GET | `/health` | Probe `db-ledger` and `db-queue`; report seeded totals, seed identity, feature version, and fingerprint | `platform-operations` | [`health/routes.ts`](../apps/ledger/src/health/routes.ts) |
 | POST | `/admin/reset` | Truncate the ledger, purge the queue, reseed through the ingest path, republish; returns the reset summary | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/ledger/src/admin/routes.ts) |
 

@@ -1,15 +1,16 @@
 # Ledger service
 
-Fastify service that owns `db-ledger`: transaction intake, the deterministic seed
-loader, the `TransactionCreated` v1 publisher, health, and reset.
+Fastify service that owns `db-ledger`: transaction intake, the read-only master
+data the transaction builder selects from, the deterministic seed loader, the
+`TransactionCreated` v1 publisher, health, and reset.
 
-> **Status: phase 3.4 health and reset.** `POST /transactions`, `GET /health`, and
-> `POST /admin/reset` exist, backed by the ledger Prisma schema
-> (`prisma/ledger/schema.prisma`) and its initial migration. Every committed row is
-> published as one `TransactionCreated` v1 event to the pg-boss queue in
-> `db-queue`, `npm run db:seed:ledger` loads the documented 30,010-row dataset
-> through the ingest path, health reports both stores plus the seeded totals, and
-> reset truncates the ledger, purges the queue, and reseeds.
+> **Status: phase 3.4 health and reset, plus `manual-transaction`.** `POST
+> /transactions`, `GET /master-data`, `GET /health`, and `POST /admin/reset` exist,
+> backed by the ledger Prisma schema (`prisma/ledger/schema.prisma`) and its initial
+> migration. Every committed row is published as one `TransactionCreated` v1 event
+> to the pg-boss queue in `db-queue`, `npm run db:seed:ledger` loads the documented
+> 30,010-row dataset through the ingest path, health reports both stores plus the
+> seeded totals, and reset truncates the ledger, purges the queue, and reseeds.
 
 ## Ledger schema
 
@@ -477,6 +478,68 @@ QUEUE_DATABASE_URL='postgresql://…/spendlab_queue' \
   "eventsFailed": 0
 }
 ```
+
+## `GET /master-data`
+
+The read-only master-data listing the data screen's transaction builder selects
+from (`manual-transaction`). It projects the rows intake validates against, so a
+payload built from this list cannot raise `MASTER_DATA_CONFLICT`:
+
+- `departments`: `{ id, name }`;
+- `employees`: `{ id, name, departmentId, departmentName, seniority, country }` —
+  the department is flattened because that is how the intake payload describes it;
+- `merchants`: `{ id, name, category, country, approvedVendor }`.
+
+Rows are ordered by name, then id. The projection selects those columns only: no
+transaction row, seed metadata, or credential is returned, and the store exposes
+no write method.
+
+`200` after seeding:
+
+```json
+{
+  "departments": [{ "id": "dep_engineering", "name": "Engineering" }],
+  "employees": [
+    {
+      "id": "emp_001",
+      "name": "Jordan Ellis",
+      "departmentId": "dep_engineering",
+      "departmentName": "Engineering",
+      "seniority": "senior",
+      "country": "US"
+    }
+  ],
+  "merchants": [
+    {
+      "id": "mer_001",
+      "name": "Northwind Software",
+      "category": "software",
+      "country": "US",
+      "approvedVendor": false
+    }
+  ]
+}
+```
+
+`503` with the stable envelope when `db-ledger` is unset or unreadable — an empty
+listing is never reported for a store that could not be read:
+
+```json
+{
+  "error": {
+    "code": "STORE_UNAVAILABLE",
+    "message": "ledger store unavailable: LEDGER_DATABASE_URL is not set"
+  }
+}
+```
+
+Notes:
+
+- Only `GET` is registered; `POST`/`PUT`/`PATCH`/`DELETE` answer 404. There is no
+  master-data write API in this build.
+- Every request reads the live rows (`cache-control: no-store`): master data
+  written by an ingest shows up on the next read.
+- The web reaches it as `/ledger/master-data` through its `/ledger/*` rewrite.
 
 ## `GET /health`
 

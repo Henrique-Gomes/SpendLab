@@ -13,7 +13,7 @@ Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`ap
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
 | `apps/web` | Next.js UI only. No Prisma and no domain imports. `next.config.ts` rewrites `/api/*` to simopt and `/ledger/*` to the ledger; server components fetch the services instead of a database. | web on host `3000` |
-| `apps/ledger` | Fastify service: `POST /transactions`, deterministic seed loader, `TransactionCreated` v1 publisher, health, and reset. | own `db-ledger` on host `5433`; internal service port |
+| `apps/ledger` | Fastify service: `POST /transactions`, the read-only `GET /master-data` listing the manual transaction builder selects from, deterministic seed loader, `TransactionCreated` v1 publisher, health, and reset. | own `db-ledger` on host `5433`; internal service port |
 | `apps/simopt` | Fastify service: ingestion consumer, ingest watermark and lag, policy and policy-version API, synchronous simulation, evaluation, and optimization, drain, and reset. | own `db-control` on host `5435` and the `clickhouse` analytics store on host `8123`; connects to `db-queue` on host `5434`; internal service port |
 | `init` | One-shot: applies the ledger and control Prisma migration chains, bootstraps the ClickHouse tables, and seeds through the ledger ingest path. `web` never migrates or seeds. | — |
 
@@ -32,6 +32,41 @@ Packages and schemas:
 - Simopt reports the last processed event time, processed count, feature-row count (`FINAL`), and lag against the ledger totals in health and data-summary responses. Lag is zero once the pipeline is caught up.
 - `POST /admin/drain` processes everything currently queued and returns the processed count: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
 - Reset is orchestrated across the two services: purge queued events, truncate the ClickHouse tables, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain.
+
+## Manual transaction builder
+
+The data screen (`/data`) can send one real transaction through the live pipeline
+without reseeding. It is the operator's way to exercise ledger → pg-boss → consumer
+→ ClickHouse with a transaction they chose:
+
+- **Master data comes from the ledger.** `GET /master-data` (read-only, reached as
+  `/ledger/master-data` through the web rewrite) returns the seeded departments,
+  employees, and merchants with the fields the payload needs: ids, names,
+  department, seniority, country, merchant category/country, and approved-vendor
+  status. The form selects from that list, so the payload matches the master data
+  intake validates against and cannot raise `MASTER_DATA_CONFLICT`.
+- **One transaction per submission.** The form collects amount, currency,
+  occurrence time (read as UTC), description, and the story flag, mints a
+  transaction id, and posts exactly one item to `POST /ledger/transactions`. The
+  ledger keeps its validation, master-data checks, commit-then-publish, and
+  fire-and-forget semantics; there is no new write endpoint, schema, retry, outbox,
+  or DLQ.
+- **Intake only.** No policy is evaluated when the transaction is created, and the
+  web app stores nothing: the row lives in `db-ledger` and, after the consumer
+  applies it, in ClickHouse.
+- **Unlabeled by design.** The payload omits the label and risk-engine fields, so
+  the ledger stores `riskOutcome` `unknown`, `riskType` `none`, and
+  `outcomeSource` `pending`. The row is never counted as clean or bad; it is
+  reported as unknown and lowers label coverage by one.
+- **Accepted is not consumed.** The form shows the ledger's 201
+  (`{ accepted, rejected }`) immediately, then the pipeline numbers — ledger count,
+  feature rows, and lag — read from `GET /api/data/summary`. While lag is non-zero
+  the event is still queued and the feature row does not exist yet; once the
+  consumer applies it, the row appears and lag returns to zero. There is no polling
+  contract: the form refreshes once after the submit and on demand.
+- **Reset removes it.** `POST /api/data/reset` truncates the ledger and the
+  analytics tables, so the manual transaction and its feature row go with the rest
+  of the sandbox state. There is no separate delete endpoint.
 
 ## Run
 
@@ -125,11 +160,12 @@ npm run clickhouse:bootstrap   # safe to run any number of times
 1. Dashboard: baseline review rate, bad approvals, review cost, dataset and pipeline state.
 2. Simulator: run the active policy over the analytics feature rows; open any decision to see its checks.
 3. Single-transaction builder (`/simulator/one`): fill every policy input, derive the time fields from the occurrence timestamp, and evaluate one hypothetical transaction. The action, reason, matched and suppressed hits, and every check appear in place; nothing is stored and a reload discards the result.
-4. Optimizer: select knobs, pick the target and the bad-approval measure, set the caps, run the search, inspect the target cut, the diff, and the flips.
-5. Accept the candidate as a draft from the optimizer.
-6. Re-run the simulator with the draft against v1.
-7. Activate the draft — or save and activate from the version editor in one confirmed step; the dashboard and simulator default to the new active version.
-8. Reset: counts, analytics rows, the fingerprint, and the active `pv_baseline` policy return to the seeded baseline after a drain.
+4. Data screen: send one **real** transaction from the manual transaction builder — pick a seeded employee and merchant, set the amount and occurrence time, submit, and watch the ledger count, feature rows, and lag. Accepted is queued: the feature row appears once the consumer applies the event. The row is unlabeled (`unknown`/`pending`), so it is never counted as clean or bad.
+5. Optimizer: select knobs, pick the target and the bad-approval measure, set the caps, run the search, inspect the target cut, the diff, and the flips.
+6. Accept the candidate as a draft from the optimizer.
+7. Re-run the simulator with the draft against v1.
+8. Activate the draft — or save and activate from the version editor in one confirmed step; the dashboard and simulator default to the new active version.
+9. Reset: counts, analytics rows, the fingerprint, the manual transaction, and the active `pv_baseline` policy return to the seeded baseline after a drain.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run — target manual approvals, measure rate — reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
@@ -174,6 +210,8 @@ Store ownership:
 
 No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. There is no decision-history or approval table: decisions are simulation response bodies, approvals are out of scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the root schema.
 
+A manual transaction from the data screen (§ [Manual transaction builder](#manual-transaction-builder)) joins the same live tables: one `Transaction` row in `db-ledger`, one event, and one unlabeled feature row in ClickHouse once the consumer applies it. It is `unknown`/`pending`, so it is excluded from label-dependent rates instead of being counted as clean, and a reset removes it with the rest of the seeded state.
+
 ## API
 
 The paths and payloads of the pre-split API are unchanged except for version metadata: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, the policy-level rename (`PATCH /api/policies/:id`) was removed, and `POST /api/policies/:id/versions/activate` is the editor's Save and Activate action — the same payload with a different control transaction; the draft path and existing-draft activation are unchanged. Simopt serves the API behind the Next rewrites.
@@ -181,6 +219,7 @@ The paths and payloads of the pre-split API are unchanged except for version met
 | Endpoint | Owner | Purpose |
 | --- | --- | --- |
 | `POST /transactions` | ledger | Batch intake; persists, commits, then publishes events |
+| `GET /master-data` | ledger | Read-only departments, employees, and merchants for the manual transaction builder (`/ledger/master-data` through the web) |
 | `GET /health` | ledger, simopt | Per-service store status; simopt adds dataset metadata, watermark, and lag |
 | `POST /admin/reset` | ledger, simopt | Per-service reset steps; internal, orchestrated by the data-screen reset |
 | `POST /admin/drain` | simopt | Process queued events; deterministic test seam, not a job lifecycle |

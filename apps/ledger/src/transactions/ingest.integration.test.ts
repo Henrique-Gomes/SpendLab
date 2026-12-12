@@ -43,6 +43,11 @@ import { seedLedger } from "../seed/seed.js";
 import { buildServer } from "../server.js";
 import type { HealthBody } from "../health/routes.js";
 import type { ResetDatasetSummary, ResetSummary } from "../admin/reset.js";
+import { registerMasterDataRoutes } from "../master-data/routes.js";
+import {
+  createPrismaMasterDataStore,
+  type MasterData,
+} from "../master-data/store.js";
 import type { ErrorEnvelope, IngestResponse, IngestTransactionRequest } from "./contract.js";
 import { createPrismaTransactionWriter } from "./prisma-writer.js";
 import { registerTransactionRoutes } from "./routes.js";
@@ -1362,4 +1367,240 @@ describeWithQueue("ledger health and reset (Postgres ledger + queue)", () => {
     },
     900_000,
   );
+});
+
+/**
+ * `GET /master-data` against a real ledger (`manual-transaction`).
+ *
+ * The read must list the rows the intake validates against — so the builder's
+ * payload cannot conflict by construction — and it must not write anything. The
+ * rows are inserted directly instead of through the 30,010-row seed: this suite
+ * is about the projection, and two master rows on each side prove it without
+ * building the dataset.
+ */
+describeWithDatabase("ledger master data (Postgres)", () => {
+  const databaseUrl = TEST_DATABASE_URL as string;
+
+  let prisma: PrismaClient;
+  let app: FastifyInstance;
+
+  /** The real projection over the disposable ledger. */
+  function buildMasterDataApp(ledgerUrl: string = databaseUrl): FastifyInstance {
+    const server = Fastify({ logger: false });
+    registerMasterDataRoutes(server, {
+      store: createPrismaMasterDataStore(ledgerUrl),
+    });
+    return server;
+  }
+
+  async function counts(): Promise<{
+    departments: number;
+    employees: number;
+    merchants: number;
+    transactions: number;
+  }> {
+    const [departments, employees, merchants, transactions] = await Promise.all([
+      prisma.department.count(),
+      prisma.employee.count(),
+      prisma.merchant.count(),
+      prisma.transaction.count(),
+    ]);
+    return { departments, employees, merchants, transactions };
+  }
+
+  async function insertMasterData(): Promise<void> {
+    await prisma.department.createMany({
+      data: [
+        { id: "dep_engineering", name: "Engineering" },
+        { id: "dep_sales", name: "Sales" },
+      ],
+    });
+    await prisma.employee.createMany({
+      data: [
+        {
+          id: "emp_002",
+          name: "Avery Chen",
+          departmentId: "dep_sales",
+          seniority: "IC",
+          country: "GB",
+        },
+        {
+          id: "emp_001",
+          name: "Jordan Ellis",
+          departmentId: "dep_engineering",
+          seniority: "senior",
+          country: "US",
+        },
+      ],
+    });
+    await prisma.merchant.createMany({
+      data: [
+        {
+          id: "mer_002",
+          name: "Acme Travel",
+          category: "travel",
+          country: "DE",
+          approvedVendor: true,
+        },
+        {
+          id: "mer_001",
+          name: "Northwind Software",
+          category: "software",
+          country: "US",
+          approvedVendor: false,
+        },
+      ],
+    });
+  }
+
+  beforeAll(async () => {
+    prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+    await prisma.$connect();
+    try {
+      await prisma.$queryRawUnsafe('SELECT 1 FROM "Department" LIMIT 1');
+    } catch (error) {
+      throw new Error(
+        "LEDGER_TEST_DATABASE_URL does not have the ledger schema; run `LEDGER_DATABASE_URL=<url> npm run db:migrate --workspace apps/ledger` first",
+        { cause: error },
+      );
+    }
+  });
+
+  beforeEach(async () => {
+    await truncateLedgerTables(prisma);
+  });
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+  });
+
+  it("lists the master data ordered by name with the transaction-builder fields", async () => {
+    await insertMasterData();
+    app = buildMasterDataApp();
+    try {
+      const response = await app.inject({ method: "GET", url: "/master-data" });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json() as MasterData).toEqual({
+        departments: [
+          { id: "dep_engineering", name: "Engineering" },
+          { id: "dep_sales", name: "Sales" },
+        ],
+        employees: [
+          {
+            id: "emp_002",
+            name: "Avery Chen",
+            departmentId: "dep_sales",
+            departmentName: "Sales",
+            seniority: "IC",
+            country: "GB",
+          },
+          {
+            id: "emp_001",
+            name: "Jordan Ellis",
+            departmentId: "dep_engineering",
+            departmentName: "Engineering",
+            seniority: "senior",
+            country: "US",
+          },
+        ],
+        merchants: [
+          {
+            id: "mer_002",
+            name: "Acme Travel",
+            category: "travel",
+            country: "DE",
+            approvedVendor: true,
+          },
+          {
+            id: "mer_001",
+            name: "Northwind Software",
+            category: "software",
+            country: "US",
+            approvedVendor: false,
+          },
+        ],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("is read-only: the read changes no row", async () => {
+    await insertMasterData();
+    const before = await counts();
+    app = buildMasterDataApp();
+    try {
+      expect((await app.inject({ method: "GET", url: "/master-data" })).statusCode).toBe(200);
+      expect((await app.inject({ method: "GET", url: "/master-data" })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+
+    expect(await counts()).toEqual(before);
+    expect(before).toEqual({ departments: 2, employees: 2, merchants: 2, transactions: 0 });
+  });
+
+  it("reads the live rows: a direct update is visible on the next read", async () => {
+    await insertMasterData();
+    app = buildMasterDataApp();
+    try {
+      await prisma.merchant.update({
+        where: { id: "mer_001" },
+        data: { approvedVendor: true },
+      });
+
+      const response = await app.inject({ method: "GET", url: "/master-data" });
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as MasterData;
+      const merchant = body.merchants.find((row) => row.id === "mer_001");
+      expect(merchant?.approvedVendor).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("answers empty lists for an empty ledger", async () => {
+    app = buildMasterDataApp();
+    try {
+      const response = await app.inject({ method: "GET", url: "/master-data" });
+      expect(response.statusCode).toBe(200);
+      expect(response.json() as MasterData).toEqual({
+        departments: [],
+        employees: [],
+        merchants: [],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("answers 503 with the stable envelope when the ledger is unreachable", async () => {
+    app = buildMasterDataApp(UNREACHABLE_LEDGER_URL);
+    try {
+      const response = await app.inject({ method: "GET", url: "/master-data" });
+
+      expect(response.statusCode).toBe(503);
+      const error = (response.json() as ErrorEnvelope).error;
+      expect(error.code).toBe("STORE_UNAVAILABLE");
+      expect(error.message).toContain("ledger store unavailable");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("is registered on the built server next to intake and health", async () => {
+    await insertMasterData();
+    const server = buildServer(
+      { host: "127.0.0.1", port: 0, ledgerDatabaseUrl: databaseUrl, queueDatabaseUrl: undefined },
+      { logger: false },
+    );
+    try {
+      const response = await server.inject({ method: "GET", url: "/master-data" });
+      expect(response.statusCode).toBe(200);
+      expect((response.json() as MasterData).employees).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
 });

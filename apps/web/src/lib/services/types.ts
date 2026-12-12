@@ -328,6 +328,57 @@ export interface ResetSummary {
 }
 
 /* -------------------------------------------------------------------------- */
+/* ledger: master data (manual transaction builder)                            */
+/* -------------------------------------------------------------------------- */
+
+/** One department in the ledger's `GET /master-data` listing. */
+export interface MasterDataDepartment {
+  id: string;
+  name: string;
+}
+
+/** One employee with its department, as the transaction payload needs it. */
+export interface MasterDataEmployee {
+  id: string;
+  name: string;
+  departmentId: string;
+  departmentName: string;
+  seniority: string;
+  country: string;
+}
+
+/** One merchant, as the transaction payload needs it. */
+export interface MasterDataMerchant {
+  id: string;
+  name: string;
+  category: string;
+  country: string;
+  approvedVendor: boolean;
+}
+
+/**
+ * `GET /master-data` — the ledger's read-only master-data projection.
+ *
+ * It is the list the transaction builder selects from: posting a payload that
+ * describes one of these rows differently is a `MASTER_DATA_CONFLICT`, so the
+ * selection is what keeps a manual transaction valid.
+ */
+export interface MasterDataBody {
+  departments: MasterDataDepartment[];
+  employees: MasterDataEmployee[];
+  merchants: MasterDataMerchant[];
+}
+
+/**
+ * `POST /transactions` 201 body: rows committed and rows rejected as
+ * already-committed duplicates.
+ */
+export interface IngestResponseBody {
+  accepted: number;
+  rejected: number;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Health                                                                      */
 /* -------------------------------------------------------------------------- */
 
