@@ -4,7 +4,9 @@ import type { ErrorEnvelope, IngestBatch, IngestResponse } from "./contract.js";
 import { MasterDataConflictError, StoreUnavailableError } from "./errors.js";
 import { registerTransactionRoutes } from "./routes.js";
 import { buildServer } from "../server.js";
-import type { IngestResult, IngestService } from "./service.js";
+import type { TransactionPublisher } from "../events/publisher.js";
+import { createIngestService, type IngestResult, type IngestService, type TransactionWriter } from "./service.js";
+import { parseIngestRequest } from "./validate.js";
 
 const validRow = {
   id: "txn_000001",
@@ -40,7 +42,14 @@ interface FakeIngest {
   batches: IngestBatch[];
 }
 
-function fakeIngest(result: IngestResult = { accepted: 0, rejected: 0, transactions: [] }): FakeIngest {
+function fakeIngest(
+  result: IngestResult = {
+    accepted: 0,
+    rejected: 0,
+    transactions: [],
+    published: { enqueued: 0, failed: 0, errors: [] },
+  },
+): FakeIngest {
   const batches: IngestBatch[] = [];
   return {
     batches,
@@ -87,7 +96,12 @@ function errorOf(response: { json(): unknown }): ErrorEnvelope["error"] {
 
 describe("POST /transactions", () => {
   it("returns 201 with accepted counts for a valid batch", async () => {
-    const fake = fakeIngest({ accepted: 2, rejected: 0, transactions: [] });
+    const fake = fakeIngest({
+      accepted: 2,
+      rejected: 0,
+      transactions: [],
+      published: { enqueued: 2, failed: 0, errors: [] },
+    });
     const app = buildApp(fake.service);
 
     const response = await post(app, { transactions: [validRow, secondRow] });
@@ -103,13 +117,43 @@ describe("POST /transactions", () => {
   });
 
   it("returns 201 with rejected duplicate counts", async () => {
-    const fake = fakeIngest({ accepted: 0, rejected: 2, transactions: [] });
+    const fake = fakeIngest({
+      accepted: 0,
+      rejected: 2,
+      transactions: [],
+      published: { enqueued: 0, failed: 0, errors: [] },
+    });
     const app = buildApp(fake.service);
 
     const response = await post(app, { transactions: [validRow, secondRow] });
 
     expect(response.statusCode).toBe(201);
     expect(response.json() as IngestResponse).toEqual({ accepted: 0, rejected: 2 });
+  });
+
+  it("returns 201 when the post-commit publish failed", async () => {
+    // The route never sees the publisher: the service swallows the failure and
+    // reports only the committed counts, so a lost event cannot fail the request.
+    const writer: TransactionWriter = {
+      async write() {
+        const parsed = parseIngestRequest({ transactions: [validRow, secondRow] });
+        if (!parsed.ok) throw new Error("fixture is invalid");
+        return { accepted: parsed.batch.transactions, rejected: 0 };
+      },
+      async close() {},
+    };
+    const publisher: TransactionPublisher = {
+      async publish() {
+        throw new Error("db-queue is unreachable");
+      },
+      async close() {},
+    };
+
+    const app = buildApp(createIngestService(writer, publisher));
+    const response = await post(app, { transactions: [validRow, secondRow] });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json() as IngestResponse).toEqual({ accepted: 2, rejected: 0 });
   });
 
   it("returns 400 for an empty batch and never calls the service", async () => {
@@ -198,7 +242,7 @@ describe("POST /transactions", () => {
 
   it("is wired into buildServer and answers 503 without a database URL", async () => {
     const app = buildServer(
-      { host: "127.0.0.1", port: 0, ledgerDatabaseUrl: undefined },
+      { host: "127.0.0.1", port: 0, ledgerDatabaseUrl: undefined, queueDatabaseUrl: undefined },
       { logger: false },
     );
     apps.push(app);
@@ -211,7 +255,7 @@ describe("POST /transactions", () => {
 
   it("keeps GET /health behavior unchanged next to the intake route", async () => {
     const app = buildServer(
-      { host: "127.0.0.1", port: 0, ledgerDatabaseUrl: undefined },
+      { host: "127.0.0.1", port: 0, ledgerDatabaseUrl: undefined, queueDatabaseUrl: undefined },
       { logger: false },
     );
     apps.push(app);

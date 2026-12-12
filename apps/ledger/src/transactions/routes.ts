@@ -3,11 +3,12 @@
  *
  * The route is a thin layer: parse the body (pure validator), hand the batch to
  * the ingest service, map the result to the wire contract. It never touches
- * Prisma or a queue directly, which is what makes the service layer the seam
- * for the publisher in task 3.3.
+ * Prisma or a queue directly; the service owns the commit-then-publish seam, so
+ * a publish failure cannot change this response.
  *
  * Status codes:
- * - 201 accepted (possibly with row-level duplicate rejects)
+ * - 201 accepted (possibly with row-level duplicate rejects), even when the
+ *   post-commit publish failed (that failure is logged, the loss is accepted)
  * - 400 empty batch, malformed row, intra-batch duplicate id, master-data conflict
  * - 503 ledger store unset or unreachable
  * - 500 unexpected persistence failure (the database transaction rolled back)
@@ -20,7 +21,7 @@ import type { IngestService } from "./service.js";
 import { parseIngestRequest } from "./validate.js";
 
 export interface TransactionRouteDeps {
-  /** Commit-then-publish seam: task 3.3 wraps this service with the publisher. */
+  /** Commit-then-publish service: publishing happens after the commit, inside it. */
   ingest: IngestService;
 }
 

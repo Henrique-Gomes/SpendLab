@@ -1,15 +1,17 @@
 /**
  * Ledger service entry point.
  *
- * Phase 3.2 scope: `GET /health` probes db-ledger and `POST /transactions`
- * validates and persists batches atomically. The seed loader, the
- * TransactionCreated publisher, the queue probe, and `POST /admin/reset` arrive
- * in tasks 3.3-3.5.
+ * Phase 3.3 scope: `GET /health` probes db-ledger and `POST /transactions`
+ * validates and persists batches atomically, then publishes one
+ * `TransactionCreated` v1 event per committed row to the pg-boss queue in
+ * db-queue. The seed loader, the queue probe and ledger totals, and
+ * `POST /admin/reset` arrive in tasks 3.4-3.5.
  */
 
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import { loadConfig, type LedgerConfig } from "./config.js";
+import { createPgBossPublisher } from "./events/publisher.js";
 import { createPostgresStore, type Store, type StoreStatus } from "./stores.js";
 import { MAX_BATCH_BODY_BYTES } from "./transactions/contract.js";
 import { createPrismaTransactionWriter } from "./transactions/prisma-writer.js";
@@ -37,8 +39,10 @@ export function buildServer(
   config: LedgerConfig = loadConfig(),
   options: BuildServerOptions = {},
 ): FastifyInstance {
-  // db-ledger is the ledger's only store in this phase. The queue probe is
-  // added with the publisher in task 3.4.
+  const app = Fastify({ logger: options.logger ?? true, bodyLimit: MAX_BATCH_BODY_BYTES });
+
+  // db-ledger is the only store `/health` probes in this phase; the queue is
+  // transport for the publisher and gets its probe with task 3.4.
   const stores: Store[] = [
     createPostgresStore("ledger", "LEDGER_DATABASE_URL", config.ledgerDatabaseUrl),
   ];
@@ -47,10 +51,19 @@ export function buildServer(
   // batch so a service without LEDGER_DATABASE_URL still boots and reports 503.
   const transactionWriter = createPrismaTransactionWriter(config.ledgerDatabaseUrl);
 
-  const app = Fastify({ logger: options.logger ?? true, bodyLimit: MAX_BATCH_BODY_BYTES });
+  // The publisher is created eagerly but connects lazily on the first batch, so
+  // an unreachable db-queue costs a log line, not a failed request.
+  const publisher = createPgBossPublisher({
+    queueDatabaseUrl: config.queueDatabaseUrl,
+    logger: app.log,
+  });
 
   app.addHook("onClose", async () => {
-    await Promise.all([...stores.map((store) => store.close()), transactionWriter.close()]);
+    await Promise.all([
+      ...stores.map((store) => store.close()),
+      transactionWriter.close(),
+      publisher.close(),
+    ]);
   });
 
   app.get("/health", async (_request, reply) => {
@@ -80,7 +93,9 @@ export function buildServer(
     return reply.code(200).send(body);
   });
 
-  registerTransactionRoutes(app, { ingest: createIngestService(transactionWriter) });
+  registerTransactionRoutes(app, {
+    ingest: createIngestService(transactionWriter, publisher, app.log),
+  });
 
   return app;
 }

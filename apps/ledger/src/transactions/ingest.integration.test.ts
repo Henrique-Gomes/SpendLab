@@ -1,19 +1,35 @@
 /**
- * Ledger intake integration test against a real Postgres 16 database.
+ * Ledger Postgres integration suite: atomic intake and commit-then-publish.
  *
- * Skipped unless `LEDGER_TEST_DATABASE_URL` points at a disposable database
- * with the ledger migration applied:
+ * The intake suite is skipped unless `LEDGER_TEST_DATABASE_URL` points at a
+ * disposable database with the ledger migration applied; the publisher suite
+ * additionally needs `QUEUE_TEST_DATABASE_URL`, an empty database where pg-boss
+ * migrates its own `pgboss` schema:
  *
  *   LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate --workspace apps/ledger
- *   LEDGER_TEST_DATABASE_URL=postgresql://... npx vitest run apps/ledger/src/transactions
+ *   LEDGER_TEST_DATABASE_URL=postgresql://... QUEUE_TEST_DATABASE_URL=postgresql://... \
+ *     npx vitest run apps/ledger/src/transactions
  *
- * The test truncates the ledger tables between cases; never point it at the
- * sandbox database.
+ * Both suites live in one file on purpose: they truncate the same ledger tables,
+ * and vitest runs test files in parallel, so two files against one disposable
+ * database would race. Neither suite ever points at the sandbox databases.
  */
 
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fastify";
+import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { PrismaClient } from "#prisma";
+import {
+  createPgBossPublisher,
+  type TransactionPublisher,
+} from "../events/publisher.js";
+import {
+  TRANSACTION_CREATED_EVENT_TYPE,
+  TRANSACTION_CREATED_QUEUE,
+  TRANSACTION_CREATED_SCHEMA_VERSION,
+  type TransactionCreatedEventV1,
+} from "../events/transaction-created.js";
+import { buildServer } from "../server.js";
 import type { ErrorEnvelope, IngestResponse, IngestTransactionRequest } from "./contract.js";
 import { createPrismaTransactionWriter } from "./prisma-writer.js";
 import { registerTransactionRoutes } from "./routes.js";
@@ -23,6 +39,15 @@ import { parseIngestRequest } from "./validate.js";
 const TEST_DATABASE_URL = process.env.LEDGER_TEST_DATABASE_URL?.trim();
 const describeWithDatabase =
   TEST_DATABASE_URL === undefined || TEST_DATABASE_URL.length === 0 ? describe.skip : describe;
+
+const TEST_QUEUE_DATABASE_URL = process.env.QUEUE_TEST_DATABASE_URL?.trim();
+const describeWithQueue =
+  TEST_DATABASE_URL === undefined ||
+  TEST_DATABASE_URL.length === 0 ||
+  TEST_QUEUE_DATABASE_URL === undefined ||
+  TEST_QUEUE_DATABASE_URL.length === 0
+    ? describe.skip
+    : describe;
 
 /** A valid row; `id` changes keep each row unique. */
 function transaction(id: string, overrides: Partial<IngestTransactionRequest> = {}): IngestTransactionRequest {
@@ -57,6 +82,16 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
   let prisma: PrismaClient;
   let service: IngestService;
 
+  /** Committed rows handed to the publisher by the last `service.ingest` call. */
+  const published: string[][] = [];
+  const recordingPublisher: TransactionPublisher = {
+    async publish(transactions) {
+      published.push(transactions.map((transaction) => transaction.id));
+      return { enqueued: transactions.length, failed: 0, errors: [] };
+    },
+    async close() {},
+  };
+
   async function counts(): Promise<{
     transactions: number;
     departments: number;
@@ -88,13 +123,14 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
       );
     }
 
-    service = createIngestService(createPrismaTransactionWriter(databaseUrl));
+    service = createIngestService(createPrismaTransactionWriter(databaseUrl), recordingPublisher);
     app = Fastify({ logger: false });
     registerTransactionRoutes(app, { ingest: service });
     await app.ready();
   });
 
   beforeEach(async () => {
+    published.length = 0;
     await prisma.$executeRawUnsafe(
       'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department" CASCADE',
     );
@@ -356,5 +392,388 @@ describeWithDatabase("ledger transaction intake (Postgres)", () => {
 
     // The service resolves only after the commit, so the row is visible now.
     expect(await prisma.transaction.count()).toBe(1);
+
+    // ... and the publisher sees exactly the committed row, once.
+    expect(published).toEqual([["txn_a"]]);
+    expect(result.published).toEqual({ enqueued: 1, failed: 0, errors: [] });
+  });
+
+  it("publishes only accepted rows, never a duplicate reject", async () => {
+    expect((await post({ transactions: [transaction("txn_a")] })).statusCode).toBe(201);
+    published.length = 0;
+
+    const response = await post({
+      transactions: [transaction("txn_b"), transaction("txn_a")],
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json() as IngestResponse).toEqual({ accepted: 1, rejected: 1 });
+    expect(published).toEqual([["txn_b"]]);
+  });
+});
+
+/** A port nothing listens on: connecting fails immediately with ECONNREFUSED. */
+const UNREACHABLE_QUEUE_URL = "postgresql://verify:verify@127.0.0.1:1/queue_verify";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+interface QueueJobRow {
+  id: string;
+  name: string;
+  data: TransactionCreatedEventV1;
+  retry_limit: number;
+  retry_delay: number;
+  retry_backoff: boolean;
+  dead_letter: string | null;
+  state: string;
+}
+
+describeWithQueue("TransactionCreated publisher (Postgres ledger + queue)", () => {
+  const databaseUrl = TEST_DATABASE_URL as string;
+  const queueUrl = TEST_QUEUE_DATABASE_URL as string;
+
+  let app: FastifyInstance;
+  let prisma: PrismaClient;
+  let queue: Pool;
+  let publisher: TransactionPublisher;
+  let service: IngestService;
+
+  async function post(payload: object): Promise<LightMyRequestResponse> {
+    return app.inject({ method: "POST", url: "/transactions", payload });
+  }
+
+  async function queueTableExists(): Promise<boolean> {
+    const { rows } = await queue.query<{ exists: boolean }>(
+      "SELECT to_regclass('pgboss.job') IS NOT NULL AS exists",
+    );
+    return rows[0]?.exists === true;
+  }
+
+  async function jobs(): Promise<QueueJobRow[]> {
+    if (!(await queueTableExists())) {
+      return [];
+    }
+    const { rows } = await queue.query<QueueJobRow>(
+      `SELECT id, name, data, retry_limit, retry_delay, retry_backoff, dead_letter, state
+         FROM pgboss.job
+        ORDER BY created_on, id`,
+    );
+    return rows;
+  }
+
+  /** Events keyed by the transaction id the consumer would upsert by. */
+  function eventsByTransaction(rows: QueueJobRow[]): Map<string, TransactionCreatedEventV1> {
+    return new Map(rows.map((row) => [row.data.transaction.id, row.data]));
+  }
+
+  beforeAll(async () => {
+    prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+    await prisma.$connect();
+    try {
+      await prisma.$queryRawUnsafe('SELECT 1 FROM "Transaction" LIMIT 1');
+    } catch (error) {
+      throw new Error(
+        "LEDGER_TEST_DATABASE_URL does not have the ledger schema; run `LEDGER_DATABASE_URL=<url> npm run db:migrate --workspace apps/ledger` first",
+        { cause: error },
+      );
+    }
+
+    queue = new Pool({ connectionString: queueUrl, max: 2 });
+    await queue.query("SELECT 1");
+
+    publisher = createPgBossPublisher({ queueDatabaseUrl: queueUrl });
+    service = createIngestService(createPrismaTransactionWriter(databaseUrl), publisher);
+    app = Fastify({ logger: false });
+    registerTransactionRoutes(app, { ingest: service });
+    await app.ready();
+  });
+
+  beforeEach(async () => {
+    await prisma.$executeRawUnsafe(
+      'TRUNCATE TABLE "Transaction", "Employee", "Merchant", "Department" CASCADE',
+    );
+    if (await queueTableExists()) {
+      await queue.query("TRUNCATE TABLE pgboss.job");
+    }
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await publisher?.close();
+    await prisma?.$disconnect();
+    await queue?.end();
+  });
+
+  it("enqueues exactly one TransactionCreated v1 event per committed transaction", async () => {
+    const response = await post({
+      transactions: [transaction("txn_a"), transaction("txn_b"), transaction("txn_c")],
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json() as IngestResponse).toEqual({ accepted: 3, rejected: 0 });
+    expect(await prisma.transaction.count()).toBe(3);
+
+    const rows = await jobs();
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.name)).toEqual([
+      TRANSACTION_CREATED_QUEUE,
+      TRANSACTION_CREATED_QUEUE,
+      TRANSACTION_CREATED_QUEUE,
+    ]);
+    expect(rows.map((row) => row.data.transaction.id).sort()).toEqual([
+      "txn_a",
+      "txn_b",
+      "txn_c",
+    ]);
+
+    for (const row of rows) {
+      expect(row.state).toBe("created");
+      expect(row.retry_limit).toBe(0);
+      expect(row.retry_delay).toBe(0);
+      expect(row.retry_backoff).toBe(false);
+      expect(row.dead_letter).toBeNull();
+      expect(row.data.eventType).toBe(TRANSACTION_CREATED_EVENT_TYPE);
+      expect(row.data.schemaVersion).toBe(TRANSACTION_CREATED_SCHEMA_VERSION);
+      expect(row.data.eventId).toMatch(UUID_PATTERN);
+      expect(new Date(row.data.publishedAt).toISOString()).toBe(row.data.publishedAt);
+    }
+    // One publish time per request, one event id per event.
+    expect(new Set(rows.map((row) => row.data.publishedAt)).size).toBe(1);
+    expect(new Set(rows.map((row) => row.data.eventId)).size).toBe(3);
+  });
+
+  it("carries the committed transaction, labels and risk-engine fields in the payload", async () => {
+    const response = await post({
+      transactions: [
+        transaction("txn_rich", {
+          occurredAt: "2025-02-03T18:05:00.000Z",
+          amountCents: 18_500,
+          currency: "EUR",
+          description: "Client dinner",
+          isStory: true,
+          employee: {
+            id: "emp_002",
+            name: "Jordan Patel",
+            departmentId: "dep_sales",
+            departmentName: "Sales",
+            seniority: "Senior",
+            country: "GB",
+          },
+          merchant: {
+            id: "mer_002",
+            name: "Acme travel 002",
+            category: "travel",
+            country: "DE",
+            approvedVendor: true,
+          },
+          riskOutcome: "bad",
+          riskType: "velocity",
+          outcomeSource: "chargeback",
+          labelMaturedAt: "2025-04-24T18:05:00.000Z",
+          riskScore: 78,
+          riskEngineVersion: "risk-engine-sim@1",
+          riskScoreAsOf: "2025-02-03T18:05:00.000Z",
+        }),
+        transaction("txn_plain"),
+      ],
+    });
+
+    expect(response.statusCode).toBe(201);
+    const events = eventsByTransaction(await jobs());
+    expect(events.size).toBe(2);
+
+    expect(events.get("txn_rich")?.transaction).toEqual({
+      id: "txn_rich",
+      occurredAt: "2025-02-03T18:05:00.000Z",
+      amountCents: 18_500,
+      currency: "EUR",
+      description: "Client dinner",
+      isStory: true,
+      employee: {
+        id: "emp_002",
+        name: "Jordan Patel",
+        departmentId: "dep_sales",
+        departmentName: "Sales",
+        seniority: "Senior",
+        country: "GB",
+      },
+      merchant: {
+        id: "mer_002",
+        name: "Acme travel 002",
+        category: "travel",
+        country: "DE",
+        approvedVendor: true,
+      },
+      riskOutcome: "bad",
+      riskType: "velocity",
+      outcomeSource: "chargeback",
+      labelMaturedAt: "2025-04-24T18:05:00.000Z",
+      riskScore: 78,
+      riskEngineVersion: "risk-engine-sim@1",
+      riskScoreAsOf: "2025-02-03T18:05:00.000Z",
+    });
+
+    // Defaults applied by the ledger, nulls preserved.
+    expect(events.get("txn_plain")?.transaction).toEqual({
+      id: "txn_plain",
+      occurredAt: "2025-01-14T10:32:00.000Z",
+      amountCents: 4_200,
+      currency: "USD",
+      description: "Team lunch",
+      isStory: false,
+      employee: {
+        id: "emp_001",
+        name: "Avery Chen",
+        departmentId: "dep_eng",
+        departmentName: "Engineering",
+        seniority: "IC",
+        country: "US",
+      },
+      merchant: {
+        id: "mer_001",
+        name: "Northwind meals 001",
+        category: "meals",
+        country: "US",
+        approvedVendor: false,
+      },
+      riskOutcome: "unknown",
+      riskType: "none",
+      outcomeSource: "pending",
+      labelMaturedAt: null,
+      riskScore: null,
+      riskEngineVersion: null,
+      riskScoreAsOf: null,
+    });
+  });
+
+  it("publishes nothing when the same batch is re-posted", async () => {
+    const batch = { transactions: [transaction("txn_a"), transaction("txn_b")] };
+    expect((await post(batch)).statusCode).toBe(201);
+    expect(await jobs()).toHaveLength(2);
+
+    const response = await post(batch);
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json() as IngestResponse).toEqual({ accepted: 0, rejected: 2 });
+    expect(await jobs()).toHaveLength(2);
+    expect(await prisma.transaction.count()).toBe(2);
+  });
+
+  it("publishes only the accepted rows of a mixed batch", async () => {
+    expect((await post({ transactions: [transaction("txn_a")] })).statusCode).toBe(201);
+
+    const response = await post({
+      transactions: [transaction("txn_b"), transaction("txn_a")],
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json() as IngestResponse).toEqual({ accepted: 1, rejected: 1 });
+
+    const events = eventsByTransaction(await jobs());
+    expect(events.size).toBe(2);
+    expect([...events.keys()].sort()).toEqual(["txn_a", "txn_b"]);
+  });
+
+  it("publishes nothing for a batch that fails validation", async () => {
+    const response = await post({
+      transactions: [transaction("txn_new"), transaction("txn_bad", { amountCents: -5 })],
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(await jobs()).toHaveLength(0);
+    expect(await prisma.transaction.count()).toBe(0);
+  });
+
+  it("creates the queue with retries and dead-lettering disabled", async () => {
+    expect((await post({ transactions: [transaction("txn_a")] })).statusCode).toBe(201);
+
+    const { rows } = await queue.query<{
+      name: string;
+      retry_limit: number;
+      retry_delay: number;
+      retry_backoff: boolean;
+      dead_letter: string | null;
+    }>(
+      "SELECT name, retry_limit, retry_delay, retry_backoff, dead_letter FROM pgboss.queue",
+    );
+
+    expect(rows).toEqual([
+      {
+        name: TRANSACTION_CREATED_QUEUE,
+        retry_limit: 0,
+        retry_delay: 0,
+        retry_backoff: false,
+        dead_letter: null,
+      },
+    ]);
+  });
+
+  it("keeps the committed rows and answers 201 when the publish fails", async () => {
+    const failingPublisher = createPgBossPublisher({ queueDatabaseUrl: UNREACHABLE_QUEUE_URL });
+    const logged: { context: Record<string, unknown>; message: string }[] = [];
+    const failingService = createIngestService(
+      createPrismaTransactionWriter(databaseUrl),
+      failingPublisher,
+      {
+        error(context, message) {
+          logged.push({ context, message });
+        },
+      },
+    );
+    const failingApp = Fastify({ logger: false });
+    registerTransactionRoutes(failingApp, { ingest: failingService });
+    await failingApp.ready();
+
+    try {
+      const response = await failingApp.inject({
+        method: "POST",
+        url: "/transactions",
+        payload: { transactions: [transaction("txn_lost"), transaction("txn_lost_2")] },
+      });
+
+      expect(response.statusCode).toBe(201);
+      expect(response.json() as IngestResponse).toEqual({ accepted: 2, rejected: 0 });
+
+      // The failure is surfaced (logged), not rethrown: ECONNREFUSED on port 1.
+      expect(logged).toHaveLength(1);
+      expect(logged[0].context).toMatchObject({ failed: 2, enqueued: 0 });
+      expect(logged[0].message).toContain("publish failed");
+
+      // The ledger commit stands; only the events are lost.
+      const committed = await prisma.transaction.findMany({ select: { id: true } });
+      expect(committed.map((row) => row.id).sort()).toEqual(["txn_lost", "txn_lost_2"]);
+      expect(await jobs()).toHaveLength(0);
+    } finally {
+      await failingApp.close();
+      await failingPublisher.close();
+    }
+  });
+
+  it("publishes through the built server wiring (QUEUE_DATABASE_URL from config)", async () => {
+    const server = buildServer(
+      {
+        host: "127.0.0.1",
+        port: 0,
+        ledgerDatabaseUrl: databaseUrl,
+        queueDatabaseUrl: queueUrl,
+      },
+      { logger: false },
+    );
+
+    try {
+      const response = await server.inject({
+        method: "POST",
+        url: "/transactions",
+        payload: { transactions: [transaction("txn_wired")] },
+      });
+
+      expect(response.statusCode).toBe(201);
+      expect(response.json() as IngestResponse).toEqual({ accepted: 1, rejected: 0 });
+
+      const events = eventsByTransaction(await jobs());
+      expect([...events.keys()]).toEqual(["txn_wired"]);
+    } finally {
+      await server.close();
+    }
   });
 });

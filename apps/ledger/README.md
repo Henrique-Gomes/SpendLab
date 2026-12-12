@@ -3,11 +3,12 @@
 Fastify service that owns `db-ledger`: transaction intake, the deterministic seed
 loader, the `TransactionCreated` v1 publisher, health, and reset.
 
-> **Status: phase 3.2 transaction intake.** `GET /health` and `POST /transactions`
+> **Status: phase 3.3 commit-then-publish.** `GET /health` and `POST /transactions`
 > exist, backed by the ledger Prisma schema (`prisma/ledger/schema.prisma`) and its
-> initial migration. The deterministic seed loader (3.5), the `TransactionCreated`
-> publisher (3.3), the queue probe and ledger totals (3.4), and `POST /admin/reset`
-> (3.4) are still pending. No queue dependency is installed or imported yet.
+> initial migration, and every committed row is published as one
+> `TransactionCreated` v1 event to the pg-boss queue in `db-queue`. The
+> deterministic seed loader (3.5), the queue probe and ledger totals (3.4), and
+> `POST /admin/reset` (3.4) are still pending.
 
 ## Ledger schema
 
@@ -39,12 +40,14 @@ the test files out of `dist/`.
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `LEDGER_DATABASE_URL` | yes for a healthy service | — | `db-ledger` connection string (Compose: `db-ledger` on host port `5433`) |
+| `QUEUE_DATABASE_URL` | no | — | `db-queue` connection string (Compose: `db-queue` on host port `5434`); pg-boss transport only |
 | `PORT` | no | `4010` | HTTP port |
 | `HOST` | no | `127.0.0.1` | Bind interface. Compose sets `0.0.0.0`; nothing publishes ports yet |
 
 Store URLs are service-specific so one process never guesses which store a
-shared `DATABASE_URL` meant. The queue gets its own `QUEUE_DATABASE_URL` on the
-service that talks to it (task 3.3).
+shared `DATABASE_URL` meant. A missing `QUEUE_DATABASE_URL` does not stop the
+service: intake still commits and answers 201, the publish is reported as lost,
+and `GET /health` says nothing about the queue until task 3.4 adds that probe.
 
 ## Scripts
 
@@ -66,9 +69,9 @@ Or from `apps/ledger`: `npm run dev`, `npm run build`, `npm run typecheck`,
 ## `POST /transactions`
 
 Batch transaction intake. The whole batch is validated first, then committed in
-one database transaction, then (from task 3.3) published event by event. This is
-the path the deterministic seed loader and the later tests use, so the shapes
-below are the stable contract.
+one database transaction, then published event by event. This is the path the
+deterministic seed loader and the later tests use, so the shapes below are the
+stable contract.
 
 ### Request
 
@@ -182,8 +185,8 @@ Master data is embedded in each row and derived from the batch:
 { "accepted": 2, "rejected": 0 }
 ```
 
-- `accepted` — rows inserted by this request (and, from task 3.3, the rows that get
-  one event each).
+- `accepted` — rows inserted by this request; each one gets exactly one
+  `TransactionCreated` v1 event.
 - `rejected` — rows skipped because their `id` is already committed in the ledger.
   This is the only row-level reject. The first write wins and a rejected duplicate
   is never republished.
@@ -233,15 +236,117 @@ id, and `field` is the dot path inside the row.
   master-data inserts, and transaction inserts run in one interactive Postgres
   transaction. A conflict or any write failure rolls all of it back; a request
   can never leave a partially written batch or orphan master data.
-- **No publisher here.** This task adds no pg-boss dependency, queue URL, or
-  enqueue call. `IngestService.ingest` resolves only after commit and returns the
-  committed rows in request order; task 3.3 publishes one `TransactionCreated` v1
-  event per returned row, fire-and-forget, and a publish failure must not fail the
-  request. The route depends on the `IngestService` interface, not Prisma.
+- **Commit, then publish.** `createIngestService(writer, publisher)` resolves the
+  write first and only then hands the committed rows, in request order, to the
+  publisher. The publisher is a required dependency (no silent no-op) and the
+  route depends on the `IngestService` interface, not on Prisma or the queue.
 - **Seed reuse.** Task 3.5 can call `parseIngestRequest`/`createIngestBatch` plus
   the ingest service in process for the 30,010 rows, or post batches over HTTP.
   Both paths use the same validator and atomic writer, so the seed cannot bypass
   intake.
+
+## `TransactionCreated` v1 publisher
+
+Every committed transaction becomes exactly one pg-boss job on the
+`transaction-created` queue in `db-queue`. The queue is transport only: it holds
+ingestion events and nothing else, and the ledger never reads it back.
+
+### Envelope
+
+```json
+{
+  "eventType": "TransactionCreated",
+  "schemaVersion": 1,
+  "eventId": "1f0d5b3a-4a0f-4c4e-9d1f-0a6f3f1c2b7e",
+  "publishedAt": "2025-01-14T10:32:00.120Z",
+  "transaction": {
+    "id": "txn_000001",
+    "occurredAt": "2025-01-14T10:32:00.000Z",
+    "amountCents": 4200,
+    "currency": "USD",
+    "description": "Team lunch",
+    "isStory": false,
+    "employee": {
+      "id": "emp_001",
+      "name": "Avery Chen",
+      "departmentId": "dep_eng",
+      "departmentName": "Engineering",
+      "seniority": "IC",
+      "country": "US"
+    },
+    "merchant": {
+      "id": "mer_001",
+      "name": "Northwind meals 001",
+      "category": "meals",
+      "country": "US",
+      "approvedVendor": false
+    },
+    "riskOutcome": "unknown",
+    "riskType": "none",
+    "outcomeSource": "pending",
+    "labelMaturedAt": null,
+    "riskScore": null,
+    "riskEngineVersion": null,
+    "riskScoreAsOf": null
+  }
+}
+```
+
+- `schemaVersion` is `1`. A consumer that does not know the version drops the
+  event instead of guessing at the payload.
+- `eventId` is a fresh UUID per publication and is for tracing only; it is not an
+  idempotency key. The consumer upserts by `transaction.id`.
+- `publishedAt` is ISO 8601 and is identical for every event of one request.
+- `transaction` is the committed row, with `Date` fields serialized to ISO
+  strings. It carries the employee/department and merchant master data the
+  consumer needs to build a feature row without calling back into the ledger, and
+  the label/risk-engine fields for metrics only. Labels never enter policy
+  context or the evaluator.
+- Derived analytics inputs (hour of day, spend aggregates, velocity and duplicate
+  counts, z-score, new-merchant and country-mismatch flags) are **not** in the
+  payload; simopt computes them from its own feature rows.
+
+### Queue settings
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Queue | `transaction-created` in schema `pgboss` | One purpose: ingestion events |
+| `retryLimit` | `0` (queue **and** every job) | No automatic redelivery, ever |
+| `retryDelay` / `retryBackoff` | `0` / `false` | No backoff machinery to tune |
+| Dead-letter queue | none | A failed or expired event is dropped, not moved |
+
+The per-job `retryLimit: 0` matters because `createQueue` does not rewrite the
+options of a queue that already exists: an older queue with pg-boss's default
+`retryLimit: 2` cannot resurrect retries for these events.
+
+pg-boss creates and migrates its own `pgboss` schema on the first publish, so
+`db-queue` needs no Prisma chain and no bootstrap step. The publisher connects
+lazily and is producer-only (`supervise: false`, `schedule: false`,
+`registerInstance: false`, `max: 2`).
+
+### Failure semantics
+
+Ingestion is fire-and-forget:
+
+- Publishing happens **after** the Prisma commit and never inside it. A publish
+  error cannot roll back the batch or change the response.
+- A failed publish is logged (`TransactionCreated publish failed; committed
+  transactions are retained and the events are lost`), counted in the service
+  result, and otherwise ignored. The request still answers
+  `201 { "accepted": n, "rejected": m }`.
+- There is no outbox, relay, retry, or dead-letter queue. A committed transaction
+  whose event was lost is a permanent analytics gap by design.
+- Events are inserted in chunks of 100 jobs per `insert` so a large seed batch
+  does not build one unbounded statement; a chunk that fails loses only its own
+  events.
+- A `QUEUE_DATABASE_URL` that is unset or unreachable is the same kind of
+  failure: the batch commits, the request succeeds, and the loss is logged. A
+  failed pg-boss start is not cached, so the next batch opens a fresh connection.
+
+The publisher never waits for a consumer and the ledger has no read path into the
+queue. `POST /transactions` awaits the enqueue itself (so a returned 201 means
+the events are in the queue), which is what makes the seed and the golden-path
+drain deterministic.
 
 ## `GET /health`
 
@@ -280,28 +385,48 @@ reachable.
 Unit tests need no database:
 
 ```bash
-npx vitest run apps/ledger/src/transactions
+npx vitest run apps/ledger/src/events apps/ledger/src/transactions
 ```
 
-The integration test runs only when `LEDGER_TEST_DATABASE_URL` is set and points
-at a disposable database with the ledger migration applied. It truncates the
-ledger tables between cases, so never point it at the sandbox database:
+They cover the event envelope, the publisher (lazy connect, queue options,
+one job per row, chunking, insert/start failures, missing URL, close), the
+service seam (commit order, request order, publish failure swallowed), the
+route behavior, and the intake validator.
+
+The integration suite runs only when the test URLs point at disposable
+databases: `LEDGER_TEST_DATABASE_URL` (migrated ledger schema) and, for the
+publisher cases, `QUEUE_TEST_DATABASE_URL` (empty database; pg-boss migrates its
+own schema). Both suites truncate tables between cases, so never point them at
+the sandbox databases:
 
 ```bash
 docker run -d --rm --name spendlab-ledger-test \
   -e POSTGRES_USER=verify -e POSTGRES_PASSWORD=verify -e POSTGRES_DB=ledger_verify \
   -p 127.0.0.1:55432:5432 --tmpfs /var/lib/postgresql/data postgres:16-alpine
+docker run -d --rm --name spendlab-queue-test \
+  -e POSTGRES_USER=verify -e POSTGRES_PASSWORD=verify -e POSTGRES_DB=queue_verify \
+  -p 127.0.0.1:55433:5432 --tmpfs /var/lib/postgresql/data postgres:16-alpine
 
 export LEDGER_TEST_DATABASE_URL='postgresql://verify:verify@127.0.0.1:55432/ledger_verify?schema=public'
+export QUEUE_TEST_DATABASE_URL='postgresql://verify:verify@127.0.0.1:55433/queue_verify'
 LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate --workspace apps/ledger
-LEDGER_TEST_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npx vitest run apps/ledger/src/transactions
+npx vitest run apps/ledger/src/transactions
 
-docker rm -f spendlab-ledger-test
+docker rm -f spendlab-ledger-test spendlab-queue-test
 ```
 
-Without the variable, the eight integration cases are reported as skipped and the
-unit suites (validation, routes, writer) still run. The integration suite covers a
-valid batch with master-data persistence, master-data reuse across batches,
-duplicate-id rejection, a mixed accepted/rejected batch, a malformed row that
-writes nothing, an empty batch, a master-data conflict, and the commit-before-
-return service seam.
+Both suites live in one file (`src/transactions/ingest.integration.test.ts`)
+because they truncate the same ledger tables and vitest runs test files in
+parallel. Without the variables the integration cases are reported as skipped
+and the unit suites still run.
+
+The intake cases cover a valid batch with master-data persistence, master-data
+reuse across batches, duplicate-id rejection, a mixed accepted/rejected batch, a
+malformed row that writes nothing, an empty batch, a master-data conflict, and
+the commit-before-return service seam. The publisher cases cover one event per
+committed transaction, the full payload (labels and risk-engine fields included),
+one shared `publishedAt` and unique `eventId`s per request, a re-post that
+publishes nothing, a mixed batch that publishes only the accepted row, an invalid
+batch that publishes nothing, the queue row (`retryLimit 0`, no dead-letter),
+a publish failure that keeps the committed rows and answers 201, and publication
+through the `buildServer` wiring.
