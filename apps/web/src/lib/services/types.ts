@@ -399,6 +399,28 @@ export interface IngestResponseBody {
   rejected: number;
 }
 
+/**
+ * `POST /transactions/:id/outcomes` 201 body: the committed observation.
+ *
+ * It is the *source* accepting the observation (`db-ledger.transaction_outcomes`),
+ * not the analytics replica applying it — the replica follows through the
+ * `OutcomeObserved` stream and is observed as outcome lag on the data summary.
+ * The vocabulary is the feedback endpoint's: `assumed_clean` and `pending` are
+ * read-time label states and never appear here.
+ */
+export interface OutcomeResponseBody {
+  id: string;
+  transactionId: string;
+  source: "chargeback" | "audit_finding" | "manager_override";
+  outcome: "bad" | "clean";
+  riskType: string;
+  /** ISO 8601 observation time. */
+  observedAt: string;
+  amountCents: number | null;
+  /** ISO 8601 commit time. */
+  createdAt: string;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Health                                                                      */
 /* -------------------------------------------------------------------------- */

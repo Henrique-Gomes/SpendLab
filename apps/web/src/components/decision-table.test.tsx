@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DecisionTable, EvaluationSnapshot } from "@/components/decision-table";
-import type { CompactDecisionView, FeatureDetailView } from "@/lib/ui-types";
+import { DecisionDrawer, DecisionTable, DrawerOutcomeFeedback, EvaluationSnapshot } from "@/components/decision-table";
+import type { CompactDecisionView, EvaluationDetailView, FeatureDetailView } from "@/lib/ui-types";
 
 /**
  * The simulator's decision surfaces (`transaction-outcomes` phase 3B).
@@ -149,5 +149,129 @@ describe("evaluation detail snapshot", () => {
   it("shows the row identity next to the label view", () => {
     expect(html).toContain("Jordan Ellis · Engineering · senior");
     expect(html).toContain("Northwind Software · software · US");
+  });
+});
+
+/**
+ * The drawer's **Record outcome** action (`transaction-outcomes` phase 4).
+ *
+ * The action records an observation for the selected transaction: the id is
+ * prefilled, the form is the data screen's form, and the drawer's own result —
+ * the decision, its reason, its derived label, and the replayed checks — is left
+ * exactly as it was. In particular the drawer never re-fetches or re-evaluates
+ * when an outcome is recorded; a re-run of the simulation is what picks up the
+ * new label once the outcome replica has applied it.
+ */
+describe("decision drawer outcome feedback", () => {
+  const DETAIL: EvaluationDetailView = {
+    row: DETAIL_ROW,
+    decision: {
+      action: "review",
+      primary: null,
+      matched: [],
+      suppressed: [],
+      evaluations: [],
+      approvals: [],
+      reviewTier: "manager",
+      reason: "Per-transaction cap near cap: $480 of $500",
+    },
+    policyVersion: { id: "pv_baseline", version: 1, status: "active" },
+  };
+
+  it("offers the Record outcome action for the selected transaction", () => {
+    const html = renderToStaticMarkup(
+      <DecisionDrawer
+        decision={DECISION}
+        detail={DETAIL}
+        detailLoading={false}
+        detailError={null}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(html).toContain("Outcome feedback");
+    expect(html).toContain("Record outcome");
+    // Closed by default: the action is offered, the form is not.
+    expect(html).not.toContain('value="txn_001619"');
+    expect(html).not.toContain("Observed at (UTC)");
+  });
+
+  it("prefills the selected transaction id in the same form the data screen uses", () => {
+    const html = renderToStaticMarkup(
+      <DecisionDrawer
+        decision={DECISION}
+        detail={DETAIL}
+        detailLoading={false}
+        detailError={null}
+        onClose={() => {}}
+        defaultRecordOpen
+      />,
+    );
+
+    expect(html).toContain('value="txn_001619"');
+    expect(html).toContain("Observed at (UTC)");
+    expect(html).toContain("Risk type");
+    expect(html).toContain("POST /ledger/transactions/:id/outcomes");
+    // The drawer does not invent the replica state it has not read.
+    expect(html).toContain("Replica state not read yet");
+  });
+
+  it("preserves the current simulation result while the outcome form is open", () => {
+    const html = renderToStaticMarkup(
+      <DecisionDrawer
+        decision={DECISION}
+        detail={DETAIL}
+        detailLoading={false}
+        detailError={null}
+        onClose={() => {}}
+        defaultRecordOpen
+      />,
+    );
+
+    // The decision and its read-time label are still the ones the simulation returned.
+    expect(html).toContain("Policy result");
+    expect(html).toContain("Per-transaction cap near cap: $480 of $500");
+    expect(html).toContain("Derived outcome");
+    expect(html).toContain("manager override · matured Jan 30, 2026");
+    expect(html).toContain("0 evaluated conditions");
+    // The action states the result is unchanged and points at a re-run.
+    expect(html).toContain("The result above is unchanged.");
+    expect(html).toContain("Re-run the simulation once the outcome replica has");
+    // Recording an outcome calls no evaluation, simulation, or policy endpoint.
+    expect(html).not.toContain("/api/evaluate");
+    expect(html).not.toContain("/api/simulate");
+    expect(html).not.toContain("/api/policies");
+    expect(html).not.toContain("Hypothetical result");
+  });
+
+  it("shows the replayed checks and the snapshot next to the feedback action", () => {
+    const html = renderToStaticMarkup(
+      <DecisionDrawer
+        decision={DECISION}
+        detail={DETAIL}
+        detailLoading={false}
+        detailError={null}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(html).toContain("Snapshot");
+    expect(html).toContain("Derived outcome: bad");
+    expect(html).toContain("Risk-engine score 9/100 · estimate, not ground truth");
+  });
+});
+
+describe("DrawerOutcomeFeedback", () => {
+  it("opens on demand and keeps the transaction id prefilled", () => {
+    const closed = renderToStaticMarkup(<DrawerOutcomeFeedback transactionId="txn_001619" />);
+    expect(closed).toContain("Record outcome");
+    expect(closed).not.toContain('value="txn_001619"');
+
+    const open = renderToStaticMarkup(
+      <DrawerOutcomeFeedback transactionId="txn_001619" defaultOpen />,
+    );
+    expect(open).toContain("Hide outcome form");
+    expect(open).toContain('value="txn_001619"');
+    expect(open).toContain("The result above is unchanged.");
   });
 });

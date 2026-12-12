@@ -91,6 +91,36 @@ describe("data screen manual transaction builder", () => {
     expect(html).not.toContain("Hypothetical result");
   });
 
+  it("hosts the outcome-feedback panel with the source-accepted/replica split and the current replica state", async () => {
+    vi.mocked(getDataSummary).mockResolvedValue({
+      ...SUMMARY,
+      labels: {
+        labelAsOf: "2026-02-28T23:59:59.999Z",
+        labeledRows: 30_010,
+        unknownRows: 0,
+        coverage: 1,
+      },
+    });
+    vi.mocked(listPolicies).mockResolvedValue([]);
+    vi.mocked(getSimoptHealth).mockRejectedValue(new Error("simopt is unreachable"));
+
+    const html = renderToStaticMarkup(await DataPage());
+
+    expect(html).toContain("Outcome feedback");
+    expect(html).toContain("Record an observation for a transaction");
+    expect(html).toContain("POST /ledger/transactions/:id/outcomes");
+    expect(html).toContain("Source first · replica follows");
+    expect(html).toContain("evaluates no policy");
+    expect(html).toContain("does not fabricate a label");
+    // The server-rendered replica view seeds the panel: source outcomes, replica
+    // rows, the outcome lag, and the derived label coverage are already on screen.
+    expect(html).toContain("Source outcomes");
+    expect(html).toContain("Replica rows");
+    expect(html).toContain("Label coverage");
+    expect(html).toContain("20,472");
+    expect(html).toContain("100.0%");
+  });
+
   it("shows both event streams and the outcome replica behind the labels", async () => {
     vi.mocked(getDataSummary).mockResolvedValue(SUMMARY);
     vi.mocked(listPolicies).mockResolvedValue([]);

@@ -6,10 +6,12 @@ import type { Action } from "@spendlab/domain/evaluator";
 import { classNames, dateOnly, dateTime, money, number } from "@/lib/format";
 import { derivedOutcomeDetail, riskTypeLabel } from "@/lib/outcome-view";
 import { DecisionChecks } from "@/components/decision-checks";
+import { OutcomeFeedbackForm } from "@/components/outcome-feedback";
 import {
   ActionBadge,
   ObservedOutcome,
   buttonGhostClass,
+  buttonSecondaryClass,
   cardClass,
   eyebrowClass,
   inputClass,
@@ -49,6 +51,208 @@ export function EvaluationSnapshot({ row }: { row: FeatureDetailView }) {
         </span>
       </div>
     </section>
+  );
+}
+
+/**
+ * The **Record outcome** section of the decision drawer
+ * (`transaction-outcomes` phase 4).
+ *
+ * The same shared form the data screen hosts, prefilled with the selected
+ * transaction. It is an observation, not an evaluation: the accepted `201` is the
+ * ledger source's, the outcome lag comes from the existing data summary, and the
+ * current simulation result is left exactly as it was — the operator re-runs the
+ * simulation once the replica catches up to see the derived label and metrics.
+ */
+export function DrawerOutcomeFeedback({
+  transactionId,
+  defaultOpen = false,
+}: {
+  transactionId: string;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  return (
+    <section className="rounded-xl border border-slate-200 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className={eyebrowClass}>Outcome feedback</p>
+          <p className="mt-1 text-xs leading-5 text-slate-500">
+            Record what happened to{" "}
+            <span className="font-mono text-[11px] text-slate-600">{transactionId}</span>. The ledger
+            source accepts it; the analytics replica applies it; the label follows the replica.
+          </p>
+        </div>
+        <button
+          className={buttonSecondaryClass}
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+        >
+          {open ? "Hide outcome form" : "Record outcome"}
+        </button>
+      </div>
+
+      {open ? (
+        <div className="mt-3">
+          <OutcomeFeedbackForm
+            initialTransactionId={transactionId}
+            variant="drawer"
+            readOnOpen
+            key={transactionId}
+          />
+          <p className="mt-3 rounded-xl bg-slate-50 p-3 text-[11px] leading-5 text-slate-600">
+            <span className="font-semibold text-slate-700">The result above is unchanged.</span> This
+            action records an observation; it does not re-evaluate a policy or rewrite the decision,
+            the metrics, or the label shown here. Re-run the simulation once the outcome replica has
+            caught up and the derived label and metrics will include it.
+          </p>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/**
+ * The decision drawer: one transaction's decision, checks, features, and the
+ * outcome-feedback action.
+ *
+ * Exported so its render test does not need a click: the component owns only its
+ * own presentation state and never writes to the simulation result it was given.
+ * Its feedback form is a sibling of the decision text, so recording an outcome
+ * cannot mutate the decision, the metrics, or the detail the drawer renders.
+ */
+export function DecisionDrawer({
+  decision,
+  detail,
+  detailLoading,
+  detailError,
+  onClose,
+  defaultRecordOpen = false,
+}: {
+  decision: CompactDecisionView;
+  detail: EvaluationDetailView | null;
+  detailLoading: boolean;
+  detailError: string | null;
+  onClose: () => void;
+  /** Opens the outcome form immediately; the drawer's action toggles it otherwise. */
+  defaultRecordOpen?: boolean;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <button
+        type="button"
+        aria-label="Close explanation"
+        className="absolute inset-0 bg-slate-950/30 backdrop-blur-sm"
+        onClick={onClose}
+      />
+      <aside className="scroll-area relative h-full w-full max-w-xl overflow-y-auto bg-white shadow-2xl">
+        <div className="sticky top-0 z-10 border-b border-slate-100 bg-white/95 px-5 py-4 backdrop-blur">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <p className={eyebrowClass}>Decision explanation</p>
+              <p className="mt-1 font-mono text-[11px] text-slate-400">{decision.transactionId}</p>
+            </div>
+            <button
+              type="button"
+              className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-900"
+              onClick={onClose}
+              aria-label="Close"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <ActionBadge action={decision.action} />
+            <span className="text-lg font-semibold text-slate-950">{money(decision.amountCents)}</span>
+            <span className="text-sm text-slate-500">
+              {decision.employeeName} · {decision.merchantName}
+            </span>
+          </div>
+          <p className="mt-2 text-xs text-slate-500">
+            {dateTime(decision.occurredAt)} · {decision.merchantCategory}
+            {decision.approvedVendor ? " · approved vendor" : ""}
+          </p>
+        </div>
+
+        <div className="space-y-6 p-5">
+          <section className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <p className={eyebrowClass}>Policy result</p>
+            <p className="mt-2 text-sm font-semibold text-slate-900">{decision.reason}</p>
+            <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
+              <span className="rounded-full bg-white px-2 py-1">
+                Derived outcome:{" "}
+                <span className="font-semibold capitalize">{decision.riskOutcome}</span>
+                {" · "}
+                {derivedOutcomeDetail(decision)}
+              </span>
+              <span className="rounded-full bg-white px-2 py-1">
+                Risk type: <span className="font-semibold capitalize">{riskTypeLabel(decision.riskType)}</span>
+              </span>
+              <span className="rounded-full bg-white px-2 py-1">
+                Risk score: <span className="font-semibold">{decision.riskScore}/100</span> · estimate
+              </span>
+              {decision.reviewTier ? (
+                <span className="rounded-full bg-white px-2 py-1">
+                  Tier: <span className="font-semibold capitalize">{decision.reviewTier}</span>
+                </span>
+              ) : null}
+            </div>
+            <p className="mt-3 text-[11px] leading-5 text-slate-500">
+              The label is a read-time view over the outcome replica, shown here for context only. The
+              evaluator never receives it: the decision above is a function of the feature row and the
+              policy version.
+            </p>
+          </section>
+
+          <DrawerOutcomeFeedback transactionId={decision.transactionId} defaultOpen={defaultRecordOpen} />
+
+          {detailLoading ? (
+            <div className="rounded-xl border border-slate-200 p-6 text-center text-sm text-slate-500">
+              Replaying this transaction…
+            </div>
+          ) : detailError ? (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+              {detailError}
+            </div>
+          ) : detail ? (
+            <>
+              <DecisionChecks decision={detail.decision} />
+
+              <section>
+                <p className={eyebrowClass}>Features used</p>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  {[
+                    ["Amount", money(detail.row.amountCents)],
+                    ["Employee daily", money(detail.row.employeeDailySpendCents)],
+                    ["Employee monthly", money(detail.row.employeeMonthlySpendCents)],
+                    ["Department monthly", money(detail.row.departmentMonthlySpendCents)],
+                    ["Category monthly", money(detail.row.employeeCategoryMonthlySpendCents)],
+                    ["Velocity 24h", String(detail.row.employeeTxnCount24h)],
+                    ["Velocity 7d", String(detail.row.employeeTxnCount7d)],
+                    ["Merchant 30d", String(detail.row.employeeMerchantTxnCount30d)],
+                    ["Duplicate 48h", String(detail.row.duplicateCount48h)],
+                    ["Z-score", detail.row.amountZscore.toFixed(2)],
+                    ["New merchant", detail.row.isNewMerchant ? "Yes" : "No"],
+                    ["Country mismatch", detail.row.countryMismatch ? "Yes" : "No"],
+                  ].map(([label, value]) => (
+                    <div key={label} className="rounded-lg bg-slate-50 p-3">
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
+                        {label}
+                      </p>
+                      <p className="mt-1 text-sm font-semibold text-slate-900">{value}</p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <EvaluationSnapshot row={detail.row} />
+            </>
+          ) : null}
+        </div>
+      </aside>
+    </div>
   );
 }
 
@@ -309,117 +513,13 @@ export function DecisionTable({
       </div>
 
       {selected ? (
-        <div className="fixed inset-0 z-50 flex justify-end">
-          <button
-            type="button"
-            aria-label="Close explanation"
-            className="absolute inset-0 bg-slate-950/30 backdrop-blur-sm"
-            onClick={() => setSelected(null)}
-          />
-          <aside className="scroll-area relative h-full w-full max-w-xl overflow-y-auto bg-white shadow-2xl">
-            <div className="sticky top-0 z-10 border-b border-slate-100 bg-white/95 px-5 py-4 backdrop-blur">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className={eyebrowClass}>Decision explanation</p>
-                  <p className="mt-1 font-mono text-[11px] text-slate-400">{selected.transactionId}</p>
-                </div>
-                <button
-                  type="button"
-                  className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-900"
-                  onClick={() => setSelected(null)}
-                  aria-label="Close"
-                >
-                  ✕
-                </button>
-              </div>
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <ActionBadge action={selected.action} />
-                <span className="text-lg font-semibold text-slate-950">{money(selected.amountCents)}</span>
-                <span className="text-sm text-slate-500">
-                  {selected.employeeName} · {selected.merchantName}
-                </span>
-              </div>
-              <p className="mt-2 text-xs text-slate-500">
-                {dateTime(selected.occurredAt)} · {selected.merchantCategory}
-                {selected.approvedVendor ? " · approved vendor" : ""}
-              </p>
-            </div>
-
-            <div className="space-y-6 p-5">
-              <section className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <p className={eyebrowClass}>Policy result</p>
-                <p className="mt-2 text-sm font-semibold text-slate-900">{selected.reason}</p>
-                <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-500">
-                  <span className="rounded-full bg-white px-2 py-1">
-                    Derived outcome:{" "}
-                    <span className="font-semibold capitalize">{selected.riskOutcome}</span>
-                    {" · "}
-                    {derivedOutcomeDetail(selected)}
-                  </span>
-                  <span className="rounded-full bg-white px-2 py-1">
-                    Risk type: <span className="font-semibold capitalize">{riskTypeLabel(selected.riskType)}</span>
-                  </span>
-                  <span className="rounded-full bg-white px-2 py-1">
-                    Risk score: <span className="font-semibold">{selected.riskScore}/100</span> · estimate
-                  </span>
-                  {selected.reviewTier ? (
-                    <span className="rounded-full bg-white px-2 py-1">
-                      Tier: <span className="font-semibold capitalize">{selected.reviewTier}</span>
-                    </span>
-                  ) : null}
-                </div>
-                <p className="mt-3 text-[11px] leading-5 text-slate-500">
-                  The label is a read-time view over the outcome replica, shown here for context only. The
-                  evaluator never receives it: the decision above is a function of the feature row and the
-                  policy version.
-                </p>
-              </section>
-
-              {detailLoading ? (
-                <div className="rounded-xl border border-slate-200 p-6 text-center text-sm text-slate-500">
-                  Replaying this transaction…
-                </div>
-              ) : detailError ? (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
-                  {detailError}
-                </div>
-              ) : detail ? (
-                <>
-                  <DecisionChecks decision={detail.decision} />
-
-                  <section>
-                    <p className={eyebrowClass}>Features used</p>
-                    <div className="mt-3 grid grid-cols-2 gap-2">
-                      {[
-                        ["Amount", money(detail.row.amountCents)],
-                        ["Employee daily", money(detail.row.employeeDailySpendCents)],
-                        ["Employee monthly", money(detail.row.employeeMonthlySpendCents)],
-                        ["Department monthly", money(detail.row.departmentMonthlySpendCents)],
-                        ["Category monthly", money(detail.row.employeeCategoryMonthlySpendCents)],
-                        ["Velocity 24h", String(detail.row.employeeTxnCount24h)],
-                        ["Velocity 7d", String(detail.row.employeeTxnCount7d)],
-                        ["Merchant 30d", String(detail.row.employeeMerchantTxnCount30d)],
-                        ["Duplicate 48h", String(detail.row.duplicateCount48h)],
-                        ["Z-score", detail.row.amountZscore.toFixed(2)],
-                        ["New merchant", detail.row.isNewMerchant ? "Yes" : "No"],
-                        ["Country mismatch", detail.row.countryMismatch ? "Yes" : "No"],
-                      ].map(([label, value]) => (
-                        <div key={label} className="rounded-lg bg-slate-50 p-3">
-                          <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
-                            {label}
-                          </p>
-                          <p className="mt-1 text-sm font-semibold text-slate-900">{value}</p>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-
-                  <EvaluationSnapshot row={detail.row} />
-                </>
-              ) : null}
-            </div>
-          </aside>
-        </div>
+        <DecisionDrawer
+          decision={selected}
+          detail={detail}
+          detailLoading={detailLoading}
+          detailError={detailError}
+          onClose={() => setSelected(null)}
+        />
       ) : null}
     </>
   );

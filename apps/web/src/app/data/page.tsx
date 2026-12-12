@@ -3,8 +3,10 @@ import type { Calibration } from "@spendlab/domain/calibration";
 import { getDataSummary, getSimoptHealth, listPolicies } from "@/lib/services";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
+import { outcomeReplicaView } from "@/lib/outcome-feedback";
 import { pipelinePanel } from "@/lib/pipeline";
 import { ManualTransactionBuilder } from "@/components/manual-transaction-builder";
+import { OutcomeFeedbackPanel } from "@/components/outcome-feedback";
 import { PipelinePanel } from "@/components/pipeline-panel";
 import { ResetButton } from "@/components/reset-button";
 import { MetricCard, PageHeader, cardClass, eyebrowClass, monoClass } from "@/components/ui";
@@ -77,6 +79,14 @@ export default async function DataPage() {
           the accepted response plus the pipeline numbers the 201 cannot know. */}
       <div className="mt-6">
         <ManualTransactionBuilder />
+      </div>
+
+      {/* The outcome half of the demo (`transaction-outcomes` phase 4): record an
+          observation for a transaction, then watch the outcome replica's lag and
+          the derived label coverage. The numbers above are the server-rendered
+          read; the panel re-reads them on demand and never polls. */}
+      <div className="mt-6">
+        <OutcomeFeedbackPanel initial={outcomeReplicaView(summary)} />
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[1.2fr_0.8fr]">
