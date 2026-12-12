@@ -5,16 +5,18 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.2 control schema.** Only `GET /health` exists as a route.
-> `prisma/analytics/schema.prisma` and `prisma/control/schema.prisma` (each with
-> its initial migration) define the `db-analytics` and `db-control` stores and
-> their dedicated Prisma clients, and
+> **Status: phase 4.3 ingestion consumer.** `GET /health` is the only route so
+> far. `prisma/analytics/schema.prisma` and `prisma/control/schema.prisma` (each
+> with its initial migration) define the `db-analytics` and `db-control` stores
+> and their dedicated Prisma clients, and
 > `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
-> `npm run db:generate:control` / `npm run db:migrate:control` operate them.
-> The pg-boss consumer, feature pipeline, watermark/lag reporting, policy API,
-> simulation, evaluation, optimization, `POST /admin/drain`, and
-> `POST /admin/reset` still land later in task group 4 of
-> `split-ledger-and-simopt`.
+> `npm run db:generate:control` / `npm run db:migrate:control` operate them. The
+> `TransactionCreated` v1 consumer reads `db-queue` in ordered micro-batches and
+> upserts `PolicyFeatureRow` plus the `IngestState` watermark, but the computed
+> features are still deterministic placeholders: the feature pipeline and its
+> parity test are task 4.4, watermark/lag reporting is 4.5, `POST /admin/drain`
+> and `POST /admin/reset` are 4.6, and the policy/simulation/optimization API is
+> 4.7.
 
 ## Environment
 
@@ -107,6 +109,82 @@ Like the analytics schema, the control schema generates its own client into
 `apps/simopt/generated/control` (gitignored) and is imported through the
 `#prisma/control` subpath, so control, analytics, the ledger client, and the root
 client stay separate clients of separate stores.
+
+## Ingestion consumer
+
+`src/ingest/` consumes `TransactionCreated` v1 events from the
+`transaction-created` queue in `db-queue` and maintains `db-analytics`.
+
+Contract with the ledger:
+
+- one pg-boss job per committed transaction, `data` is the v1 envelope
+  (`eventType`, `schemaVersion`, `eventId`, `publishedAt`, `transaction`);
+- the queue is created with `retryLimit: 0`, no retry delay and no dead-letter
+  queue, so a failed job is terminal. The consumer re-asserts those options when
+  it boots first; pg-boss never rewrites an existing queue;
+- ingestion is fire-and-forget. There is no outbox, retry, or backoff on either
+  side, a dropped event is a permanent gap, and a duplicate delivery must be
+  harmless.
+
+What the consumer does with a fetched micro-batch (`DEFAULT_MICRO_BATCH_SIZE`
+= 100 jobs, `DEFAULT_POLL_INTERVAL_MS` = 1000 ms between empty polls):
+
+1. **Validate.** `parseTransactionCreatedEvent` narrows the stored `jsonb`.
+   An unknown `schemaVersion` is dropped as `UNKNOWN_SCHEMA_VERSION`; a v1
+   envelope with a missing or malformed field is dropped as `INVALID_EVENT`
+   with the offending field path. Neither throws: the job is completed without a
+   write and the rest of the batch continues.
+2. **Order.** The batch is sorted by `occurredAt` and then by transaction id —
+   the reference pipeline's comparator — before it is applied, because pg-boss
+   delivers in queue order, not occurrence order. Ordering is per batch, so a
+   late batch is still late.
+3. **Apply.** `createPrismaFeatureStore` upserts every row by `transactionId`
+   and advances `IngestState` (`id = 'current'`) in **one** Postgres
+   transaction. Duplicate deliveries update the same row; a dropped event never
+   advances the watermark; `processedEventCount` counts applied events and only
+   ever increments, `lastProcessedEventAt` keeps the newest `publishedAt` it has
+   processed, and `lastEventId` names the event carrying that time.
+
+`PolicyFeatureRow` columns are filled from the payload (identity, occurrence
+time, amount/currency, employee/department, merchant/category/country/approved
+vendor, story flag, label fields, risk-engine fields) plus the simple UTC time
+features (`hourOfDay`, `dayOfWeek`, `isWeekend`). The computed
+aggregate/velocity/duplicate/z-score/new-merchant columns are **deterministic
+placeholders** in this sub-task and are not parity values: the spend aggregates
+count only the current transaction, the velocity and duplicate counts are `0`,
+`amountZscore` is `0`, and `isNewMerchant` is `false`. `countryMismatch` is
+derived from the payload (`employee.country !== merchant.country`). Task 4.4
+replaces the placeholders with the recomputed pipeline and owns parity.
+
+Lifecycle (all in `createIngestionConsumer`):
+
+| Member | Behavior |
+| --- | --- |
+| `start()` | Connects and starts the poll loop. Returns `{ started: true }`, or `{ started: false, reason: "disabled" }` when `QUEUE_DATABASE_URL` or `ANALYTICS_DATABASE_URL` is unset, or `{ started: false, reason: "failed" }` when the queue cannot be reached. Never throws; a failed start is not cached. |
+| `stop()` | Stops the loop (cutting an idle wait short), waits for the in-flight batch, and closes the queue client. Idempotent. |
+| `pollOnce()` | Fetches and applies exactly one ordered micro-batch and returns `{ received, processed, dropped }`. Used by tests, and the seam `POST /admin/drain` will use. |
+| `state` | `"running"` while the loop is active, `"stopped"` otherwise. |
+
+The server calls `start()` after `listen` and `stop()` from its Fastify
+`onClose` hook, so a missing or unreachable store never stops the process: the
+service boots, `/health` reports the store down, and no worker runs.
+
+### Consumer integration suite
+
+`src/ingest/ingest.integration.test.ts` needs a disposable `db-analytics` (with
+the analytics migration applied) and an empty `db-queue`, and is skipped
+otherwise:
+
+```bash
+ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
+ANALYTICS_TEST_DATABASE_URL=postgresql://... QUEUE_TEST_DATABASE_URL=postgresql://... \
+  npx vitest run apps/simopt/src/ingest
+```
+
+The cases cover duplicate delivery (one row), out-of-order delivery within a
+batch (processed in occurrence order), unknown schema version, invalid payloads,
+watermark monotonicity, the full row mapping, and the batch size. Each case
+truncates both stores, so neither URL may point at the sandbox databases.
 
 ## `GET /health`
 

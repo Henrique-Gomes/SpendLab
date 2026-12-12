@@ -1,0 +1,412 @@
+/**
+ * pg-boss consumer for `TransactionCreated` v1 events.
+ *
+ * The consumer reads the `transaction-created` queue from `db-queue`, validates
+ * each payload, re-orders the micro-batch by occurrence time, and applies it to
+ * the analytics store. Ingestion is fire-and-forget (no outbox, retry, DLQ, or
+ * backoff), so the consumer's job is to be *idempotent and loss tolerant*, not to
+ * guarantee delivery:
+ *
+ * - **Micro-batches.** Each poll fetches at most `batchSize` jobs. pg-boss
+ *   delivers in queue order, which is not occurrence order, so the batch is
+ *   sorted by `occurredAt` and then by transaction id *before* it is applied.
+ *   The comparator matches the reference pipeline
+ *   (`occurredAt` ascending, `transactionId.localeCompare`) so the velocity,
+ *   duplicate, and history features task 4.4 recomputes from persisted rows see
+ *   the same sequence the batch pipeline saw.
+ * - **Drop, never crash.** An unknown `schemaVersion` or an invalid payload is
+ *   logged and its job is completed without a write. The rest of the batch is
+ *   processed normally, and the watermark does not advance for a dropped event:
+ *   a dropped event is a permanent gap, which is exactly what makes lag visible.
+ * - **One transaction per batch.** The rows and the `IngestState` watermark are
+ *   written together; if the analytics store rejects the batch the jobs are
+ *   failed (no retry, `retryLimit: 0`) and the poll loop logs and continues.
+ *
+ * Lifecycle: `start()` connects and runs the poll loop, `stop()` stops the loop
+ * and closes the queue client. Both are idempotent, and both are no-ops when a
+ * store URL is missing — a service without `QUEUE_DATABASE_URL` or
+ * `ANALYTICS_DATABASE_URL` boots, reports the store down in `/health`, and never
+ * starts a worker. `pollOnce()` processes exactly one micro-batch and is the
+ * deterministic seam for tests (and for `POST /admin/drain` later).
+ */
+
+import { PgBoss, type ConstructorOptions, type Queue, type StopOptions } from "pg-boss";
+import { parseTransactionCreatedEvent, TRANSACTION_CREATED_QUEUE, type IngestedEvent } from "./event.js";
+import { buildFeatureRow } from "./feature-row.js";
+import type { FeatureStore, IngestProgress } from "./store.js";
+
+/** Jobs per ordered micro-batch. */
+export const DEFAULT_MICRO_BATCH_SIZE = 100;
+
+/** Idle wait before the next fetch when the queue came back empty. */
+export const DEFAULT_POLL_INTERVAL_MS = 1_000;
+
+/** Schema pg-boss owns inside `db-queue`. */
+export const QUEUE_SCHEMA = "pgboss";
+
+/** Application name reported by the consumer's connections. */
+export const QUEUE_APPLICATION_NAME = "spendlab-simopt-consumer";
+
+/**
+ * Queue settings, mirrored from the ledger's publisher so a consumer that boots
+ * first creates the queue with the same no-retry contract. `deadLetter` is
+ * deliberately absent: a failed job is terminal.
+ */
+export const TRANSACTION_QUEUE_OPTIONS: Omit<Queue, "name"> = {
+  retryLimit: 0,
+  retryDelay: 0,
+  retryBackoff: false,
+};
+
+/** Bounds how long an unreachable queue can hold the start of the consumer. */
+export const QUEUE_CONNECTION_TIMEOUT_MS = 5_000;
+
+/** Bounds a hung queue statement (fetch, complete, fail). */
+export const QUEUE_STATEMENT_TIMEOUT_MS = 15_000;
+
+/** How long `stop()` waits for pg-boss to close its pool. */
+export const QUEUE_STOP_TIMEOUT_MS = 5_000;
+
+/** Minimal logger seam; `app.log` satisfies it. */
+export interface ConsumerLogger {
+  info(context: Record<string, unknown>, message: string): void;
+  warn(context: Record<string, unknown>, message: string): void;
+  error(context: Record<string, unknown>, message: string): void;
+}
+
+/** The slice of a fetched pg-boss job the consumer reads. */
+export interface FetchedJob {
+  id: string;
+  /** The stored `TransactionCreated` envelope, validated before use. */
+  data: unknown;
+}
+
+/**
+ * The slice of pg-boss the consumer uses. Narrowing it keeps the lifecycle
+ * testable without a database.
+ */
+export interface QueueConsumerClient {
+  start(): Promise<unknown>;
+  createQueue(name: string, options?: Omit<Queue, "name">): Promise<void>;
+  fetch(name: string, options?: { batchSize?: number }): Promise<FetchedJob[]>;
+  complete(name: string, ids: string[]): Promise<unknown>;
+  fail(name: string, ids: string[], data?: unknown): Promise<unknown>;
+  stop(options?: StopOptions): Promise<void>;
+  on(event: "error", handler: (error: unknown) => void): unknown;
+}
+
+export interface IngestionConsumerOptions {
+  /** `QUEUE_DATABASE_URL`; `undefined` disables the consumer. */
+  queueDatabaseUrl: string | undefined;
+  /** Analytics sink. `configured: false` also disables the consumer. */
+  store: FeatureStore;
+  logger?: ConsumerLogger;
+  /** Jobs per micro-batch; defaults to `DEFAULT_MICRO_BATCH_SIZE`. */
+  batchSize?: number;
+  /** Idle poll interval; defaults to `DEFAULT_POLL_INTERVAL_MS`. */
+  pollIntervalMs?: number;
+  /** Feature version stamped on the rows; defaults to the pipeline's version. */
+  featureVersion?: string;
+  /** Test seam: replace the pg-boss client factory. */
+  createClient?: (connectionString: string) => QueueConsumerClient;
+}
+
+/** What one poll did. */
+export interface BatchOutcome {
+  /** Jobs fetched from the queue. */
+  received: number;
+  /** Events applied to the analytics store. */
+  processed: number;
+  /** Events dropped as unknown-version or invalid. */
+  dropped: number;
+}
+
+/** Result of `start()`. The consumer never throws on a missing or dead queue. */
+export type ConsumerStartResult =
+  | { started: true }
+  | { started: false; reason: "disabled" | "failed"; detail: string };
+
+/** Lifecycle state. `running` means the poll loop is active. */
+export type IngestionConsumerState = "stopped" | "running";
+
+/** The lifecycle the server wires to `listen` and `close`. */
+export interface IngestionConsumer {
+  readonly state: IngestionConsumerState;
+  start(): Promise<ConsumerStartResult>;
+  stop(): Promise<void>;
+  /** Fetch and apply exactly one ordered micro-batch. */
+  pollOnce(): Promise<BatchOutcome>;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Production client: a worker-only pg-boss instance on `db-queue`.
+ *
+ * Instance registration and schedules are off (nothing to register and nothing
+ * to schedule); supervision stays on because it owns queue maintenance —
+ * expiring jobs of a crashed consumer, pruning archived jobs, keeping the queue
+ * statistics the integration test reads.
+ */
+function createPgBossConsumerClient(connectionString: string): QueueConsumerClient {
+  const options: ConstructorOptions = {
+    connectionString,
+    schema: QUEUE_SCHEMA,
+    application_name: QUEUE_APPLICATION_NAME,
+    max: 3,
+    connectionTimeoutMillis: QUEUE_CONNECTION_TIMEOUT_MS,
+    options: `-c statement_timeout=${QUEUE_STATEMENT_TIMEOUT_MS}`,
+    schedule: false,
+    registerInstance: false,
+  };
+  const boss = new PgBoss(options);
+
+  return {
+    start: async () => {
+      await boss.start();
+    },
+    createQueue: async (name, queueOptions) => {
+      await boss.createQueue(name, queueOptions);
+    },
+    fetch: async (name, fetchOptions) => boss.fetch(name, fetchOptions),
+    complete: async (name, ids) => boss.complete(name, ids),
+    fail: async (name, ids, data) => boss.fail(name, ids, data),
+    stop: async (stopOptions) => {
+      await boss.stop(stopOptions);
+    },
+    on: (event, handler) => boss.on(event, handler),
+  };
+}
+
+/**
+ * Order a micro-batch by occurrence time, then by transaction id.
+ *
+ * This is the reference pipeline's comparator, kept identical on purpose: within
+ * one batch, features that depend on prior rows must see the same sequence the
+ * deterministic seed produced, whatever order the queue delivered.
+ */
+export function orderByOccurrence(events: readonly IngestedEvent[]): IngestedEvent[] {
+  return [...events].sort(
+    (left, right) =>
+      left.transaction.occurredAt.getTime() - right.transaction.occurredAt.getTime() ||
+      left.transaction.id.localeCompare(right.transaction.id),
+  );
+}
+
+/** Create the queue consumer. Nothing connects until `start()` or `pollOnce()`. */
+export function createIngestionConsumer(options: IngestionConsumerOptions): IngestionConsumer {
+  const { queueDatabaseUrl, store, logger } = options;
+  const batchSize = options.batchSize ?? DEFAULT_MICRO_BATCH_SIZE;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const createClient = options.createClient ?? createPgBossConsumerClient;
+
+  let client: QueueConsumerClient | undefined;
+  let running = false;
+  let loop: Promise<void> | undefined;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let idleResolve: (() => void) | undefined;
+
+  async function stopQuietly(connection: QueueConsumerClient): Promise<void> {
+    await connection.stop({ graceful: false, timeout: QUEUE_STOP_TIMEOUT_MS }).catch((error: unknown) => {
+      logger?.error({ err: describeError(error) }, "queue client could not be stopped");
+    });
+  }
+
+  /** Connect once; a failed start leaves nothing cached so the next poll retries. */
+  async function connect(): Promise<QueueConsumerClient> {
+    if (client !== undefined) {
+      return client;
+    }
+    if (queueDatabaseUrl === undefined || queueDatabaseUrl.length === 0) {
+      throw new Error("QUEUE_DATABASE_URL is not set");
+    }
+
+    const created = createClient(queueDatabaseUrl);
+    created.on("error", (error: unknown) => {
+      logger?.error({ err: describeError(error) }, "queue client reported an error");
+    });
+
+    try {
+      await created.start();
+      // Idempotent in pg-boss; it never rewrites a queue the ledger already made.
+      await created.createQueue(TRANSACTION_CREATED_QUEUE, TRANSACTION_QUEUE_OPTIONS);
+    } catch (error) {
+      await stopQuietly(created);
+      throw error;
+    }
+
+    client = created;
+    return created;
+  }
+
+  /**
+   * The newest publication time in the batch wins the watermark.
+   *
+   * The ledger stamps one `publishedAt` per request, so a whole batch usually
+   * ties; the last event in occurrence order then names the watermark, which
+   * keeps `lastEventId` and `lastProcessedEventAt` describing the same event.
+   */
+  function progressFor(events: readonly IngestedEvent[]): IngestProgress {
+    let last = events[0];
+    for (const event of events) {
+      if (event.publishedAt.getTime() >= last.publishedAt.getTime()) {
+        last = event;
+      }
+    }
+    return {
+      processedCount: events.length,
+      lastProcessedEventAt: last.publishedAt,
+      lastEventId: last.eventId,
+    };
+  }
+
+  async function pollOnce(): Promise<BatchOutcome> {
+    const connection = await connect();
+    const jobs = await connection.fetch(TRANSACTION_CREATED_QUEUE, { batchSize });
+    if (jobs.length === 0) {
+      return { received: 0, processed: 0, dropped: 0 };
+    }
+
+    const events: IngestedEvent[] = [];
+    let dropped = 0;
+    for (const job of jobs) {
+      const parsed = parseTransactionCreatedEvent(job.data);
+      if (parsed.ok) {
+        events.push(parsed.event);
+        continue;
+      }
+      dropped += 1;
+      logger?.warn(
+        { jobId: job.id, code: parsed.code, field: parsed.field, reason: parsed.message },
+        "dropping ingestion event",
+      );
+    }
+
+    if (events.length > 0) {
+      const ordered = orderByOccurrence(events);
+      const rows = ordered.map((event) =>
+        buildFeatureRow(event, { featureVersion: options.featureVersion }),
+      );
+      try {
+        await store.applyBatch(rows, progressFor(ordered));
+      } catch (error) {
+        // The batch is lost: retryLimit is 0 by contract, so fail the jobs and
+        // let the loop keep going instead of blocking the queue behind them.
+        await connection
+          .fail(TRANSACTION_CREATED_QUEUE, jobs.map((job) => job.id), {
+            message: describeError(error),
+          })
+          .catch((failError: unknown) => {
+            logger?.error(
+              { err: describeError(failError) },
+              "failed ingestion jobs could not be marked as failed",
+            );
+          });
+        throw error;
+      }
+    }
+
+    await connection.complete(TRANSACTION_CREATED_QUEUE, jobs.map((job) => job.id));
+    return { received: jobs.length, processed: events.length, dropped };
+  }
+
+  function idle(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      idleResolve = resolve;
+      idleTimer = setTimeout(() => {
+        idleTimer = undefined;
+        idleResolve = undefined;
+        resolve();
+      }, ms);
+      idleTimer.unref();
+    });
+  }
+
+  /** Cut an idle wait short so `stop()` does not wait out the poll interval. */
+  function wake(): void {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    const resolve = idleResolve;
+    idleResolve = undefined;
+    resolve?.();
+  }
+
+  async function run(): Promise<void> {
+    while (running) {
+      try {
+        const outcome = await pollOnce();
+        // `running` is re-checked after the await: `stop()` may have landed while
+        // the fetch was in flight, and a fresh idle wait would delay it.
+        if (outcome.received === 0 && running) {
+          await idle(pollIntervalMs);
+        }
+      } catch (error) {
+        // Ingestion loss is accepted and must never stop the loop; the failed
+        // jobs stay visible in the queue and as lag in the watermark.
+        logger?.error({ err: describeError(error) }, "ingestion batch failed");
+        if (running) {
+          await idle(pollIntervalMs);
+        }
+      }
+    }
+  }
+
+  async function start(): Promise<ConsumerStartResult> {
+    if (running) {
+      return { started: true };
+    }
+    if (queueDatabaseUrl === undefined || queueDatabaseUrl.length === 0) {
+      const detail = "QUEUE_DATABASE_URL is not set";
+      logger?.warn({ envVar: "QUEUE_DATABASE_URL" }, `ingestion consumer disabled: ${detail}`);
+      return { started: false, reason: "disabled", detail };
+    }
+    if (!store.configured) {
+      const detail = "ANALYTICS_DATABASE_URL is not set";
+      logger?.warn({ envVar: "ANALYTICS_DATABASE_URL" }, `ingestion consumer disabled: ${detail}`);
+      return { started: false, reason: "disabled", detail };
+    }
+
+    try {
+      await connect();
+    } catch (error) {
+      const detail = describeError(error);
+      logger?.error({ err: detail }, "ingestion consumer could not start");
+      return { started: false, reason: "failed", detail };
+    }
+
+    running = true;
+    loop = run();
+    logger?.info({ queue: TRANSACTION_CREATED_QUEUE, batchSize, pollIntervalMs }, "ingestion consumer started");
+    return { started: true };
+  }
+
+  async function stop(): Promise<void> {
+    running = false;
+    wake();
+
+    const activeLoop = loop;
+    loop = undefined;
+    if (activeLoop !== undefined) {
+      await activeLoop;
+    }
+
+    const activeClient = client;
+    client = undefined;
+    if (activeClient !== undefined) {
+      await stopQuietly(activeClient);
+    }
+  }
+
+  return {
+    get state(): IngestionConsumerState {
+      return running ? "running" : "stopped";
+    },
+    start,
+    stop,
+    pollOnce,
+  };
+}

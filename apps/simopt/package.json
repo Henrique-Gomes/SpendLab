@@ -31,7 +31,8 @@
   "dependencies": {
     "@prisma/client": "^6.19.3",
     "fastify": "^5.12.9",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "pg-boss": "^12.41.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

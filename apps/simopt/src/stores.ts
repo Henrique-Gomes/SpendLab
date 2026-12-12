@@ -3,8 +3,8 @@
  *
  * A probe is deliberately shallow: it runs `SELECT 1` against the store so the
  * health endpoint reports connectivity only. The queue probe checks that
- * db-queue accepts a Postgres connection; the pg-boss consumer and its
- * watermark/lag reporting land in task group 4.
+ * db-queue accepts a Postgres connection; the pg-boss consumer lives in
+ * `src/ingest/` and its watermark/lag reporting is still task 4.5.
  */
 
 import { Pool } from "pg";
