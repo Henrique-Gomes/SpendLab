@@ -163,11 +163,14 @@ export function OptimizerClient() {
     setAccepting(true);
     setError(null);
     try {
-      await postJson(`/api/policies/${selectedVersion.policyId}/versions`, {
-        config: result.candidate.config,
-        note: "Accepted optimizer candidate",
-      });
-      router.push(`/policies/${selectedVersion.policyId}`);
+      const created = await postJson<{ version: { version: number } }>(
+        `/api/policies/${selectedVersion.policyId}/versions`,
+        {
+          config: result.candidate.config,
+          note: "Accepted optimizer candidate",
+        },
+      );
+      router.push(`/policies/${selectedVersion.policyId}/v/${created.version.version}`);
       router.refresh();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save the candidate.");
