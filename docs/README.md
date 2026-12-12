@@ -17,12 +17,12 @@
 
 `AGENTS.md` contains the operating rules for changing the code.
 
-## Target topology
+## Current topology
 
 `split-ledger-and-simopt` (archived) moved the system from one package to three deployables, and
-`adopt-clickhouse-analytics` (in flight) replaces the analytics Postgres store with ClickHouse. The
-result is three deployables over three Postgres stores plus ClickHouse. The in-flight change's delta
-specs are authoritative while it is open; this table is orientation only.
+`adopt-clickhouse-analytics` (archived) replaced the analytics Postgres store with ClickHouse. The
+result is three deployables over three Postgres stores plus ClickHouse. Both changes are archived;
+the current `openspec/specs/` are the baseline, and this table is orientation only.
 
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
@@ -38,13 +38,10 @@ and optimization stay synchronous with no run record, progress, or cancel. The a
 ClickHouse; the split's `db-analytics` Postgres database was removed from the runtime in phase 3.3,
 and `prisma/analytics` remains only for the rollback path (`docs/rollback-clickhouse.md`).
 
-Status: the split is archived. `adopt-clickhouse-analytics` phases 1–3 are implemented — the
-ClickHouse store, the batched consumer, the `FINAL` read path, parity, reset, the Compose/init
-switch, and the docs — so the runtime is three deployables over three Postgres stores plus
-ClickHouse. Tasks 4.1–4.3 are done: the e2e update, the full verification run, and the rollback
-verification, which rebuilt the reference feature rows in the split's Postgres adapter
-(`docs/rollback-clickhouse.md`). Only archiving remains, so
-`openspec/changes/adopt-clickhouse-analytics/` is still the authority for the analytics store.
+Status: both the split and ClickHouse changes are archived. The runtime is three deployables over
+three Postgres stores plus ClickHouse, with the ClickHouse parity, reset, Compose/init switch, e2e,
+and rollback verified. The reference feature rows are rebuilt through the split's Postgres adapter in
+the rollback path (`docs/rollback-clickhouse.md`); the delivered stack remains ClickHouse.
 
 ## Commands
 
@@ -95,4 +92,4 @@ openspec view               # dashboard
 
 ## Historical research
 
-The files in `research/` predate the stateless implementation. They are retained for rationale and scale thinking. Each file starts with a banner naming `openspec/specs/` as authoritative. Do not use them as a specification for current behavior. The service-boundary target now lives in the `split-ledger-and-simopt` change and its `adopt-clickhouse-analytics` follow-up, not in the research notes.
+The files in `research/` predate the stateless implementation. They are retained for rationale and scale thinking. Each file starts with a banner naming `openspec/specs/` as authoritative. Do not use them as a specification for current behavior. The service boundary and ClickHouse store are current; the archived changes and `docs/architecture.md` describe the delivered topology, not the research notes.

@@ -64,13 +64,13 @@ Next.js 16.5 App Router · React 19 · TypeScript strict · Fastify · Prisma 6 
 
 - `openspec/specs/` is the behavior contract. Read the relevant capability before changing code.
 - `openspec/changes/` holds planned changes. Start one with the `openspec-propose` skill; apply and archive with the matching skills.
-- `openspec/changes/split-ledger-and-simopt/` is the target topology; its delta specs are authoritative for the split until the change is archived.
+- The split and ClickHouse changes are archived under `openspec/changes/archive/`; their specs are the current baseline.
 - Validate with `openspec validate --all` before archiving.
 - `docs/` is non-spec context: demo, decisions, backlog, and historical research. Never treat it as a contract.
 
 ## Status
 
-The split is archived. `adopt-clickhouse-analytics` is in flight: phases 1–3 are done — the ClickHouse store and client, the batched consumer and `FINAL` reads, parity, reset, the Compose/init switch that removed `db-analytics` from the runtime, and the docs — and tasks 4.1–4.3 (the e2e update, the lint/typecheck/test/build/validate run, and the rollback verification) are done; only archiving remains. The rollback was verified in an isolated split-commit worktree: the Postgres adapter rebuilt 30,010 reference rows with fingerprint `63ada325…d7fb` and the documented metrics, and the delivered ClickHouse stack was left untouched — steps and evidence in `docs/rollback-clickhouse.md`. The code lives in the workspaces: `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the ledger and control Prisma chains under `prisma/` (the analytics chain is rollback-only). There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
+Both the split and ClickHouse changes are archived. The runtime is web + ledger + simopt over `db-ledger`, `db-queue` (transport), `db-control`, and ClickHouse; the e2e, ClickHouse parity, reset, and rollback are verified. The delivered code lives in `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`; the analytics chain is rollback-only. The architecture and route inventory are in `docs/architecture.md`. There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
 
 ## Commands
 

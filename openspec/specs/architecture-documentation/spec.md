@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change architecture-diagrams. Update Purpose after archive.
+Define the committed Mermaid architecture documentation for the current web + ledger + simopt system with Postgres and ClickHouse: the current topology, deployment, components, ingestion and behavior flows, data model, API inventory, current/historical/future distinctions, and source links.
 
 ## Requirements
 
