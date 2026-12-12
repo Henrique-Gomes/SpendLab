@@ -1,5 +1,24 @@
+name: spendlab
+
+# SpendLab stack (split phase 6.2): four stores, the ledger, simopt, the one-shot
+# init, and the web UI. Ledger and simopt publish no host ports; the browser
+# reaches them only through the Next rewrites on web:3000.
+#
+# Startup graph:
+#   db-ledger / db-queue / db-control / db-analytics  healthy
+#     -> ledger, simopt start (healthchecks fail until init has migrated them)
+#     -> init starts, migrates, seeds the ledger, waits for simopt health,
+#        drains, and seeds the baseline policy; then exits 0
+#     -> web starts once init exited 0 and both services are healthy
+#
+# Deviation from the pre-split "init exits before services serve" wording: the
+# services must be running before init finishes, because init calls simopt's
+# POST /admin/drain. They boot against the stores, answer 503 until the
+# migrations land, and are healthy before web is allowed to start.
+
 services:
-  db:
+  # --- stores -------------------------------------------------------------
+  db-ledger:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: spendlab
@@ -8,22 +27,153 @@ services:
     ports:
       - "5433:5432"
     volumes:
-      - spendlab-fresh-data:/var/lib/postgresql/data
+      - ledger-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U spendlab -d spendlab"]
       interval: 2s
       timeout: 3s
       retries: 30
 
+  db-queue:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spendlab
+      POSTGRES_PASSWORD: spendlab
+      POSTGRES_DB: spendlab_queue
+    ports:
+      - "5434:5432"
+    volumes:
+      - queue-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendlab -d spendlab_queue"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  db-control:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spendlab
+      POSTGRES_PASSWORD: spendlab
+      POSTGRES_DB: spendlab_control
+    ports:
+      - "5435:5432"
+    volumes:
+      - control-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendlab -d spendlab_control"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  db-analytics:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spendlab
+      POSTGRES_PASSWORD: spendlab
+      POSTGRES_DB: spendlab_analytics
+    ports:
+      - "5436:5432"
+    volumes:
+      - analytics-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spendlab -d spendlab_analytics"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # --- services -----------------------------------------------------------
+  ledger:
+    build:
+      context: .
+      target: ledger
+    environment:
+      # The ledger owns db-ledger and enqueues into db-queue. It reads neither
+      # db-control nor db-analytics.
+      LEDGER_DATABASE_URL: postgresql://spendlab:spendlab@db-ledger:5432/spendlab?schema=public
+      QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4010"
+    depends_on:
+      db-ledger:
+        condition: service_healthy
+      db-queue:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4010/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      # init applies the ledger migration before the health endpoint can answer
+      # 200; a failing probe during this window must not restart the container.
+      start_period: 180s
+    restart: unless-stopped
+
+  simopt:
+    build:
+      context: .
+      target: simopt
+    environment:
+      # simopt owns db-control and db-analytics and touches db-queue for queue
+      # operations only. LEDGER_URL is a peer URL, not a store.
+      CONTROL_DATABASE_URL: postgresql://spendlab:spendlab@db-control:5432/spendlab_control?schema=public
+      ANALYTICS_DATABASE_URL: postgresql://spendlab:spendlab@db-analytics:5432/spendlab_analytics?schema=public
+      QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
+      LEDGER_URL: http://ledger:4010
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4020"
+    depends_on:
+      db-control:
+        condition: service_healthy
+      db-analytics:
+        condition: service_healthy
+      db-queue:
+        condition: service_healthy
+      ledger:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4020/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 180s
+    restart: unless-stopped
+
+  # One-shot. Migration and seed owner; it never gets run by web.
   init:
     build:
       context: .
       target: init
-    command: sh -c "npx prisma migrate deploy && npm run db:seed"
     environment:
-      DATABASE_URL: postgresql://spendlab:spendlab@db:5432/spendlab?schema=public
+      LEDGER_DATABASE_URL: postgresql://spendlab:spendlab@db-ledger:5432/spendlab?schema=public
+      QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
+      CONTROL_DATABASE_URL: postgresql://spendlab:spendlab@db-control:5432/spendlab_control?schema=public
+      ANALYTICS_DATABASE_URL: postgresql://spendlab:spendlab@db-analytics:5432/spendlab_analytics?schema=public
+      SIMOPT_URL: http://simopt:4020
+      INIT_HEALTH_WAIT_SECONDS: "300"
+      INIT_DRAIN_TIMEOUT_SECONDS: "900"
     depends_on:
-      db:
+      db-ledger:
+        condition: service_healthy
+      db-queue:
+        condition: service_healthy
+      db-control:
+        condition: service_healthy
+      db-analytics:
         condition: service_healthy
     restart: "no"
 
@@ -31,17 +181,45 @@ services:
     build:
       context: .
       target: web
-    command: node server.js
+      args:
+        # The rewrites are compiled into the Next build; these must be the
+        # Compose service names, not localhost.
+        SIMOPT_URL: http://simopt:4020
+        LEDGER_URL: http://ledger:4010
     environment:
-      DATABASE_URL: postgresql://spendlab:spendlab@db:5432/spendlab?schema=public
       NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      # Read at request time by the server components (the rewrites are baked).
+      SIMOPT_URL: http://simopt:4020
+      LEDGER_URL: http://ledger:4010
     ports:
       - "3000:3000"
     depends_on:
-      db:
-        condition: service_healthy
       init:
         condition: service_completed_successfully
+      ledger:
+        condition: service_healthy
+      simopt:
+        condition: service_healthy
+    healthcheck:
+      # Product health path: the rewrite forwards /api/health to simopt, so a
+      # 200 proves web is serving and both hops work.
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
 
 volumes:
-  spendlab-fresh-data:
+  ledger-data:
+  queue-data:
+  control-data:
+  analytics-data:

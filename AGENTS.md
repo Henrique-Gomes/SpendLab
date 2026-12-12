@@ -134,8 +134,8 @@ Workspace commands (per-workspace scripts, per-service migrate and seed, and the
 
 ## Local notes
 
-- Target compose (phase 6): `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, and `web` 3000; ledger and simopt are internal services reached through Next rewrites. Today the pre-split compose starts only `db` on 5433.
-- Target Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`). Today it builds `init` and `web` from one Dockerfile.
+- Target compose (phase 6): `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, and `web` 3000; ledger and simopt are internal services reached through Next rewrites and publish no host ports. `docker compose up --build` runs all eight services, including the one-shot `init`.
+- Target Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`) from one shared build stage. The web target uses `apps/web/.next/standalone/apps/web/server.js`; ledger and simopt ship `dist/server.js` plus their generated Prisma clients; init carries the migrations, seeds, `tsx`, and `curl`.
 - Reset is orchestrated across ledger and simopt: purge the queue, truncate analytics and control-store drafts, truncate and reseed the ledger, republish, and drain. Drafts and activation are lost.
 - The old async scaffold was deleted. Do not reintroduce `Run`, `RunDecision`, snapshots, or a worker for simulation and optimization.
 - This machine's npm config omits dev dependencies; use `npm install --include=dev`.

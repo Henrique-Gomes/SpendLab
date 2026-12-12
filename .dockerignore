@@ -1,14 +1,33 @@
+# Docker build context. Everything the images need is regenerated inside the
+# build stage: `npm ci`, `npm run db:generate`, and `npm run build`.
 node_modules
-.next
+**/node_modules
+
+# Build output and generated clients from the host. The Prisma engines are
+# platform-specific and are generated inside the linux-musl build stage instead.
+**/.next
+**/out
+**/dist
+**/generated
+**/*.tsbuildinfo
+next-env.d.ts
+
+# Repo metadata and local tooling.
 .git
+.gitignore
 .github
+.idea
+.commandcode
+npm-debug.log*
+
+# Env files are provided by Compose, never baked into an image.
+.env
+.env.*
+
+# Docs and tooling the images do not use.
 docs
 spec
 openspec
-.commandcode
-npm-debug.log*
-.env
-.env.*
 Dockerfile
 docker-compose.yml
 README.md

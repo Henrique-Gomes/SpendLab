@@ -4,7 +4,7 @@ Corporate spending policy manager: versioned policies, a deterministic simulator
 
 Target topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over four Postgres stores. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
 
-> **Status.** This topology is the target of the active `split-ledger-and-simopt` change. The workspace, services, and schemas exist; Compose, the Dockerfile, and `scripts/e2e.ts` still describe the pre-split layout (phases 6 and 7). `apps/web` is UI-only as of task 5.4: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites. Task 1.4's check that every documented command matches `package.json` is pending.
+> **Status.** This topology is the target of the active `split-ledger-and-simopt` change. The workspace, services, schemas, multi-target Dockerfile, and eight-service Compose stack exist (phase 6); `scripts/e2e.ts` still describes the pre-split golden path (phase 7.1). `apps/web` is UI-only as of task 5.4: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites. Task 1.4's check that every documented command matches `package.json` is pending.
 
 ## Topology (target)
 
@@ -33,20 +33,28 @@ Packages and schemas:
 
 ## Run
 
-> The target stack is not built yet. The commands below are the current pre-split ones and match the root `package.json`; workspace and four-database compose commands land in the workspace and deployment phases.
+> The commands below match the root and workspace `package.json`; the task 1.4 command check and the deployment-doc pass (task 6.3, including the four URLs in `.env.example`) are still pending.
 
-Docker (one-shot migrate + seed, then the standalone web image):
+Docker (four stores, one-shot migrations + seed + drain + baseline, then the three deployables):
 
 ```bash
 docker compose up --build
 # http://localhost:3000
 ```
 
+Compose runs `db-ledger` (host 5433), `db-queue` (5434), `db-control` (5435), `db-analytics` (5436),
+`init`, `ledger`, `simopt` (neither service publishes a host port; both are reached through web's
+rewrites only), and `web` (3000). `init` applies the three migration chains, seeds the ledger through its
+ingest path, waits for simopt's health, drains the queue to zero lag, and seeds the baseline policy;
+`web` starts only after `init` exits 0 and both services are healthy. The web image bakes
+`SIMOPT_URL=http://simopt:4020` and `LEDGER_URL=http://ledger:4010` into the Next rewrites at build time
+(Compose passes both as build args) and sets the same values as runtime env for the server components.
+
 Local development:
 
 ```bash
 cp .env.example .env
-docker compose up -d db
+docker compose up -d db-ledger db-queue db-control db-analytics
 npm install --include=dev
 npm run db:generate
 npm run db:migrate
@@ -64,7 +72,7 @@ client `/api/*` calls are proxied by `next.config.ts` to simopt.
 
 Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds the current database; drafts and any activation are lost.
 
-Target after the split: `docker compose up --build` starts `db-ledger`, `db-queue`, `db-control`, `db-analytics`, `init`, `ledger`, `simopt`, and `web`; `init` exits successfully before the services serve traffic and both services are healthy before web serves. This command does not exist yet, and task 1.4's command check is pending the workspace phase.
+Compose starts all eight services. One deviation from the pre-split wording: `ledger` and `simopt` must be running before `init` finishes, because `init` calls simopt's `POST /admin/drain`; both boot against the stores (answering 503 until the migrations land) and are healthy before `web` is allowed to start.
 
 ## Demo flow
 
@@ -175,8 +183,8 @@ after task 5.4; each schema lives under `prisma/ledger`, `prisma/control`, and `
 web app has neither a Prisma dependency nor a route handler of its own.
 
 Remaining for the split: `e2e` performs the orchestrated reset and an explicit drain before its
-assertions; `docker compose up --build` starts the eight services. Task 1.4's command check against the
-workspace `package.json` files is pending.
+assertions (phase 7). Task 1.4's command check against the workspace `package.json` files and task 6.3's
+deployment docs (`.env.example` with the four database URLs) are still pending.
 
 ## Docs
 
