@@ -72,6 +72,135 @@ function metricTableRows(result: OptimizerResult) {
   ];
 }
 
+type OptimizerResultState = "already-optimal" | "feasible" | "best-effort";
+
+function classifyOptimizerResult(result: OptimizerResult): OptimizerResultState {
+  const unchangedBaseline =
+    result.warnings.includes("BASELINE_RETURNED") &&
+    result.flipped.total === 0 &&
+    result.policyDiffs.length === 0;
+  if (unchangedBaseline) return "already-optimal";
+  return result.feasibility.feasible ? "feasible" : "best-effort";
+}
+
+export function OptimizerResultCard({
+  result,
+  accepting,
+  onAccept,
+}: {
+  result: OptimizerResult;
+  accepting: boolean;
+  onAccept: () => void;
+}) {
+  const state = classifyOptimizerResult(result);
+  const alreadyOptimal = state === "already-optimal";
+
+  const eyebrow = alreadyOptimal ? "Already optimal" : state === "feasible" ? "Feasible candidate" : "Best effort";
+  const heading = alreadyOptimal
+    ? "Current policy is already optimal"
+    : state === "feasible"
+      ? "Guardrails hold"
+      : "Guardrails not met";
+  const tone =
+    state === "best-effort" ? "border-amber-200 bg-amber-50" : "border-emerald-200 bg-emerald-50";
+
+  return (
+    <div className={classNames("rounded-2xl border p-5 shadow-sm", tone)}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className={eyebrowClass}>{eyebrow}</p>
+          <h2 className="mt-1 text-xl font-semibold tracking-tight text-slate-950">{heading}</h2>
+          {alreadyOptimal ? (
+            <>
+              <p className="mt-1 text-xs text-slate-600">
+                Score {result.score.baseline} / 100 · {result.policyDiffs.length} changes ·{" "}
+                {number(result.flipped.total)} decisions flipped
+              </p>
+              <p className="mt-2 max-w-xl text-xs leading-5 text-slate-600">
+                The search found no change to the selected knobs that improves the review rate without breaking the
+                guardrails, so the current policy is already optimal. There is no candidate to accept as a draft.
+              </p>
+            </>
+          ) : (
+            <p className="mt-1 text-xs text-slate-600">
+              Score {result.score.candidate.toFixed(1)} / 100 · {result.budget.evaluations} evaluations ·{" "}
+              {(result.budget.elapsedMs / 1000).toFixed(1)}s
+            </p>
+          )}
+        </div>
+        {alreadyOptimal ? null : (
+          <button
+            className={buttonPrimaryClass}
+            type="button"
+            onClick={onAccept}
+            disabled={state !== "feasible" || accepting}
+          >
+            {accepting ? "Saving draft…" : "Accept as draft"}
+          </button>
+        )}
+      </div>
+
+      {alreadyOptimal ? (
+        <details className="mt-4 rounded-xl border border-emerald-200 bg-white/70 px-4 py-3">
+          <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-[0.12em] text-emerald-800">
+            More details
+          </summary>
+          <dl className="mt-3 grid gap-2 text-[11px] leading-5 text-slate-600">
+            <div className="flex gap-2">
+              <dt className="w-24 shrink-0 font-semibold text-slate-500">Warnings</dt>
+              <dd className="min-w-0">{result.warnings.length > 0 ? result.warnings.join(", ") : "None"}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-24 shrink-0 font-semibold text-slate-500">Violations</dt>
+              <dd className="min-w-0 text-rose-700">
+                {result.feasibility.violations.length > 0 ? result.feasibility.violations.join(", ") : "None"}
+              </dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-24 shrink-0 font-semibold text-slate-500">Review cut</dt>
+              <dd className="min-w-0">
+                Train {percent(result.feasibility.trainReviewReduction)} · validation{" "}
+                {percent(result.feasibility.validationReviewReduction)}
+              </dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="w-24 shrink-0 font-semibold text-slate-500">Budget</dt>
+              <dd className="min-w-0">
+                {result.budget.evaluations} / {result.budget.maxEvaluations} evaluations ·{" "}
+                {(result.budget.elapsedMs / 1000).toFixed(1)}s of{" "}
+                {(result.budget.maxWallClockMs / 1000).toFixed(0)}s ·{" "}
+                {result.budget.exhausted ? "exhausted" : "not exhausted"}
+              </dd>
+            </div>
+          </dl>
+        </details>
+      ) : (
+        <>
+          <div className="mt-4 grid gap-2 text-xs text-slate-600 sm:grid-cols-3">
+            <span>
+              Train review cut <strong>{percent(result.feasibility.trainReviewReduction)}</strong>
+            </span>
+            <span>
+              Validation review cut <strong>{percent(result.feasibility.validationReviewReduction)}</strong>
+            </span>
+            <span>
+              Changes <strong>{result.policyDiffs.length}</strong>
+            </span>
+          </div>
+          {result.warnings.length > 0 ? (
+            <p className="mt-3 text-[11px] text-slate-500">Warnings: {result.warnings.join(", ")}</p>
+          ) : null}
+          {result.feasibility.violations.length > 0 ? (
+            <p className="mt-2 text-[11px] font-medium text-rose-700">
+              Violations: {result.feasibility.violations.join(", ")}
+            </p>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function OptimizerClient() {
   const router = useRouter();
   const [versions, setVersions] = useState<VersionOption[]>([]);
@@ -178,6 +307,8 @@ export function OptimizerClient() {
       setAccepting(false);
     }
   };
+
+  const resultState = result ? classifyOptimizerResult(result) : null;
 
   return (
     <div>
@@ -319,54 +450,7 @@ export function OptimizerClient() {
 
           {result ? (
             <>
-              <div
-                className={classNames(
-                  "rounded-2xl border p-5 shadow-sm",
-                  result.feasibility.feasible
-                    ? "border-emerald-200 bg-emerald-50"
-                    : "border-amber-200 bg-amber-50",
-                )}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <p className={eyebrowClass}>{result.feasibility.feasible ? "Feasible candidate" : "Best effort"}</p>
-                    <h2 className="mt-1 text-xl font-semibold tracking-tight text-slate-950">
-                      {result.feasibility.feasible ? "Guardrails hold" : "Guardrails not met"}
-                    </h2>
-                    <p className="mt-1 text-xs text-slate-600">
-                      Score {result.score.candidate.toFixed(1)} / 100 · {result.budget.evaluations} evaluations ·{" "}
-                      {(result.budget.elapsedMs / 1000).toFixed(1)}s
-                    </p>
-                  </div>
-                  <button
-                    className={buttonPrimaryClass}
-                    type="button"
-                    onClick={accept}
-                    disabled={!result.feasibility.feasible || accepting}
-                  >
-                    {accepting ? "Saving draft…" : "Accept as draft"}
-                  </button>
-                </div>
-                <div className="mt-4 grid gap-2 text-xs text-slate-600 sm:grid-cols-3">
-                  <span>
-                    Train review cut <strong>{percent(result.feasibility.trainReviewReduction)}</strong>
-                  </span>
-                  <span>
-                    Validation review cut <strong>{percent(result.feasibility.validationReviewReduction)}</strong>
-                  </span>
-                  <span>
-                    Changes <strong>{result.policyDiffs.length}</strong>
-                  </span>
-                </div>
-                {result.warnings.length > 0 ? (
-                  <p className="mt-3 text-[11px] text-slate-500">Warnings: {result.warnings.join(", ")}</p>
-                ) : null}
-                {result.feasibility.violations.length > 0 ? (
-                  <p className="mt-2 text-[11px] font-medium text-rose-700">
-                    Violations: {result.feasibility.violations.join(", ")}
-                  </p>
-                ) : null}
-              </div>
+              <OptimizerResultCard result={result} accepting={accepting} onAccept={accept} />
 
               <div className={`${cardClass} overflow-hidden`}>
                 <div className="border-b border-slate-100 px-5 py-4">
@@ -463,10 +547,12 @@ export function OptimizerClient() {
                 ) : null}
               </div>
 
-              <p className="text-[11px] leading-5 text-slate-400">
-                Accept creates one draft version. It does not activate the policy. Re-simulate the draft to verify the full-data
-                result before activation.
-              </p>
+              {resultState === "already-optimal" ? null : (
+                <p className="text-[11px] leading-5 text-slate-400">
+                  Accept creates one draft version. It does not activate the policy. Re-simulate the draft to verify the full-data
+                  result before activation.
+                </p>
+              )}
             </>
           ) : null}
         </section>
