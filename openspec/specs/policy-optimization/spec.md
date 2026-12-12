@@ -111,12 +111,17 @@ The response SHALL include baseline and candidate configurations with train, val
 #### Scenario: Result can be replayed
 
 - **WHEN** a client inspects a successful result
-- **THEN** it can identify the baseline, candidate config, dataset, seed, algorithm version, and budget
+- **THEN** it can identify the baseline, candidate config, dataset, watermark, seed, algorithm version, and budget
 
 #### Scenario: Candidate score is normalized to the baseline
 
 - **WHEN** the candidate has 20.4 percent review and the baseline has 57.9 percent
 - **THEN** the candidate score is approximately 35.2
+
+#### Scenario: Stale analytics is visible
+
+- **WHEN** ingestion lags during an optimization
+- **THEN** the result reports the watermark and lag used for the search
 
 ### Requirement: Feasibility is reported explicitly
 
@@ -261,17 +266,22 @@ The optimizer screen SHALL let the operator select knobs and thresholds, run the
 
 ### Requirement: Optimization is deterministic under a fixed evaluation budget
 
-For the same baseline, rows, selected knobs, thresholds, and evaluation budget, the optimizer SHALL return the same candidate, diffs, flips, and history. The wall-clock budget MAY truncate the search, so identical results are guaranteed only when the evaluation budget is the binding limit.
+For the same baseline, analytics rows, selected knobs, thresholds, and evaluation budget, the optimizer SHALL return the same candidate, diffs, flips, and history. The wall-clock budget MAY truncate the search, so identical results are guaranteed only when the evaluation budget is the binding limit.
 
 #### Scenario: Repeat run is identical
 
-- **WHEN** the same request is sent twice with the same evaluation budget
+- **WHEN** the same request is sent twice with the same evaluation budget against unchanged analytics rows
 - **THEN** the candidate and history are identical
 
 #### Scenario: Wall-clock truncation can vary
 
 - **WHEN** the wall-clock budget is the binding limit
 - **THEN** the result may differ because the search stopped at a different evaluation
+
+#### Scenario: Changed analytics state is a different input
+
+- **WHEN** ingestion has advanced between two optimizer runs
+- **THEN** the results may differ and each response identifies its own watermark
 
 ### Requirement: Optimizer accept opens the created draft
 
