@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getPolicy } from "@/lib/policies";
+import { getPolicy } from "@/lib/services";
 import { POLICY_STATUS } from "@spendlab/domain/policy-lifecycle";
 import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { ActivateButton } from "@/components/activate-button";
@@ -15,6 +15,9 @@ export default async function PolicyVersionPage({
   params: Promise<{ id: string; version: string }>;
 }) {
   const { id, version } = await params;
+  // `GET /api/policies/:id`: the helper resolves `null` on the service's
+  // `404 POLICY_NOT_FOUND`, which is this route's not-found page. The editor and
+  // the activation button stay client components calling the proxied `/api/*`.
   const policy = await getPolicy(id);
   if (!policy) notFound();
 

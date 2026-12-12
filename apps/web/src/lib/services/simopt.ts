@@ -1,10 +1,11 @@
 /**
  * Simopt service reads for the web UI.
  *
- * These are the HTTP equivalents of the policy/summary helpers the six server
- * components import from Prisma today (`@/lib/policies`, `@/lib/dataset`, the
- * `app/api/data/summary` route). Task 5.2 switches the pages over; until then
- * nothing imports them and the pre-split handlers stay in place.
+ * These are the HTTP equivalents of the Prisma helpers the six server
+ * components used to import (`@/lib/policies`, `@/lib/dataset`, the
+ * `app/api/data/summary` route). Tasks 5.2a/5.2b switched every page over, so
+ * these helpers are the web app's only read path into simopt; the pre-split
+ * route handlers and libs stay in place, shadowed by the rewrites, until 5.4.
  *
  * Base URL: `SIMOPT_URL`, default `http://127.0.0.1:4020` (the service's own
  * default port). Server components call the service directly — they must not

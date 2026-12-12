@@ -51,10 +51,18 @@ const nextConfig: NextConfig = {
    * The ledger rewrite strips the prefix: `/ledger/health` is the ledger
    * service's own `GET /health`, and `/ledger/admin/reset` its
    * `POST /admin/reset`. The query string and the method are forwarded as-is.
+   *
+   * `/api/health` is the one product path that is not an `/api/*` service path:
+   * simopt serves health at `/health`, so without this first, exact entry the
+   * general rewrite would ask for simopt's `/api/health` and answer 404. It comes
+   * before the wildcard because an external rewrite ends route resolution at the
+   * first match (`next/dist/server/lib/router-utils/resolve-routes.js`); the
+   * product path is what `scripts/e2e.ts` and the README document.
    */
   rewrites() {
     return {
       beforeFiles: [
+        { source: "/api/health", destination: `${SIMOPT_URL}/health` },
         { source: "/api/:path*", destination: `${SIMOPT_URL}/api/:path*` },
         { source: "/ledger/:path*", destination: `${LEDGER_URL}/:path*` },
       ],

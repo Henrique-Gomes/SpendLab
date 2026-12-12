@@ -1,9 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getPolicy } from "@/lib/policies";
+import { comparePolicyVersions, getPolicy } from "@/lib/services";
 import type { Metrics } from "@spendlab/domain/metrics";
-import { diffPolicy } from "@spendlab/domain/diff";
-import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, percent } from "@/lib/format";
 import { VersionDiffTable } from "@/components/version-diff";
 import {
@@ -67,6 +65,9 @@ export default async function ComparePage({
 }) {
   const { id } = await params;
   const query = await searchParams;
+  // `GET /api/policies/:id`: the helper resolves `null` on the service's
+  // `404 POLICY_NOT_FOUND`, which is this route's not-found page. The version
+  // history it carries is what the `from`/`to` defaults below resolve against.
   const policy = await getPolicy(id);
   if (!policy || policy.versions.length === 0) notFound();
 
@@ -78,11 +79,16 @@ export default async function ComparePage({
   const toVersion = policy.versions.find((version) => version.version === toNumber) ?? policy.versions[0];
   if (!fromVersion || !toVersion) notFound();
 
-  const fromConfig = parsePolicyConfig(fromVersion.config);
-  const toConfig = parsePolicyConfig(toVersion.config);
-  const diffs = diffPolicy(fromConfig, toConfig);
-  const fromMetrics = fromVersion.metrics as unknown as Metrics | null;
-  const toMetrics = toVersion.metrics as unknown as Metrics | null;
+  // `GET /api/policies/:id/compare?from=&to=`: the service computes the same
+  // structural `diffPolicy` between the two immutable configs and returns each
+  // side's stored metrics, so the page never parses configs to diff them.
+  const { from, to, diffs } = await comparePolicyVersions(
+    policy.id,
+    fromVersion.version,
+    toVersion.version,
+  );
+  const fromMetrics: Metrics | null = from.metrics;
+  const toMetrics: Metrics | null = to.metrics;
 
   return (
     <div>
