@@ -73,9 +73,6 @@ export const POLICIES_FAILED = "POLICIES_FAILED";
 /** A policy read failed: 500. */
 export const POLICY_READ_FAILED = "POLICY_READ_FAILED";
 
-/** Updating the policy name failed: 500. */
-export const POLICY_UPDATE_FAILED = "POLICY_UPDATE_FAILED";
-
 /** Saving a draft failed: 500. */
 export const VERSION_CREATE_FAILED = "VERSION_CREATE_FAILED";
 

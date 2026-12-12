@@ -31,6 +31,10 @@ export interface PolicyVersionResponse {
   id: string;
   policyId: string;
   version: number;
+  /** Version label (1–80 characters); metadata, not configuration. */
+  name: string;
+  /** Optional version description (at most 500 characters). */
+  description: string | null;
   /** Validated configuration; `parsePolicyConfig` re-checks it where needed. */
   config: PolicyConfig;
   configHash: string;
@@ -38,7 +42,6 @@ export interface PolicyVersionResponse {
   status: PolicyStatus;
   /** Full-dataset metrics computed when the version was created. */
   metrics: Metrics | null;
-  note: string | null;
   /** ISO 8601 creation time. */
   createdAt: string;
 }
@@ -46,8 +49,8 @@ export interface PolicyVersionResponse {
 /** A policy with its active version and its full version history. */
 export interface PolicyResponse {
   id: string;
+  /** Stable policy identity; set at creation/seed, never versioned. */
   name: string;
-  description: string | null;
   activeVersionId: string | null;
   activeVersion: PolicyVersionResponse | null;
   /**
@@ -69,10 +72,12 @@ export interface PolicyDetailBody {
   policy: PolicyResponse;
 }
 
-/** The metrics-bearing side of a structural comparison. */
+/** The metrics- and metadata-bearing side of a structural comparison. */
 export interface PolicyCompareSide {
   id: string;
   version: number;
+  name: string;
+  description: string | null;
   status: PolicyStatus;
   metrics: Metrics | null;
 }
@@ -159,10 +164,15 @@ export interface LedgerBlock {
 /** The active-policy block `GET /api/data/summary` reports. */
 export interface ActivePolicySummary {
   id: string;
+  /** Stable policy name. */
   name: string;
   activeVersion: {
     id: string;
     version: number;
+    /** Active version label. */
+    name: string;
+    /** Active version description. */
+    description: string | null;
     status: PolicyStatus;
     metrics: Metrics | null;
     configHash: string;

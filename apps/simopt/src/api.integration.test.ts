@@ -267,7 +267,7 @@ describeWithStores("simopt API against disposable stores", () => {
   /** Run `npm run db:seed:simopt` as a subprocess and read its JSON summary. */
   async function seedBaselineCommand(): Promise<{
     created: { policy: boolean; version: boolean };
-    version: { id: string; status: string; configHash: string };
+    version: { id: string; status: string; name: string; description: string | null; configHash: string };
     computedMetrics: { reviewRate: number; badApprovalRate: number; denyRate: number; reviewCostCents: number };
     dataset: { rowCount: number; labeledRows: number; coverage: number };
   }> {
@@ -448,6 +448,8 @@ describeWithStores("simopt API against disposable stores", () => {
       expect(second.version).toMatchObject({
         id: BASELINE_VERSION_ID,
         status: "active",
+        name: "Baseline",
+        description: "Baseline policy for corporate spend.",
         configHash: hashConfig(defaultPolicyConfig),
       });
       expect(round1(second.computedMetrics.reviewRate)).toBe(BASELINE_REVIEW_RATE);
@@ -506,6 +508,8 @@ describeWithStores("simopt API against disposable stores", () => {
       activeVersion: {
         id: BASELINE_VERSION_ID,
         version: 1,
+        name: "Baseline",
+        description: "Baseline policy for corporate spend.",
         status: "active",
         configHash: hashConfig(defaultPolicyConfig),
       },
@@ -544,15 +548,26 @@ describeWithStores("simopt API against disposable stores", () => {
     expect(list.body.policies[0]).toMatchObject({
       id: POLICY_ID,
       name: "Corporate spend policy",
-      description: "Baseline policy for corporate spend.",
       activeVersionId: BASELINE_VERSION_ID,
-      activeVersion: { id: BASELINE_VERSION_ID, version: 1, status: "active" },
+      activeVersion: {
+        id: BASELINE_VERSION_ID,
+        version: 1,
+        name: "Baseline",
+        description: "Baseline policy for corporate spend.",
+        status: "active",
+      },
     });
+    expect(list.body.policies[0]).not.toHaveProperty("description");
     expect(list.body.policies[0]?.versions).toHaveLength(1);
 
     const detail = await api<{ policy: PolicyRecord }>("GET", `/api/policies/${POLICY_ID}`);
     expect(detail.status).toBe(200);
     expect(detail.body.policy.id).toBe(POLICY_ID);
+    expect(detail.body.policy.name).toBe("Corporate spend policy");
+    expect(detail.body.policy.activeVersion?.name).toBe("Baseline");
+    expect(detail.body.policy.activeVersion?.description).toBe(
+      "Baseline policy for corporate spend.",
+    );
     expect(detail.body.policy.activeVersion?.config).toEqual(defaultPolicyConfig);
 
     const missing = await api<ErrorEnvelope>("GET", "/api/policies/pol_missing");
@@ -561,21 +576,26 @@ describeWithStores("simopt API against disposable stores", () => {
   });
 
   it(
-    "saves draft versions with full-dataset metrics and validates the configuration",
+    "saves named draft versions with full-dataset metrics and validates the metadata",
     async () => {
       const defaultDraft = await api<{ version: PolicyVersionRecord }>(
         "POST",
         `/api/policies/${POLICY_ID}/versions`,
-        { config: defaultPolicyConfig },
+        {
+          config: defaultPolicyConfig,
+          name: "  Same config, new label  ",
+          description: "  A named draft over the baseline configuration.  ",
+        },
       );
       expect(defaultDraft.status).toBe(201);
       expect(defaultDraft.body.version).toMatchObject({
         policyId: POLICY_ID,
         version: 2,
         status: "draft",
+        name: "Same config, new label",
+        description: "A named draft over the baseline configuration.",
         config: defaultPolicyConfig,
         configHash: hashConfig(defaultPolicyConfig),
-        note: "Draft version",
       });
       const metrics = defaultDraft.body.version.metrics as {
         total: number;
@@ -596,14 +616,15 @@ describeWithStores("simopt API against disposable stores", () => {
       const tighterDraft = await api<{ version: PolicyVersionRecord }>(
         "POST",
         `/api/policies/${POLICY_ID}/versions`,
-        { config: TIGHTER_CONFIG, note: "Tighter cap" },
+        { config: TIGHTER_CONFIG, name: "Tighter cap" },
       );
       expect(tighterDraft.status).toBe(201);
       expect(tighterDraft.body.version).toMatchObject({
         version: 3,
         status: "draft",
+        name: "Tighter cap",
+        description: null,
         configHash: hashConfig(TIGHTER_CONFIG),
-        note: "Tighter cap",
       });
 
       const invalid = await api<ErrorEnvelope>(
@@ -614,14 +635,32 @@ describeWithStores("simopt API against disposable stores", () => {
             ...defaultPolicyConfig,
             limits: { ...defaultPolicyConfig.limits, perTransactionCents: 1 },
           },
+          name: "Invalid config",
         },
       );
       expect(invalid.status).toBe(400);
       expect(invalid.body.error.code).toBe("INVALID_PAYLOAD");
       expect(Array.isArray(invalid.body.error.details)).toBe(true);
 
+      // Version metadata is required/bounded, and a rejected attempt writes nothing.
+      for (const payload of [
+        { config: defaultPolicyConfig },
+        { config: defaultPolicyConfig, name: "   " },
+        { config: defaultPolicyConfig, name: "n".repeat(81) },
+        { config: defaultPolicyConfig, name: "Draft", description: "d".repeat(501) },
+      ]) {
+        const rejected = await api<ErrorEnvelope>(
+          "POST",
+          `/api/policies/${POLICY_ID}/versions`,
+          payload,
+        );
+        expect(rejected.status).toBe(400);
+        expect(rejected.body.error.code).toBe("INVALID_PAYLOAD");
+      }
+
       const unknown = await api<ErrorEnvelope>("POST", "/api/policies/pol_missing/versions", {
         config: defaultPolicyConfig,
+        name: "Draft",
       });
       expect(unknown.status).toBe(404);
       expect(unknown.body.error.code).toBe("POLICY_NOT_FOUND");
@@ -687,14 +726,17 @@ describeWithStores("simopt API against disposable stores", () => {
       activated.body.policy.versions.find((version) => version.id === BASELINE_VERSION_ID)?.status,
     ).toBe("archived");
 
-    // The activated draft's configuration, hash, note, and metrics are unchanged.
+    // The activated draft's version metadata, configuration, hash, and metrics are unchanged.
     const activatedDraft = activated.body.policy.versions.find((version) => version.id === draft?.id);
     expect(activatedDraft).toMatchObject({
+      name: "Same config, new label",
+      description: "A named draft over the baseline configuration.",
       config: defaultPolicyConfig,
       configHash: hashConfig(defaultPolicyConfig),
-      note: "Draft version",
       metrics: draft?.metrics,
     });
+    // Activation never writes the stable policy name.
+    expect(activated.body.policy.name).toBe("Corporate spend policy");
 
     // The already-active version is idempotent.
     const again = await api<{ policy: PolicyRecord }>(
@@ -738,8 +780,8 @@ describeWithStores("simopt API against disposable stores", () => {
       `INSERT INTO "Policy" ("id", "name", "createdAt") VALUES ('pol_other', 'Other policy', now())`,
     );
     await control.query(
-      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "config", "configHash", "status", "note", "createdAt")
-       VALUES ('pv_other', 'pol_other', 1, '{}'::jsonb, 'other-hash', 'draft', 'Other', now())`,
+      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "name", "description", "config", "configHash", "status", "createdAt")
+       VALUES ('pv_other', 'pol_other', 1, 'Other', 'Other policy draft', '{}'::jsonb, 'other-hash', 'draft', now())`,
     );
     const crossPolicy = await api<ErrorEnvelope>(
       "POST",
@@ -768,9 +810,10 @@ describeWithStores("simopt API against disposable stores", () => {
       (version) => version.id === BASELINE_VERSION_ID,
     );
     expect(seededNow).toMatchObject({
+      name: seededBaseline.name,
+      description: seededBaseline.description,
       config: seededBaseline.config,
       configHash: seededBaseline.configHash,
-      note: seededBaseline.note,
       metrics: seededBaseline.metrics,
       status: "archived",
     });

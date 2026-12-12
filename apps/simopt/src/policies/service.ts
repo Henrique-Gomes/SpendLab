@@ -1,27 +1,33 @@
 /**
- * Policy use cases: list, read, rename, save a draft, activate, compare.
+ * Policy use cases: list, read, save a draft, activate, compare.
  *
  * The logic is a direct port of the pre-split `apps/web/src/lib/policies.ts`; only
  * the data access moved (control store for policies, analytics store for the
- * metrics computed when a version is saved). The behavior the contract depends on
- * is unchanged:
+ * metrics computed when a version is saved) and version metadata was added by
+ * `version-policy-metadata`. The behavior the contract depends on is:
  *
- * - versions are immutable: saving validates the fixed configuration, computes
- *   the full-dataset metrics, and inserts one new draft with the next version
- *   number, the config hash, and a note (`"Draft version"` by default);
+ * - versions are immutable: saving validates the fixed configuration and the
+ *   version metadata (name 1–80 trimmed characters, description at most 500),
+ *   computes the full-dataset metrics, and inserts one new draft with the next
+ *   version number, the config hash, and the submitted version name/description;
+ * - configuration and version metadata are separate: the config hash covers the
+ *   configuration only, and the stable policy name is never written by a version
+ *   create;
  * - the lifecycle decision is the pure `decideActivation` helper: unknown policy
  *   or version → 404, a version of another policy or a non-draft → 400, the
  *   already-active version → 200 with no write;
  * - activation archives the current active, activates the draft, and moves the
- *   policy pointer in one control-store transaction;
+ *   policy pointer in one control-store transaction; it never changes a version's
+ *   name, description, config, hash, or metrics, and never changes the policy name;
  * - compare returns the two versions and the structural `diffPolicy` output;
- * - rename (`updatePolicyName`) touches `Policy.name` only: the name is
- *   policy-level metadata, not versioned configuration, so no version is
- *   created, activated, or modified and no stored hash or metrics change.
+ * - the policy-level rename path (`PATCH /api/policies/:id`) is gone: the stable
+ *   policy name is set at policy creation/seed, and an operator names a version in
+ *   the fixed-form editor instead.
  *
  * Errors are the pre-split sentinel messages (`POLICY_NOT_FOUND`, …), which the
- * routes map to status codes and the stable envelope. A rejected name is
- * `INVALID_POLICY_NAME`, mapped to the 400 `INVALID_PAYLOAD` validation answer.
+ * routes map to status codes and the stable envelope. Rejected version metadata is
+ * `INVALID_VERSION_NAME` / `INVALID_VERSION_DESCRIPTION`, mapped to the 400
+ * `INVALID_PAYLOAD` validation answer.
  */
 
 import { randomUUID } from "node:crypto";
@@ -50,14 +56,6 @@ export interface PolicyService {
   readonly analyticsConfigured: boolean;
   list(): Promise<PolicyRecord[]>;
   get(id: string): Promise<PolicyRecord | null>;
-  /**
-   * Rename a policy: `Policy.name` only, trailing/leading whitespace removed.
-   *
-   * Throws `INVALID_POLICY_NAME` for a name that is not 1–80 characters after
-   * trimming and `POLICY_NOT_FOUND` for an unknown policy; never creates,
-   * activates, or modifies a version.
-   */
-  updatePolicyName(policyId: string, name: string): Promise<PolicyRecord>;
   /** One version in the shape simulation and evaluation read. */
   getVersion(id: string): Promise<PolicyVersionRow | null>;
   /** The data summary's active-policy block; `null` with no policy. */
@@ -65,7 +63,10 @@ export interface PolicyService {
   createVersion(params: {
     policyId: string;
     config: PolicyConfig;
-    note?: string;
+    /** Version label, 1–80 characters after trimming. Required. */
+    name: string;
+    /** Optional version description, at most 500 characters after trimming. */
+    description?: string | null;
   }): Promise<PolicyVersionRecord>;
   activate(policyId: string, versionId: string): Promise<PolicyRecord>;
   compare(
@@ -75,36 +76,62 @@ export interface PolicyService {
   ): Promise<{ from: PolicyVersionRecord; to: PolicyVersionRecord }>;
 }
 
-/** Longest accepted policy name, in characters after trimming. */
-export const POLICY_NAME_MAX_LENGTH = 80;
+/** Longest accepted version name, in characters after trimming. */
+export const VERSION_NAME_MAX_LENGTH = 80;
 
-/** Sentinel message for a rejected name; the route maps it to 400. */
-export const INVALID_POLICY_NAME = "INVALID_POLICY_NAME";
+/** Longest accepted version description, in characters after trimming. */
+export const VERSION_DESCRIPTION_MAX_LENGTH = 500;
+
+/** Sentinel message for a rejected version name; the route maps it to 400. */
+export const INVALID_VERSION_NAME = "INVALID_VERSION_NAME";
+
+/** Sentinel message for a rejected version description; the route maps it to 400. */
+export const INVALID_VERSION_DESCRIPTION = "INVALID_VERSION_DESCRIPTION";
 
 /**
- * The policy-name contract: 1–80 characters after trimming.
+ * The version-name contract: 1–80 characters after trimming.
  *
- * The route validates the `PATCH` body with this schema and the service
- * re-applies it through `normalizePolicyName`, so the HTTP layer and the use
- * case cannot drift; the web control mirrors the same 1–80 rule.
+ * This is the same rule the old policy-level name used. The route validates the
+ * create-version body with this schema and the service re-applies it through
+ * `normalizeVersionName`, so the HTTP layer and the use case cannot drift; the web
+ * editor mirrors the same 1–80 rule.
  */
-export const policyNameSchema = z
+export const versionNameSchema = z
   .string()
   .transform((value) => value.trim())
-  .refine((value) => value.length >= 1 && value.length <= POLICY_NAME_MAX_LENGTH, {
-    message: `Policy name must be 1–${POLICY_NAME_MAX_LENGTH} characters after trimming`,
+  .refine((value) => value.length >= 1 && value.length <= VERSION_NAME_MAX_LENGTH, {
+    message: `Version name must be 1–${VERSION_NAME_MAX_LENGTH} characters after trimming`,
   });
 
 /**
- * Trim and validate a policy name, returning the value to store.
- *
- * Every rejection is the same sentinel (`INVALID_POLICY_NAME`): the caller only
- * needs to know the input is not a name, and the route renders the 1–80 rule.
+ * The version-description contract: optional, at most 500 characters after
+ * trimming. An empty or whitespace-only description is stored as `null`.
  */
-export function normalizePolicyName(name: string): string {
-  const parsed = policyNameSchema.safeParse(name);
+export const versionDescriptionSchema = z
+  .string()
+  .transform((value) => value.trim())
+  .refine((value) => value.length <= VERSION_DESCRIPTION_MAX_LENGTH, {
+    message: `Version description must be at most ${VERSION_DESCRIPTION_MAX_LENGTH} characters after trimming`,
+  })
+  .transform((value) => (value.length === 0 ? null : value));
+
+/** Trim and validate a version name, returning the value to store. */
+export function normalizeVersionName(name: string): string {
+  const parsed = versionNameSchema.safeParse(name);
   if (!parsed.success) {
-    throw new Error(INVALID_POLICY_NAME);
+    throw new Error(INVALID_VERSION_NAME);
+  }
+  return parsed.data;
+}
+
+/** Trim and validate an optional version description, returning `null` when empty. */
+export function normalizeVersionDescription(description: string | null | undefined): string | null {
+  if (description === null || description === undefined) {
+    return null;
+  }
+  const parsed = versionDescriptionSchema.safeParse(description);
+  if (!parsed.success) {
+    throw new Error(INVALID_VERSION_DESCRIPTION);
   }
   return parsed.data;
 }
@@ -133,6 +160,8 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
         ? {
             id: policy.activeVersion.id,
             version: policy.activeVersion.version,
+            name: policy.activeVersion.name,
+            description: policy.activeVersion.description,
             status: policy.activeVersion.status,
             metrics: policy.activeVersion.metrics,
             configHash: policy.activeVersion.configHash,
@@ -148,17 +177,6 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
     list: () => control.listPolicies(),
 
     get: (id) => control.getPolicy(id),
-
-    async updatePolicyName(policyId: string, name: string): Promise<PolicyRecord> {
-      // Validate before the store is touched: an invalid name is a 400 whether
-      // or not the policy exists, and nothing is written for it.
-      const normalized = normalizePolicyName(name);
-      const policy = await control.updatePolicyName(policyId, normalized);
-      if (policy === null) {
-        throw new Error("POLICY_NOT_FOUND");
-      }
-      return policy;
-    },
 
     async getVersion(id: string): Promise<PolicyVersionRow | null> {
       const version = await control.getVersion(id);
@@ -176,6 +194,11 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
     activeSummary,
 
     async createVersion(params): Promise<PolicyVersionRecord> {
+      // Validate the metadata before any store or analytics read: a rejected name
+      // or description creates nothing and costs no dataset scan.
+      const name = normalizeVersionName(params.name);
+      const description = normalizeVersionDescription(params.description);
+
       const policy = await control.getPolicyRef(params.policyId);
       if (policy === null) {
         throw new Error("POLICY_NOT_FOUND");
@@ -195,15 +218,18 @@ export function createPolicyService(deps: PolicyServiceDeps): PolicyService {
         })),
       );
 
+      // The stable policy name stays on the policy row; only the new draft's
+      // version metadata is written here. The config hash excludes the metadata.
       return control.createPolicyVersion({
         id: newVersionId(),
         policyId: params.policyId,
         version: nextVersion,
+        name,
+        description,
         config,
         configHash: hashConfig(config),
         status: "draft",
         metrics,
-        note: params.note ?? "Draft version",
       });
     },
 

@@ -7,16 +7,18 @@
  * - `listPolicies` / `getPolicy` include the active version and the full version
  *   history ordered newest first (`version: "desc"`), and list by `createdAt`
  *   ascending — the pre-split dashboard's "first policy" semantics;
- * - `createPolicyVersion` inserts one immutable draft;
- * - `updatePolicyName` writes `Policy.name` only — the name is policy-level
- *   metadata, so no version row is read, created, or rewritten by a rename;
+ * - `createPolicyVersion` inserts one immutable draft with its version name and
+ *   description; the stable policy name is never written by a version create;
  * - `activateVersion` archives the current active, flips the requested version to
  *   active, and moves the policy pointer **in one transaction**, so the two
- *   sources of truth cannot disagree;
+ *   sources of truth cannot disagree. Version metadata and the stable policy name
+ *   are untouched by an activation;
  * - `seedBaseline` is the deterministic baseline writer used by
  *   `npm run db:seed:simopt` (see `src/seed/control-policy.ts`): it creates the
- *   baseline policy, version, and pointer once, and verifies rather than rewrites
- *   an existing baseline.
+ *   baseline policy, version, and pointer once, verifies an existing baseline's
+ *   configuration/hash, and repairs only the documented seed-owned metadata (the
+ *   stable policy name and the baseline version name/description) so a migrated
+ *   control store converges on the seeded baseline.
  *
  * The client is generated into the gitignored `apps/simopt/generated/control` and
  * imported lazily through `#prisma/control`, so the service boots, health
@@ -45,24 +47,30 @@ export interface NewPolicyVersion {
   id: string;
   policyId: string;
   version: number;
+  /** Version label (1–80 characters); metadata, not configuration. */
+  name: string;
+  /** Optional version description (at most 500 characters). */
+  description: string | null;
   config: unknown;
   configHash: string;
   status: string;
   metrics: unknown;
-  note: string | null;
 }
 
 /** The deterministic baseline the seed writes once. */
 export interface BaselineSeedInput {
   policyId: string;
+  /** Stable policy name (policy identity, not version metadata). */
   name: string;
-  description: string | null;
   versionId: string;
   version: number;
+  /** Baseline version label. */
+  versionName: string;
+  /** Baseline version description. */
+  versionDescription: string | null;
   config: unknown;
   configHash: string;
   metrics: unknown;
-  note: string;
 }
 
 /** What the baseline seed created, as opposed to verified. */
@@ -77,12 +85,6 @@ export interface ControlStore {
   readonly configured: boolean;
   listPolicies(): Promise<PolicyRecord[]>;
   getPolicy(id: string): Promise<PolicyRecord | null>;
-  /**
-   * Write `Policy.name` and return the policy with its active version and
-   * history. `null` when the policy does not exist; every other column, and
-   * every `PolicyVersion` row, is untouched.
-   */
-  updatePolicyName(id: string, name: string): Promise<PolicyRecord | null>;
   /** The first policy by `createdAt`, with its active version (data summary). */
   getActivePolicy(): Promise<PolicyRecord | null>;
   getVersion(id: string): Promise<PolicyVersionRecord | null>;
@@ -176,22 +178,6 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
       return policy === null ? null : asPolicy(policy);
     },
 
-    async updatePolicyName(id: string, name: string): Promise<PolicyRecord | null> {
-      const prisma = await load();
-      // `update` throws `P2025` for a missing row, so the existence check keeps
-      // "unknown policy" a `null` answer for the service's 404 path.
-      const existing = await prisma.policy.findUnique({ where: { id }, select: { id: true } });
-      if (existing === null) {
-        return null;
-      }
-      const policy = await prisma.policy.update({
-        where: { id },
-        data: { name },
-        include: POLICY_INCLUDE,
-      });
-      return asPolicy(policy);
-    },
-
     async getActivePolicy(): Promise<PolicyRecord | null> {
       const prisma = await load();
       const policy = await prisma.policy.findFirst({
@@ -250,11 +236,12 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
           id: input.id,
           policyId: input.policyId,
           version: input.version,
+          name: input.name,
+          description: input.description,
           config: input.config as Prisma.InputJsonValue,
           configHash: input.configHash,
           status: input.status,
           metrics: input.metrics as Prisma.InputJsonValue,
-          note: input.note,
         },
       });
       return asVersion(version);
@@ -306,8 +293,20 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
           if (policy === null) {
             throw new Error(`BASELINE_POLICY_MISSING: ${input.policyId} has a baseline version but no policy`);
           }
-          // Repair only a missing pointer: the version is the seeded baseline and
-          // is still active. An existing activation history is never rewritten.
+          // The seeded baseline is seed-owned: repair its documented metadata
+          // (stable policy name and baseline version name/description) so a control
+          // store migrated from the old note/description columns converges on the
+          // seeded labels. Configuration, hash, metrics, createdAt, status, and an
+          // existing activation pointer/history are never rewritten.
+          if (byId.name !== input.versionName || byId.description !== input.versionDescription) {
+            await transaction.policyVersion.update({
+              where: { id: input.versionId },
+              data: {
+                name: input.versionName,
+                description: input.versionDescription,
+              },
+            });
+          }
           if (policy.activeVersionId === null && byId.status === "active") {
             policy = await transaction.policy.update({
               where: { id: input.policyId },
@@ -315,8 +314,24 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
               include: POLICY_INCLUDE,
             });
           }
+          if (policy.name !== input.name) {
+            policy = await transaction.policy.update({
+              where: { id: input.policyId },
+              data: { name: input.name },
+              include: POLICY_INCLUDE,
+            });
+          }
+          // The version update above may have changed a row the included policy
+          // snapshot still holds; read the verified baseline back before reporting.
+          const verified = await transaction.policy.findUnique({
+            where: { id: input.policyId },
+            include: POLICY_INCLUDE,
+          });
+          if (verified === null) {
+            throw new Error(`BASELINE_POLICY_MISSING: ${input.policyId} disappeared during the seed`);
+          }
           return {
-            policy: asPolicy(policy),
+            policy: asPolicy(verified),
             created: { policy: false, version: false },
           };
         }
@@ -338,17 +353,17 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
             data: {
               id: input.policyId,
               name: input.name,
-              description: input.description,
             },
             include: POLICY_INCLUDE,
           });
           createdPolicy = true;
         } else {
           // Deterministic identity: a re-run of the seed restores the documented
-          // name and description instead of drifting with a manual edit.
+          // stable policy name instead of drifting with a manual edit. Descriptions
+          // live on versions and are never written here.
           policy = await transaction.policy.update({
             where: { id: input.policyId },
-            data: { name: input.name, description: input.description },
+            data: { name: input.name },
             include: POLICY_INCLUDE,
           });
         }
@@ -363,11 +378,12 @@ export function createPrismaControlStore(options: PrismaControlStoreOptions): Co
             id: input.versionId,
             policyId: input.policyId,
             version: input.version,
+            name: input.versionName,
+            description: input.versionDescription,
             config: input.config as Prisma.InputJsonValue,
             configHash: input.configHash,
             status: "active",
             metrics: input.metrics as Prisma.InputJsonValue,
-            note: input.note,
           },
         });
         const seeded = await transaction.policy.update({

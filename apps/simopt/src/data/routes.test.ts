@@ -102,6 +102,8 @@ const POLICY: ActivePolicySummary = {
   activeVersion: {
     id: "pv_baseline",
     version: 1,
+    name: "Baseline",
+    description: "Baseline policy for corporate spend.",
     status: "active",
     metrics: { reviewRate: 0.579 },
     configHash: "8f2c0d",

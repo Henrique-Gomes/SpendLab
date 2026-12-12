@@ -20,11 +20,12 @@ const versionOne = {
   id: "pv_1",
   policyId: "pol_1",
   version: 1,
+  name: "Baseline",
+  description: "Baseline policy.",
   config: { limits: {}, rules: {}, exceptions: {}, categories: { blocked: [] } },
   configHash: "hash_1",
   status: "active",
   metrics: null,
-  note: null,
   createdAt: "2025-01-01T00:00:00.000Z",
 };
 
@@ -40,7 +41,6 @@ const versionTwo = {
 const policy = {
   id: "pol_1",
   name: "Corporate spend",
-  description: "Baseline",
   activeVersionId: "pv_1",
   activeVersion: versionOne,
   versions: [versionTwo, versionOne],
@@ -211,8 +211,22 @@ describe("policy versions", () => {
 describe("comparePolicyVersions", () => {
   it("sends from/to as the query and returns the diff body", async () => {
     const body = {
-      from: { id: "pv_1", version: 1, status: "active", metrics: null },
-      to: { id: "pv_2", version: 2, status: "draft", metrics: null },
+      from: {
+        id: "pv_1",
+        version: 1,
+        name: "Baseline",
+        description: "Baseline policy.",
+        status: "active",
+        metrics: null,
+      },
+      to: {
+        id: "pv_2",
+        version: 2,
+        name: "Baseline",
+        description: "Baseline policy.",
+        status: "draft",
+        metrics: null,
+      },
       diffs: [{ path: "limits.perTransactionCents", before: 1, after: 2, direction: "looser", label: "Limit" }],
     };
     stubJson(body);

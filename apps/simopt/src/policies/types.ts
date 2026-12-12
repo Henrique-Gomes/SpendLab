@@ -14,6 +14,10 @@ export interface PolicyVersionRecord {
   id: string;
   policyId: string;
   version: number;
+  /** Version label (1–80 characters); metadata, not configuration. */
+  name: string;
+  /** Optional version description (at most 500 characters). */
+  description: string | null;
   /** Validated policy configuration (`PolicyConfig`); JSON in the store. */
   config: unknown;
   configHash: string;
@@ -21,15 +25,14 @@ export interface PolicyVersionRecord {
   status: string;
   /** Full-dataset metrics computed when the version was created; JSON. */
   metrics: unknown;
-  note: string | null;
   createdAt: Date;
 }
 
 /** A policy with its active version and full version history, newest first. */
 export interface PolicyRecord {
   id: string;
+  /** Stable policy identity; set at creation/seed, never versioned. */
   name: string;
-  description: string | null;
   activeVersionId: string | null;
   activeVersion: PolicyVersionRecord | null;
   versions: PolicyVersionRecord[];
@@ -61,15 +64,20 @@ export interface PolicyVersionRow {
  * The active-policy block `GET /api/data/summary` reports.
  *
  * It is deliberately narrower than `PolicyRecord`: the data screen needs the
- * policy identity and the active version's stored metrics and hash, not the whole
- * history.
+ * stable policy identity, the active version's version metadata, stored metrics,
+ * and hash, not the whole history.
  */
 export interface ActivePolicySummary {
   id: string;
+  /** Stable policy name. */
   name: string;
   activeVersion: {
     id: string;
     version: number;
+    /** Active version label. */
+    name: string;
+    /** Active version description. */
+    description: string | null;
     status: string;
     metrics: unknown;
     configHash: string;

@@ -35,6 +35,16 @@ type VersionOption = {
   version: PolicyVersionView;
 };
 
+/**
+ * The explicit version metadata an accepted optimizer candidate carries.
+ *
+ * Accepting creates one named draft at the selected policy; the operator can
+ * change the label later by saving another version in the fixed-form editor. The
+ * stable policy name is never sent or changed by this flow.
+ */
+export const OPTIMIZER_ACCEPT_VERSION_NAME = "Optimizer candidate";
+export const OPTIMIZER_ACCEPT_VERSION_DESCRIPTION = "Accepted optimizer candidate";
+
 function MetricRow({
   label,
   baseline,
@@ -349,7 +359,8 @@ export function OptimizerClient() {
         `/api/policies/${selectedVersion.policyId}/versions`,
         {
           config: result.candidate.config,
-          note: "Accepted optimizer candidate",
+          name: OPTIMIZER_ACCEPT_VERSION_NAME,
+          description: OPTIMIZER_ACCEPT_VERSION_DESCRIPTION,
         },
       );
       router.push(`/policies/${selectedVersion.policyId}/v/${created.version.version}`);
@@ -393,7 +404,7 @@ export function OptimizerClient() {
             >
               {versions.map((option) => (
                 <option key={option.version.id} value={option.version.id}>
-                  {option.policyName} · v{option.version.version} ({option.version.status})
+                  {option.policyName} · v{option.version.version} · {option.version.name} ({option.version.status})
                 </option>
               ))}
             </select>

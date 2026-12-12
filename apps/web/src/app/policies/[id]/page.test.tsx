@@ -6,16 +6,16 @@ import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import type { PolicyResponse, PolicyVersionResponse } from "@/lib/services/types";
 
 /**
- * The policy detail screen renders the stored name and offers the inline rename
- * control (`edit-policy-name`), without disturbing the existing version and
- * activation controls.
+ * The policy detail screen shows the stable policy name together with the active
+ * version's version name/description, and every history row carries its own
+ * version metadata. There is no policy-level Rename control
+ * (`version-policy-metadata` removed it).
  *
  * The web workspace runs under the node environment (no DOM), so this is the
  * render half of the UI test: the page is rendered with the service read stubbed
- * and the markup is asserted. The control's own save path is covered by
- * `src/lib/policy-name.test.ts` (validation), `src/lib/client.test.ts`
- * (`patchJson` through the same-origin path), and the e2e rename step against
- * the live stack.
+ * and the markup is asserted. The save path is covered by
+ * `src/lib/version-metadata.test.ts` (validation), `src/lib/client.test.ts`
+ * (`postJson` through the same-origin path), and the e2e version-metadata step.
  */
 
 vi.mock("@/lib/services", () => ({
@@ -70,63 +70,82 @@ function version(
   versionNumber: number,
   status: "active" | "draft",
   metrics: Metrics | null,
+  name = `Version ${versionNumber}`,
+  description: string | null = null,
 ): PolicyVersionResponse {
   return {
     id: `pv_${versionNumber}`,
     policyId: "pol_corp_spend",
     version: versionNumber,
+    name,
+    description,
     config: defaultPolicyConfig,
     configHash: `hash-${versionNumber}`,
     status,
     metrics,
-    note: null,
     createdAt: "2025-01-01T00:00:00.000Z",
   };
 }
 
 function policy(name: string): PolicyResponse {
-  const active = version(1, "active", METRICS);
+  const active = version(
+    1,
+    "active",
+    METRICS,
+    "Baseline",
+    "Baseline policy for corporate spend.",
+  );
   return {
     id: "pol_corp_spend",
     name,
-    description: "Baseline policy for corporate spend.",
     activeVersionId: active.id,
     activeVersion: active,
-    versions: [version(2, "draft", null), active],
+    versions: [
+      version(2, "draft", null, "Tighter cap", "Lowered the per-transaction cap."),
+      active,
+    ],
     createdAt: "2025-01-01T00:00:00.000Z",
   };
 }
 
-async function renderDetail(name: string): Promise<string> {
+async function renderDetail(name = "Corporate spend policy"): Promise<string> {
   vi.mocked(getPolicy).mockResolvedValue(policy(name));
   const page = await PolicyDetailPage({ params: Promise.resolve({ id: "pol_corp_spend" }) });
   return renderToStaticMarkup(page);
 }
 
-describe("policy detail page rename control", () => {
-  it("renders the stored policy name as the page title", async () => {
+describe("policy detail page version metadata", () => {
+  it("renders the stable policy name as the page title", async () => {
     const html = await renderDetail("Corporate spend policy 2026");
 
-    expect(html).toContain('<h1 class="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">Corporate spend policy 2026</h1>');
+    expect(html).toContain(
+      '<h1 class="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">Corporate spend policy 2026</h1>',
+    );
     expect(html).not.toContain(">Corporate spend policy<");
   });
 
-  it("offers the inline rename control in its read state", async () => {
-    const html = await renderDetail("Corporate spend policy");
+  it("shows the active version name and description with the stable policy name", async () => {
+    const html = await renderDetail();
 
-    expect(html).toContain('type="button"');
-    expect(html).toContain(">Rename</button>");
-    // Read state only: the input and the save/cancel pair appear after Edit.
+    expect(html).toContain("Active version v1 · Baseline");
+    expect(html).toContain("Baseline policy for corporate spend.");
+    expect(html).toContain("Version 1 · Baseline");
+    expect(html).toContain("Version name");
+    expect(html).toContain("Tighter cap");
+    expect(html).toContain("Lowered the per-transaction cap.");
+  });
+
+  it("does not offer a policy-level rename control", async () => {
+    const html = await renderDetail();
+
+    expect(html).not.toContain(">Rename</button>");
+    expect(html).not.toContain('aria-label="Rename policy"');
     expect(html).not.toContain('aria-label="Policy name"');
-    expect(html).not.toContain(">Save</button>");
-    expect(html).not.toContain(">Cancel</button>");
   });
 
   it("keeps the version history and activation controls", async () => {
-    const html = await renderDetail("Corporate spend policy");
+    const html = await renderDetail();
 
-    // The existing client behavior is intact: the draft offers Activate, the
-    // active version does not.
     expect(html).toContain(">Activate</button>");
     expect(html).toContain("Versions");
     expect(html).toContain("v1");

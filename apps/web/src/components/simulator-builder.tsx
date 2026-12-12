@@ -292,7 +292,7 @@ export function SimulatorBuilder() {
                 {versions.length === 0 ? <option value="">Loading versions…</option> : null}
                 {versions.map((option) => (
                   <option key={option.version.id} value={option.version.id}>
-                    {option.policyName} · v{option.version.version} ({option.version.status})
+                    {option.policyName} · v{option.version.version} · {option.version.name} ({option.version.status})
                   </option>
                 ))}
               </select>

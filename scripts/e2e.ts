@@ -29,8 +29,10 @@
  *   POST   /api/simulate                        draft replay
  *   POST   /api/policies/:id/activate           404, idempotent, success, archived
  *   POST   /api/simulate                        replay of the activated policy
- *   PATCH  /api/policies/:id                    rename (valid, invalid, unknown, restore)
- *   POST   /api/data/reset                      back to the seeded baseline
+ *   POST   /api/policies/:id/versions           a named editor version; assert its metadata
+ *   PATCH  /api/policies/:id                    404: the policy-level rename is gone
+ *   POST   /api/policies/:id/activate           activate the named version; policy name unchanged
+ *   POST   /api/data/reset                      back to the seeded baseline metadata
  *   GET    /api/policies, /api/health           the baseline is active again
  *   POST   /api/simulate                        the restored baseline is the seeded one
  *
@@ -73,7 +75,16 @@ const REFERENCE_FINGERPRINT = "63ada325c5ece451bd7576298b8e4352877c8e023420d391d
 
 /** The seeded baseline policy identity (`npm run db:seed:simopt`). */
 const BASELINE_POLICY_ID = "pol_corp_spend";
+const BASELINE_POLICY_NAME = "Corporate spend policy";
 const BASELINE_VERSION_ID = "pv_baseline";
+const BASELINE_VERSION_NAME = "Baseline";
+const BASELINE_VERSION_DESCRIPTION = "Baseline policy for corporate spend.";
+
+/** The explicit metadata the optimizer accept and the editor step send. */
+const OPTIMIZER_VERSION_NAME = "Optimizer candidate";
+const OPTIMIZER_VERSION_DESCRIPTION = "Accepted optimizer candidate";
+const EDITOR_VERSION_NAME = "Named editor draft";
+const EDITOR_VERSION_DESCRIPTION = "A version created through the editor API.";
 
 /** The documented baseline numbers (57.9% review, 11.8% bad, 6.1% deny, $212,072). */
 const BASELINE_REVIEW_RATE = 0.579;
@@ -218,12 +229,15 @@ interface ResetBody {
 interface VersionRow {
   id: string;
   version: number;
+  name: string;
+  description: string | null;
   status: string;
   configHash: string;
 }
 
 interface PolicyRow {
   id: string;
+  /** Stable policy identity; version metadata never changes it. */
   name: string;
   activeVersionId: string | null;
   versions: VersionRow[];
@@ -253,7 +267,11 @@ interface SimulationBody {
 
 interface SummaryBody {
   dataset: { fingerprint: string; rowCount: number } | null;
-  policy: { id: string; activeVersion: { id: string } | null } | null;
+  policy: {
+    id: string;
+    name: string;
+    activeVersion: { id: string; name: string; description: string | null } | null;
+  } | null;
   featureRows: number;
   lag: number | null;
 }
@@ -288,14 +306,21 @@ interface HypotheticalEvaluationBody {
 /* Steps                                                                      */
 /* -------------------------------------------------------------------------- */
 
-/** Read the baseline policy, requiring the seeded identity and version. */
+/** Read the baseline policy, requiring the seeded identity, version, and metadata. */
 async function readBaselinePolicy(): Promise<PolicyRow> {
   const body = await request<PolicyBody>(`/api/policies/${BASELINE_POLICY_ID}`);
   const policy = body.policy;
+  assert.equal(policy.name, BASELINE_POLICY_NAME, "the stable policy name is not the seeded one");
   assert.equal(policy.activeVersionId, BASELINE_VERSION_ID, "the active version is not pv_baseline");
   const active = policy.versions.find((version) => version.id === BASELINE_VERSION_ID);
   assert.ok(active, "pv_baseline is not in the version history");
   assert.equal(active.status, "active", "pv_baseline is not active");
+  assert.equal(active.name, BASELINE_VERSION_NAME, "the baseline version name is not the seeded one");
+  assert.equal(
+    active.description,
+    BASELINE_VERSION_DESCRIPTION,
+    "the baseline version description is not the seeded one",
+  );
   return policy;
 }
 
@@ -600,21 +625,32 @@ async function main() {
     method: "POST",
     body: JSON.stringify({
       config: optimization.candidate.config,
-      note: "E2E accepted candidate",
+      name: OPTIMIZER_VERSION_NAME,
+      description: OPTIMIZER_VERSION_DESCRIPTION,
     }),
   });
   assert.equal(draft.version.status, "draft");
   assert.equal(draft.version.version, active.version + 1);
-  log(`accepted draft v${draft.version.version}`, draft.version.id);
+  // The optimizer accept sends explicit version metadata; the stable policy name
+  // is not part of the request and cannot change here.
+  assert.equal(draft.version.name, OPTIMIZER_VERSION_NAME, "the accepted draft lost its version name");
+  assert.equal(
+    draft.version.description,
+    OPTIMIZER_VERSION_DESCRIPTION,
+    "the accepted draft lost its version description",
+  );
+  log(`accepted draft v${draft.version.version}`, `${draft.version.name} · ${draft.version.id}`);
 
   // 7. Structural comparison of the baseline and the draft.
   const comparison = await request<{
-    from: { id: string };
-    to: { id: string };
+    from: { id: string; name: string; description: string | null };
+    to: { id: string; name: string; description: string | null };
     diffs: unknown[];
   }>(`${policyPath}/compare?from=${active.version}&to=${draft.version.version}`);
   assert.equal(comparison.from.id, active.id);
   assert.equal(comparison.to.id, draft.version.id);
+  assert.equal(comparison.from.name, BASELINE_VERSION_NAME, "the compare lost the from version name");
+  assert.equal(comparison.to.name, OPTIMIZER_VERSION_NAME, "the compare lost the to version name");
   assert.ok(comparison.diffs.length > 0, "the draft and the baseline are structurally identical");
   log("version diff", `${comparison.diffs.length} changed parameters`);
 
@@ -657,15 +693,22 @@ async function main() {
     method: "POST",
     body: JSON.stringify({ versionId: draft.version.id }),
   });
+  assert.equal(activation.policy.name, BASELINE_POLICY_NAME, "activation changed the stable policy name");
   assert.equal(activation.policy.activeVersionId, draft.version.id);
   const activated = activation.policy.versions.find((version) => version.id === draft.version.id);
   assert.equal(activated?.status, "active");
+  assert.equal(activated?.name, OPTIMIZER_VERSION_NAME, "activation changed the version name");
+  assert.equal(
+    activated?.description,
+    OPTIMIZER_VERSION_DESCRIPTION,
+    "activation changed the version description",
+  );
   assert.equal(
     activation.policy.versions.find((version) => version.id === active.id)?.status,
     "archived",
     "activating the draft did not archive the baseline",
   );
-  log(`activated v${draft.version.version}`, "the baseline is archived");
+  log(`activated v${draft.version.version}`, `${activated?.name} · the baseline is archived`);
 
   const archived = await failure(activatePath, {
     method: "POST",
@@ -675,111 +718,160 @@ async function main() {
   assert.equal(archived.code, "VERSION_NOT_ACTIVATABLE");
   log("activation rejects the archived baseline", "400 VERSION_NOT_ACTIVATABLE");
 
-  // 10. The policy list reports the activated draft, and the active-policy replay
-  //    is the draft's.
+  // 10. The policy list reports the activated draft, its version metadata, and
+  //     the unchanged stable policy name; the active-policy replay is the draft's.
   const listed = await request<PoliciesBody>("/api/policies");
   const listedPolicy = listed.policies.find((policy) => policy.id === BASELINE_POLICY_ID);
+  assert.equal(listedPolicy?.name, BASELINE_POLICY_NAME, "the list lost the stable policy name");
   assert.equal(listedPolicy?.activeVersionId, draft.version.id);
+  const listedActive = listedPolicy?.versions.find((version) => version.id === draft.version.id);
+  assert.equal(listedActive?.status, "active");
+  assert.equal(listedActive?.name, OPTIMIZER_VERSION_NAME, "the list lost the active version name");
   assert.equal(
-    listedPolicy?.versions.find((version) => version.id === draft.version.id)?.status,
-    "active",
+    listedActive?.description,
+    OPTIMIZER_VERSION_DESCRIPTION,
+    "the list lost the active version description",
+  );
+  assert.equal(
+    listedPolicy?.versions.find((version) => version.id === active.id)?.name,
+    BASELINE_VERSION_NAME,
+    "the list lost the archived baseline version name",
   );
   const activeRun = await simulate(draft.version.id, active.id);
   assert.ok(activeRun.metrics.reviewRate < baseline.metrics.reviewRate);
   log("active-policy simulation", `${percent(activeRun.metrics.reviewRate)} review`);
 
-  // 11. Rename contract (`edit-policy-name`): the name is policy-level
-  //     metadata. A valid PATCH trims and stores it — creating, activating, and
-  //     modifying no version — and the detail and list reads return it. The
-  //     name rule is the 400 answer, an unknown policy the 404 one. The original
-  //     name is restored so the final reset starts from the seeded identity.
-  const beforeRename = await request<PolicyBody>(policyPath);
-  const originalName = beforeRename.policy.name;
-  const renamedName = `${originalName} (renamed)`;
-  // Every version's identity, lifecycle status, and configuration hash: a rename
-  // must leave all three untouched.
-  const versionsBefore = beforeRename.policy.versions.map((version) => [
-    version.id,
-    version.status,
-    version.configHash,
-  ]);
-
-  const renamed = await request<PolicyBody>(policyPath, {
+  // 11. Version metadata contract (`version-policy-metadata`): the policy name is
+  //     stable and has no rename path; version metadata is created with each
+  //     version and follows activation.
+  const renamed = await failure(policyPath, {
     method: "PATCH",
-    body: JSON.stringify({ name: `  ${renamedName}  ` }),
+    body: JSON.stringify({ name: "Renamed policy" }),
   });
-  assert.equal(renamed.policy.name, renamedName, "the trimmed name was not stored");
+  assert.equal(renamed.status, 404, "PATCH /api/policies/:id still exists");
+  log("policy-level rename is gone", "404 PATCH /api/policies/:id");
+
+  // The activated optimizer draft is visible in the detail read with its own
+  // metadata, while the policy name is unchanged.
+  const activatedDetail = await request<PolicyBody>(policyPath);
+  assert.equal(activatedDetail.policy.name, BASELINE_POLICY_NAME, "activation changed the policy name");
+  const activatedOptimizer = activatedDetail.policy.versions.find(
+    (version) => version.id === draft.version.id,
+  );
+  assert.equal(activatedOptimizer?.status, "active");
+  assert.equal(activatedOptimizer?.name, OPTIMIZER_VERSION_NAME);
+  assert.equal(activatedOptimizer?.description, OPTIMIZER_VERSION_DESCRIPTION);
+  log(
+    "optimizer draft metadata",
+    `${OPTIMIZER_VERSION_NAME} · ${JSON.stringify(OPTIMIZER_VERSION_DESCRIPTION)}`,
+  );
+
+  // Create a named version through the editor's endpoint. It stays a draft and
+  // the policy name does not move.
+  const editorDraft = await request<{ version: VersionRow }>(`${policyPath}/versions`, {
+    method: "POST",
+    body: JSON.stringify({
+      config: optimization.candidate.config,
+      name: `  ${EDITOR_VERSION_NAME}  `,
+      description: EDITOR_VERSION_DESCRIPTION,
+    }),
+  });
+  assert.equal(editorDraft.version.status, "draft");
+  assert.equal(editorDraft.version.version, draft.version.version + 1);
+  assert.equal(editorDraft.version.name, EDITOR_VERSION_NAME, "the editor version name was not trimmed");
+  assert.equal(editorDraft.version.description, EDITOR_VERSION_DESCRIPTION);
+  log(`named editor version v${editorDraft.version.version}`, editorDraft.version.name);
+
+  const withEditorDraft = await request<PolicyBody>(policyPath);
+  assert.equal(withEditorDraft.policy.name, BASELINE_POLICY_NAME, "a version create changed the policy name");
   assert.equal(
-    renamed.policy.activeVersionId,
-    beforeRename.policy.activeVersionId,
-    "renaming moved the active pointer",
+    withEditorDraft.policy.activeVersionId,
+    draft.version.id,
+    "a version create activated the draft",
   );
-  assert.deepEqual(
-    renamed.policy.versions.map((version) => [version.id, version.status, version.configHash]),
-    versionsBefore,
-    "renaming created, activated, or modified a version",
+  const editorHistory = withEditorDraft.policy.versions.find(
+    (version) => version.id === editorDraft.version.id,
   );
+  assert.equal(editorHistory?.status, "draft");
+  assert.equal(editorHistory?.name, EDITOR_VERSION_NAME);
+  assert.equal(editorHistory?.description, EDITOR_VERSION_DESCRIPTION);
 
-  const renamedDetail = await request<PolicyBody>(policyPath);
-  assert.equal(renamedDetail.policy.name, renamedName, "the detail read did not return the new name");
-  const renamedList = await request<PoliciesBody>("/api/policies");
+  // Invalid metadata is the standard 400 and creates nothing.
+  for (const [label, payload] of [
+    ["missing name", { config: optimization.candidate.config }],
+    ["empty name", { config: optimization.candidate.config, name: "   " }],
+    ["81-character name", { config: optimization.candidate.config, name: "n".repeat(81) }],
+    [
+      "501-character description",
+      { config: optimization.candidate.config, name: "Too long", description: "d".repeat(501) },
+    ],
+  ] as const) {
+    const rejected = await failure(`${policyPath}/versions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    assert.equal(rejected.status, 400, `version metadata (${label}) was accepted`);
+    assert.equal(rejected.code, "INVALID_PAYLOAD");
+  }
+  log("version metadata rejections", "400 INVALID_PAYLOAD (missing/empty/81/501)");
+
+  // Activate the named version: the version display changes and the stable policy
+  // name does not.
+  const editorActivation = await request<PolicyBody>(activatePath, {
+    method: "POST",
+    body: JSON.stringify({ versionId: editorDraft.version.id }),
+  });
+  assert.equal(editorActivation.policy.name, BASELINE_POLICY_NAME, "activation changed the policy name");
+  assert.equal(editorActivation.policy.activeVersionId, editorDraft.version.id);
+  const editorActive = editorActivation.policy.versions.find(
+    (version) => version.id === editorDraft.version.id,
+  );
+  assert.equal(editorActive?.status, "active");
+  assert.equal(editorActive?.name, EDITOR_VERSION_NAME);
+  assert.equal(editorActive?.description, EDITOR_VERSION_DESCRIPTION);
   assert.equal(
-    renamedList.policies.find((policy) => policy.id === BASELINE_POLICY_ID)?.name,
-    renamedName,
-    "the policy list did not return the new name",
+    editorActivation.policy.versions.find((version) => version.id === draft.version.id)?.status,
+    "archived",
+    "activating the editor version did not archive the optimizer draft",
   );
-  log("rename", `${JSON.stringify(originalName)} -> ${JSON.stringify(renamedName)}`);
-
-  const emptyName = await failure(policyPath, {
-    method: "PATCH",
-    body: JSON.stringify({ name: "   " }),
-  });
-  assert.equal(emptyName.status, 400);
-  assert.equal(emptyName.code, "INVALID_PAYLOAD");
-
-  const longName = await failure(policyPath, {
-    method: "PATCH",
-    body: JSON.stringify({ name: "n".repeat(81) }),
-  });
-  assert.equal(longName.status, 400);
-  assert.equal(longName.code, "INVALID_PAYLOAD");
-
-  const unknownPolicy = await failure("/api/policies/pol_missing", {
-    method: "PATCH",
-    body: JSON.stringify({ name: "Nope" }),
-  });
-  assert.equal(unknownPolicy.status, 404);
-  assert.equal(unknownPolicy.code, "POLICY_NOT_FOUND");
-  log("rename rejections", "400 INVALID_PAYLOAD (empty, 81 chars), 404 POLICY_NOT_FOUND");
-
-  const restoredName = await request<PolicyBody>(policyPath, {
-    method: "PATCH",
-    body: JSON.stringify({ name: originalName }),
-  });
-  assert.equal(restoredName.policy.name, originalName, "the original name was not restored");
-  assert.equal(
-    restoredName.policy.activeVersionId,
-    beforeRename.policy.activeVersionId,
-    "restoring the name moved the active pointer",
+  log(
+    "activated the named editor version",
+    `${editorActive?.name} · policy name unchanged`,
   );
-  assert.deepEqual(
-    restoredName.policy.versions.map((version) => [version.id, version.status, version.configHash]),
-    versionsBefore,
-    "restoring the name changed the version history",
+
+  const activatedSummary = await request<SummaryBody>("/api/data/summary");
+  assert.equal(activatedSummary.policy?.name, BASELINE_POLICY_NAME);
+  assert.equal(activatedSummary.policy?.activeVersion?.id, editorDraft.version.id);
+  assert.equal(activatedSummary.policy?.activeVersion?.name, EDITOR_VERSION_NAME);
+  assert.equal(activatedSummary.policy?.activeVersion?.description, EDITOR_VERSION_DESCRIPTION);
+  log(
+    "summary version metadata",
+    `${activatedSummary.policy?.name} · ${activatedSummary.policy?.activeVersion?.name}`,
   );
-  log("restored the policy name", JSON.stringify(originalName));
 
   // 12. Final reset: the dataset **and** the baseline policy come back, so the
-  //     activated draft must be gone and `pv_baseline` active again.
+  //     activated versions must be gone, `pv_baseline` active, the stable policy
+  //     name unchanged, and the baseline version metadata restored.
   await reset("final");
   const restored = await request<PolicyBody>(`/api/policies/${BASELINE_POLICY_ID}`);
+  assert.equal(restored.policy.name, BASELINE_POLICY_NAME, "the final reset lost the stable policy name");
   assert.equal(restored.policy.activeVersionId, BASELINE_VERSION_ID);
   assert.deepEqual(
     restored.policy.versions.map((version) => [version.id, version.status]),
     [[BASELINE_VERSION_ID, "active"]],
-    "the final reset did not remove the activated draft",
+    "the final reset did not remove the activated drafts",
   );
-  log("reset back to the seeded baseline", `${restored.policy.versions.length} version, pv_baseline active`);
+  const restoredBaseline = restored.policy.versions[0];
+  assert.equal(restoredBaseline?.name, BASELINE_VERSION_NAME, "the baseline version name was not restored");
+  assert.equal(
+    restoredBaseline?.description,
+    BASELINE_VERSION_DESCRIPTION,
+    "the baseline version description was not restored",
+  );
+  log(
+    "reset back to the seeded baseline",
+    `${restored.policy.versions.length} version, ${restoredBaseline?.name} active, policy name unchanged`,
+  );
 
   const restoredHealth = await request<HealthBody>("/api/health", { timeoutMs: 30_000 });
   assert.equal(restoredHealth.lag, 0);
@@ -796,10 +888,21 @@ async function main() {
   assert.equal(summary.dataset?.fingerprint, REFERENCE_FINGERPRINT);
   assert.equal(summary.lag, 0, "the summary reports undrained events after the reset");
   assert.equal(summary.policy?.id, BASELINE_POLICY_ID);
+  assert.equal(summary.policy?.name, BASELINE_POLICY_NAME, "the summary lost the stable policy name");
   assert.equal(
     summary.policy?.activeVersion?.id,
     BASELINE_VERSION_ID,
     "the summary does not report the restored baseline as active",
+  );
+  assert.equal(
+    summary.policy?.activeVersion?.name,
+    BASELINE_VERSION_NAME,
+    "the summary lost the restored baseline version name",
+  );
+  assert.equal(
+    summary.policy?.activeVersion?.description,
+    BASELINE_VERSION_DESCRIPTION,
+    "the summary lost the restored baseline version description",
   );
   log(
     "data summary",

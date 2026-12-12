@@ -80,11 +80,12 @@ export function makePolicyVersion(
     id: "pv_baseline",
     policyId: "pol_corp_spend",
     version: 1,
+    name: "Baseline",
+    description: "Baseline policy for corporate spend.",
     config: {},
     configHash: "hash-v1",
     status: "active",
     metrics: { reviewRate: 0.579 },
-    note: "Seeded baseline",
     createdAt: OCCURRED_AT,
     ...overrides,
   };

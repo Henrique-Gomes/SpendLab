@@ -43,18 +43,26 @@ export default async function PoliciesPage() {
       ) : (
         <div className="space-y-4">
           {policies.map((policy) => {
-            const activeMetrics = policy.activeVersion?.metrics ?? null;
+            const activeVersion = policy.activeVersion;
+            const activeMetrics = activeVersion?.metrics ?? null;
             return (
               <section key={policy.id} className={`${cardClass} overflow-hidden`}>
                 <div className="flex flex-col gap-4 border-b border-slate-100 p-6 sm:flex-row sm:items-start sm:justify-between">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-xl font-semibold tracking-tight text-slate-950">{policy.name}</h2>
-                      {policy.activeVersion ? <StatusBadge status="active" /> : null}
+                      {activeVersion ? <StatusBadge status="active" /> : null}
                     </div>
                     <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-500">
-                      {policy.description ?? "No description."}
+                      {activeVersion
+                        ? `Active version v${activeVersion.version} · ${activeVersion.name}`
+                        : "No active version."}
                     </p>
+                    {activeVersion?.description ? (
+                      <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-500">
+                        {activeVersion.description}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
@@ -71,7 +79,10 @@ export default async function PoliciesPage() {
                     <div className="rounded-xl bg-slate-50 p-4">
                       <p className={eyebrowClass}>Active version</p>
                       <p className="mt-2 text-lg font-semibold text-slate-900">
-                        {policy.activeVersion ? `v${policy.activeVersion.version}` : "—"}
+                        {activeVersion ? `v${activeVersion.version}` : "—"}
+                      </p>
+                      <p className="mt-1 truncate text-xs font-medium text-slate-500">
+                        {activeVersion ? activeVersion.name : "No version"}
                       </p>
                     </div>
                     <div className="rounded-xl bg-slate-50 p-4">
@@ -97,6 +108,7 @@ export default async function PoliciesPage() {
                       <thead className="bg-slate-50/70 text-[11px] uppercase tracking-[0.12em] text-slate-400">
                         <tr>
                           <th className="px-4 py-3 font-semibold">Version</th>
+                          <th className="px-4 py-3 font-semibold">Version name</th>
                           <th className="px-4 py-3 font-semibold">Status</th>
                           <th className="px-4 py-3 font-semibold">Review</th>
                           <th className="px-4 py-3 font-semibold">Created</th>
@@ -109,6 +121,14 @@ export default async function PoliciesPage() {
                           return (
                             <tr key={version.id}>
                               <td className="px-4 py-3 font-medium text-slate-900">v{version.version}</td>
+                              <td className="px-4 py-3">
+                                <span className="block font-medium text-slate-900">{version.name}</span>
+                                {version.description ? (
+                                  <span className="mt-0.5 block max-w-[220px] truncate text-[11px] text-slate-500">
+                                    {version.description}
+                                  </span>
+                                ) : null}
+                              </td>
                               <td className="px-4 py-3">
                                 <StatusBadge status={version.status} />
                               </td>

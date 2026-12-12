@@ -138,7 +138,7 @@ export function SimulatorClient() {
             >
               {versions.map((option) => (
                 <option key={option.version.id} value={option.version.id}>
-                  {option.policyName} · v{option.version.version} ({option.version.status})
+                  {option.policyName} · v{option.version.version} · {option.version.name} ({option.version.status})
                 </option>
               ))}
             </select>
@@ -153,7 +153,7 @@ export function SimulatorClient() {
               <option value="">No baseline</option>
               {versions.map((option) => (
                 <option key={option.version.id} value={option.version.id}>
-                  {option.policyName} · v{option.version.version}
+                  {option.policyName} · v{option.version.version} · {option.version.name}
                 </option>
               ))}
             </select>

@@ -28,10 +28,14 @@ datasource db {
   url      = env("CONTROL_DATABASE_URL")
 }
 
-// A spending policy: the fixed-form editor's stable identity, plus the pointer
-// to its current active version. The pointer is the authority for "which
-// configuration is live"; activation moves it and flips statuses in one
-// transaction, so at most one version per policy is `active`.
+// A spending policy: the stable policy identity, plus the pointer to its current
+// active version. The stable `name` identifies the policy/family and is set when
+// the policy is created (the seed); it is not versioned and not editable through
+// the version editor. Descriptions belong to versions, not to the policy.
+//
+// The pointer is the authority for "which configuration is live"; activation
+// moves it and flips statuses in one transaction, so at most one version per
+// policy is `active`.
 //
 // `activeVersionId` is unique and nullable: a policy always keeps exactly one
 // active pointer once its seeded baseline exists, and the pointer is never a
@@ -41,16 +45,21 @@ datasource db {
 model Policy {
   id              String          @id
   name            String
-  description     String?
   activeVersionId String?         @unique
   activeVersion   PolicyVersion?  @relation("ActiveVersion", fields: [activeVersionId], references: [id], onDelete: SetNull)
   versions        PolicyVersion[] @relation("PolicyVersions")
   createdAt       DateTime        @default(now())
 }
 
-// An immutable policy version. Configuration, configuration hash, status,
-// stored metrics, and note are written once when the version is created; from
-// then on only `status` may change, and only through activation.
+// An immutable policy version. Version name and description, configuration,
+// configuration hash, status, and stored metrics are written once when the
+// version is created; from then on only `status` may change, and only through
+// activation.
+//
+// The version name (1–80 characters) labels a draft or an activated version; the
+// optional description (at most 500 characters) carries its intent. Both are
+// metadata: they are excluded from the configuration hash and are changed only by
+// creating a new version. The stable policy identity stays on `Policy.name`.
 //
 // The activation lifecycle (`status`) is:
 //   - `draft`    — new versions start here; the only status that can activate
@@ -62,17 +71,18 @@ model Policy {
 // makes "one active version" enforceable: activation sets the pointer and the
 // statuses together, so the pointer and the single `active` row cannot disagree.
 model PolicyVersion {
-  id         String   @id
-  policyId   String
-  policy     Policy   @relation("PolicyVersions", fields: [policyId], references: [id], onDelete: Cascade)
-  version    Int
-  config     Json
-  configHash String
-  status     String
-  metrics    Json?
-  note       String?
-  createdAt  DateTime @default(now())
-  activeFor  Policy?  @relation("ActiveVersion")
+  id          String   @id
+  policyId    String
+  policy      Policy   @relation("PolicyVersions", fields: [policyId], references: [id], onDelete: Cascade)
+  version     Int
+  name        String
+  description String?
+  config      Json
+  configHash  String
+  status      String
+  metrics     Json?
+  createdAt   DateTime @default(now())
+  activeFor   Policy?  @relation("ActiveVersion")
 
   @@unique([policyId, version])
   @@index([policyId, status])

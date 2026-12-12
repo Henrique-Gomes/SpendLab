@@ -14,11 +14,11 @@ import type { AnalyticsReader } from "../sim/types.js";
 import type { BaselineSeedInput, ControlStore } from "../policies/store.js";
 import type { PolicyRecord } from "../policies/types.js";
 import {
-  BASELINE_POLICY_DESCRIPTION,
   BASELINE_POLICY_ID,
   BASELINE_POLICY_NAME,
+  BASELINE_VERSION_DESCRIPTION,
   BASELINE_VERSION_ID,
-  BASELINE_VERSION_NOTE,
+  BASELINE_VERSION_NAME,
   BASELINE_VERSION_NUMBER,
   seedBaselinePolicy,
 } from "./control-policy.js";
@@ -58,7 +58,6 @@ function makeControl(options: { created?: boolean; error?: Error } = {}): FakeCo
   const record: PolicyRecord = {
     id: BASELINE_POLICY_ID,
     name: BASELINE_POLICY_NAME,
-    description: BASELINE_POLICY_DESCRIPTION,
     activeVersionId: BASELINE_VERSION_ID,
     activeVersion: version,
     versions: [version],
@@ -71,9 +70,6 @@ function makeControl(options: { created?: boolean; error?: Error } = {}): FakeCo
     },
     async getPolicy() {
       return record;
-    },
-    async updatePolicyName(id, name) {
-      return id === record.id ? { ...record, name } : null;
     },
     async getActivePolicy() {
       return record;
@@ -133,12 +129,12 @@ describe("seedBaselinePolicy", () => {
     expect(writes[0]).toMatchObject({
       policyId: BASELINE_POLICY_ID,
       name: BASELINE_POLICY_NAME,
-      description: BASELINE_POLICY_DESCRIPTION,
       versionId: BASELINE_VERSION_ID,
       version: BASELINE_VERSION_NUMBER,
+      versionName: BASELINE_VERSION_NAME,
+      versionDescription: BASELINE_VERSION_DESCRIPTION,
       config: defaultPolicyConfig,
       configHash: hashConfig(defaultPolicyConfig),
-      note: BASELINE_VERSION_NOTE,
     });
     expect(writes[0]?.metrics).toMatchObject({
       total: 2,
@@ -158,9 +154,10 @@ describe("seedBaselinePolicy", () => {
       version: {
         id: BASELINE_VERSION_ID,
         version: BASELINE_VERSION_NUMBER,
+        name: BASELINE_VERSION_NAME,
+        description: BASELINE_VERSION_DESCRIPTION,
         status: "active",
         configHash: hashConfig(defaultPolicyConfig),
-        note: BASELINE_VERSION_NOTE,
       },
       created: { policy: true, version: true },
       dataset: {

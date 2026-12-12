@@ -61,16 +61,19 @@ function version(
   versionNumber: number,
   status: "active" | "draft" | "archived",
   versionMetrics: Metrics | null,
+  name = `Version ${versionNumber}`,
+  description: string | null = null,
 ): PolicyVersionResponse {
   return {
     id: `pv_${versionNumber}`,
     policyId: "pol_corp_spend",
     version: versionNumber,
+    name,
+    description,
     config: {} as PolicyConfig,
     configHash: "hash",
     status,
     metrics: versionMetrics,
-    note: null,
     createdAt: "2025-01-01T00:00:00.000Z",
   };
 }
@@ -97,19 +100,34 @@ async function renderCompare({
   to: Metrics | null;
   diffs?: PolicyDiff[];
 }): Promise<string> {
+  const fromVersion = version(1, "active", from, "Baseline", "Baseline policy.");
+  const toVersion = version(2, "draft", to, "Tighter cap", "Lowered the per-transaction cap.");
   const policy: PolicyResponse = {
     id: "pol_corp_spend",
     name: "Corporate spend policy",
-    description: "Baseline policy for corporate spend.",
     activeVersionId: "pv_1",
-    activeVersion: version(1, "active", from),
-    versions: [version(2, "draft", to), version(1, "active", from)],
+    activeVersion: fromVersion,
+    versions: [toVersion, fromVersion],
     createdAt: "2025-01-01T00:00:00.000Z",
   };
   vi.mocked(getPolicy).mockResolvedValue(policy);
   vi.mocked(comparePolicyVersions).mockResolvedValue({
-    from: { id: "pv_1", version: 1, status: "active", metrics: from },
-    to: { id: "pv_2", version: 2, status: "draft", metrics: to },
+    from: {
+      id: "pv_1",
+      version: 1,
+      name: "Baseline",
+      description: "Baseline policy.",
+      status: "active",
+      metrics: from,
+    },
+    to: {
+      id: "pv_2",
+      version: 2,
+      name: "Tighter cap",
+      description: "Lowered the per-transaction cap.",
+      status: "draft",
+      metrics: to,
+    },
     diffs,
   } satisfies PolicyCompareBody);
 
@@ -149,9 +167,13 @@ describe("compare page metric deltas", () => {
     expect(html).toContain('data-metric="falseRejectionRate" data-direction="flat"');
     expect(html).toContain('data-metric="reviewCostCents" data-direction="up"');
 
-    // The existing from/to metric columns stay.
+    // The from/to labels carry the version metadata while the diff stays config-only.
     expect(html).toContain("From");
     expect(html).toContain("To");
+    expect(html).toContain("v1 · Baseline");
+    expect(html).toContain("v2 · Tighter cap");
+    expect(html).toContain("Baseline policy.");
+    expect(html).toContain("Lowered the per-transaction cap.");
     expect(html).toContain("$213,272");
 
     // The existing structural diff table stays.

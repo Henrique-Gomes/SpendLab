@@ -19,20 +19,25 @@
  * pre-split `seedDatabase()` did (default policy configuration, every row, the
  * dataset's label date) and then creates:
  *
- * - the `Policy` row `pol_corp_spend` ("Corporate spend policy", the pre-split
- *   description);
- * - the immutable `PolicyVersion` row `pv_baseline`, version `1`, the default
- *   configuration, its SHA-256 config hash, `status: "active"`, the computed
- *   metrics, and the note "Seeded baseline";
+ * - the `Policy` row `pol_corp_spend` with the stable name
+ *   "Corporate spend policy" (the policy identity; it has no description);
+ * - the immutable `PolicyVersion` row `pv_baseline`, version `1`, the version
+ *   name "Baseline", the version description "Baseline policy for corporate
+ *   spend.", the default configuration, its SHA-256 config hash,
+ *   `status: "active"`, and the computed metrics;
  * - the policy's `activeVersionId` pointer to `pv_baseline`.
  *
- * It is idempotent and never rewrites an existing baseline: a second run verifies
- * the policy/version/config hash and reports `created: { policy: false, version:
- * false }`. That matters because `POST /api/data/reset` deliberately preserves the
- * baseline (it clears drafts only), so init re-runs and e2e resets do not need to
- * recreate it. A control store whose `pv_baseline` config hash differs from the
- * documented default fails loudly (`BASELINE_CONFIG_MISMATCH`) instead of
- * silently replacing history.
+ * It is idempotent and never rewrites an existing baseline's configuration, hash,
+ * metrics, or creation time: a second run verifies the policy/version/config hash
+ * and reports `created: { policy: false, version: false }`. It does repair the
+ * seed-owned metadata (the stable policy name and the baseline version
+ * name/description) so a control store migrated from the old policy `description`
+ * and version `note` columns converges on the documented baseline labels. That
+ * matters because `POST /api/data/reset` deliberately preserves the baseline (it
+ * clears drafts only), so init re-runs and e2e resets do not need to recreate it.
+ * A control store whose `pv_baseline` config hash differs from the documented
+ * default fails loudly (`BASELINE_CONFIG_MISMATCH`) instead of silently replacing
+ * history.
  *
  * The command needs both stores:
  * `CONTROL_DATABASE_URL` (the write) and `CLICKHOUSE_URL` (the metrics
@@ -45,11 +50,11 @@ import { computeMetrics, type Metrics } from "@spendlab/domain/metrics";
 import { defaultPolicyConfig } from "@spendlab/domain/policy";
 import { hashConfig } from "@spendlab/domain/hash";
 import {
-  BASELINE_POLICY_DESCRIPTION,
   BASELINE_POLICY_ID,
   BASELINE_POLICY_NAME,
+  BASELINE_VERSION_DESCRIPTION,
   BASELINE_VERSION_ID,
-  BASELINE_VERSION_NOTE,
+  BASELINE_VERSION_NAME,
   BASELINE_VERSION_NUMBER,
 } from "../policies/baseline.js";
 import type { ControlStore } from "../policies/store.js";
@@ -61,11 +66,11 @@ import { toScoredRow } from "../sim/view.js";
 // (`src/admin/control.ts`) restores it without loading the seed; re-exported
 // here so the seed stays the single documented reference for callers/tests.
 export {
-  BASELINE_POLICY_DESCRIPTION,
   BASELINE_POLICY_ID,
   BASELINE_POLICY_NAME,
+  BASELINE_VERSION_DESCRIPTION,
   BASELINE_VERSION_ID,
-  BASELINE_VERSION_NOTE,
+  BASELINE_VERSION_NAME,
   BASELINE_VERSION_NUMBER,
 } from "../policies/baseline.js";
 
@@ -80,9 +85,10 @@ export interface BaselinePolicySeedSummary {
   version: {
     id: string;
     version: number;
+    name: string;
+    description: string | null;
     status: string;
     configHash: string;
-    note: string | null;
     /** Metrics stored on the version (the computed ones on a fresh seed). */
     metrics: unknown;
   };
@@ -138,13 +144,13 @@ export async function seedBaselinePolicy(
   const seeded = await deps.control.seedBaseline({
     policyId: BASELINE_POLICY_ID,
     name: BASELINE_POLICY_NAME,
-    description: BASELINE_POLICY_DESCRIPTION,
     versionId: BASELINE_VERSION_ID,
     version: BASELINE_VERSION_NUMBER,
+    versionName: BASELINE_VERSION_NAME,
+    versionDescription: BASELINE_VERSION_DESCRIPTION,
     config: defaultPolicyConfig,
     configHash,
     metrics,
-    note: BASELINE_VERSION_NOTE,
   });
 
   const version = seeded.policy.versions.find((candidate) => candidate.id === BASELINE_VERSION_ID);
@@ -162,9 +168,10 @@ export async function seedBaselinePolicy(
     version: {
       id: version.id,
       version: version.version,
+      name: version.name,
+      description: version.description,
       status: version.status,
       configHash: version.configHash,
-      note: version.note,
       metrics: version.metrics,
     },
     created: seeded.created,

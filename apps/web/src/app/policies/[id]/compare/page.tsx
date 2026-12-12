@@ -19,10 +19,14 @@ export const dynamic = "force-dynamic";
 function MetricsColumn({
   title,
   version,
+  versionName,
+  versionDescription,
   metrics,
 }: {
   title: string;
   version: number;
+  versionName: string;
+  versionDescription: string | null;
   metrics: Metrics | null;
 }) {
   return (
@@ -30,7 +34,12 @@ function MetricsColumn({
       <div className="flex items-center justify-between gap-3">
         <div>
           <p className={eyebrowClass}>{title}</p>
-          <p className="mt-1 text-lg font-semibold text-slate-950">v{version}</p>
+          <p className="mt-1 text-lg font-semibold text-slate-950">
+            v{version} · {versionName}
+          </p>
+          <p className="mt-1 text-xs leading-5 text-slate-500">
+            {versionDescription ?? "No version description."}
+          </p>
         </div>
         <StatusBadge status={metrics ? "active" : "draft"} />
       </div>
@@ -94,9 +103,9 @@ export default async function ComparePage({
   return (
     <div>
       <PageHeader
-        eyebrow="Compare"
-        title={`v${fromVersion.version} → v${toVersion.version}`}
-        description="Structural differences between two immutable policy versions. Direction is relative to the left version."
+        eyebrow={`${policy.name} · compare`}
+        title={`v${fromVersion.version} ${fromVersion.name} → v${toVersion.version} ${toVersion.name}`}
+        description="Structural differences between two immutable policy versions. Direction is relative to the left version; version names and descriptions are labels, not configuration."
         actions={
           <>
             <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
@@ -110,8 +119,20 @@ export default async function ComparePage({
       />
 
       <div className="grid gap-4 md:grid-cols-2">
-        <MetricsColumn title="From" version={fromVersion.version} metrics={fromMetrics} />
-        <MetricsColumn title="To" version={toVersion.version} metrics={toMetrics} />
+        <MetricsColumn
+          title="From"
+          version={fromVersion.version}
+          versionName={fromVersion.name}
+          versionDescription={fromVersion.description}
+          metrics={fromMetrics}
+        />
+        <MetricsColumn
+          title="To"
+          version={toVersion.version}
+          versionName={toVersion.name}
+          versionDescription={toVersion.description}
+          metrics={toMetrics}
+        />
       </div>
 
       <div className="mt-4">

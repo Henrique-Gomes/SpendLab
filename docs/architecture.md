@@ -169,7 +169,7 @@ Sources: [`docker-compose.yml`](../docker-compose.yml), [`Dockerfile`](../Docker
 flowchart TB
     subgraph WEBP["apps/web - Next.js 16 App Router, UI only, no Prisma, no domain imports"]
         PAGES["Pages<br/>/ dashboard, /data, /policies, /policies/[id],<br/>/policies/[id]/v/[version], /policies/[id]/compare,<br/>/simulator, /simulator/one, /optimizer"]
-        COMPONENTS["Components<br/>policy editor, rename, activate, simulator client,<br/>single-transaction builder, optimizer client,<br/>decision table and checks, pipeline panel,<br/>calibration panel, metrics diff, reset"]
+        COMPONENTS["Components<br/>policy editor with version metadata, activate, simulator client,<br/>single-transaction builder, optimizer client,<br/>decision table and checks, pipeline panel,<br/>calibration panel, metrics diff, reset"]
         REWRITES["next.config.ts rewrites<br/>/api/health to simopt /health<br/>/api/* to simopt /api/*<br/>/ledger/* to the ledger routes"]
         HELPERS["src/lib/services<br/>simopt and ledger fetch helpers, no-store"]
     end
@@ -185,7 +185,7 @@ flowchart TB
         S_CONSUMER["ingest/consumer.ts<br/>ordered micro-batches, 100 jobs per poll"]
         S_PIPELINE["ingest/feature-pipeline.ts and clickhouse-store.ts<br/>recompute windows, insert 5,000 rows per chunk"]
         S_CLICKHOUSE["clickhouse/<br/>client, ddl, bootstrap, mapper, executor"]
-        S_POLICIES["policies/routes.ts and service.ts<br/>versions, rename, activate, compare"]
+        S_POLICIES["policies/routes.ts and service.ts<br/>versions, version metadata, activate, compare"]
         S_SIM["sim/routes.ts, simulate.ts, hypothetical.ts<br/>simulate, evaluate, optimize"]
         S_OPTIMIZER["@spendlab/optimizer search<br/>coordinate hill climb"]
         S_DATA["data/routes.ts with analytics/stats.ts and pipeline/state.ts"]
@@ -520,8 +520,9 @@ stateDiagram-v2
 
     note right of active
         At most one active version per policy.
-        Configuration, hash, note and stored
-        metrics never change on activation.
+        Version name/description, configuration,
+        hash and stored metrics never change on
+        activation.
     end note
 
     note right of draft
@@ -531,9 +532,11 @@ stateDiagram-v2
     end note
 ```
 
-Editing a policy creates a new version; it never rewrites one. The policy **name** is the one mutable
-policy-level field (`PATCH /api/policies/:id`), and renaming creates no version and touches neither the
-active pointer nor the stored metrics.
+Editing a policy creates a new version; it never rewrites one. The policy **name** is the stable
+policy identity, set at policy creation/seed, and no policy-level rename endpoint exists. Version
+metadata (**version name** and optional **description**) is written with the version, is excluded from
+the configuration hash, and changes only by creating another version. Activating a version changes the
+active version's label/description but never the policy name.
 
 Sources: [`../openspec/specs/policy-management/spec.md`](../openspec/specs/policy-management/spec.md),
 [`packages/domain/src/policy-lifecycle.ts`](../packages/domain/src/policy-lifecycle.ts),
@@ -596,6 +599,8 @@ erDiagram
         string id PK
         string policyId FK
         int version
+        string name
+        string description
         json config
         string configHash
         string status
@@ -696,10 +701,9 @@ it off.
 | POST | `/api/data/reset` | Product reset path for the data screen; same handler and body as `/admin/reset` | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
 | POST | `/admin/drain` | Process everything queued synchronously; return the processed count and lag. Test/readiness seam, not a job lifecycle | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
 | POST | `/admin/reset` | Orchestrated two-service reset: purge the queue, truncate ClickHouse, restore `pv_baseline`, truncate and reseed the ledger over HTTP, republish, drain | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
-| GET | `/api/policies` | List policies with versions, active pointer, and stored metrics | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
+| GET | `/api/policies` | List policies with versions (version name/description), active pointer, and stored metrics | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | GET | `/api/policies/:id` | Policy detail with versions and the active version | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
-| PATCH | `/api/policies/:id` | Rename the policy (body `{ name }`, trimmed, 1–80 chars). Writes `Policy.name` only: no version, no activation, no metric change. Added after the split | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
-| POST | `/api/policies/:id/versions` | Save a draft from the editor or an optimizer accept; validates the fixed schema and records metrics computed from ClickHouse | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
+| POST | `/api/policies/:id/versions` | Save a named draft from the editor or an optimizer accept (`{ config, name, description? }`); validates the fixed schema and version metadata, and records metrics computed from ClickHouse | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | POST | `/api/policies/:id/activate` | Activate a draft, archive the previous active, re-point `activeVersionId` in one transaction | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | GET | `/api/policies/:id/compare?from=&to=` | Structural config diff plus metric deltas between two versions | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | POST | `/api/simulate` | Full synchronous replay: metrics, one compact decision per row, flips against a baseline, dataset and pipeline state (~19 MB at 30k rows) | `policy-simulation` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |

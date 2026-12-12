@@ -6,18 +6,21 @@ import type { PolicyConfig } from "@spendlab/domain/policy";
 export type PolicyVersionView = {
   id: string;
   version: number;
+  /** Version label (1–80 characters); metadata, not configuration. */
+  name: string;
+  /** Optional version description (at most 500 characters). */
+  description: string | null;
   status: string;
   config: PolicyConfig;
   configHash: string;
   metrics: Metrics | null;
-  note: string | null;
   createdAt: string;
 };
 
 export type PolicyView = {
   id: string;
+  /** Stable policy identity; set at creation/seed, never versioned. */
   name: string;
-  description: string | null;
   activeVersionId: string | null;
   activeVersion: PolicyVersionView | null;
   versions: PolicyVersionView[];

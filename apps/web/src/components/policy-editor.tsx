@@ -6,6 +6,12 @@ import { useState } from "react";
 import type { PolicyConfig } from "@spendlab/domain/policy";
 import { money, percent, classNames } from "@/lib/format";
 import {
+  VERSION_DESCRIPTION_MAX_LENGTH,
+  VERSION_NAME_MAX_LENGTH,
+  checkVersionDescription,
+  checkVersionName,
+} from "@/lib/version-metadata";
+import {
   buttonPrimaryClass,
   buttonSecondaryClass,
   cardClass,
@@ -132,17 +138,26 @@ export function PolicyEditor({
   versionNumber,
   status,
   initialConfig,
+  initialVersionName,
+  initialVersionDescription,
 }: {
   policyId: string;
   policyName: string;
   versionNumber: number;
   status: string;
   initialConfig: PolicyConfig;
+  /** The opened version's metadata: prefilled for the next draft. */
+  initialVersionName: string;
+  initialVersionDescription: string | null;
 }) {
   const router = useRouter();
   const [config, setConfig] = useState<PolicyConfig>(() => structuredClone(initialConfig));
+  const [versionName, setVersionName] = useState(initialVersionName);
+  const [versionDescription, setVersionDescription] = useState(initialVersionDescription ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [descriptionError, setDescriptionError] = useState<string | null>(null);
 
   const updateLimits = (key: keyof PolicyConfig["limits"], value: number) => {
     setConfig((current) => ({ ...current, limits: { ...current.limits, [key]: value } }));
@@ -155,6 +170,14 @@ export function PolicyEditor({
   };
 
   const save = async () => {
+    const nameCheck = checkVersionName(versionName);
+    const descriptionCheck = checkVersionDescription(versionDescription);
+    setNameError(nameCheck.ok ? null : nameCheck.error);
+    setDescriptionError(descriptionCheck.ok ? null : descriptionCheck.error);
+    if (!nameCheck.ok || !descriptionCheck.ok) {
+      return;
+    }
+
     setSaving(true);
     setError(null);
     try {
@@ -163,7 +186,8 @@ export function PolicyEditor({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           config,
-          note: `Edited from v${versionNumber}`,
+          name: nameCheck.name,
+          description: descriptionCheck.description,
         }),
       });
       const payload = (await response.json()) as {
@@ -186,6 +210,73 @@ export function PolicyEditor({
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
       <div className="space-y-5">
+        <section className={`${cardClass} p-6`}>
+          <p className={eyebrowClass}>Version details</p>
+          <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">
+            Name this version
+          </h2>
+          <p className="mt-1 text-sm leading-6 text-slate-500">
+            The version name and description travel with the configuration. The stable policy name
+            identifies the policy and does not change when you save a version.
+          </p>
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+            <p className={labelClass}>Policy</p>
+            <p className="mt-1 text-sm font-semibold text-slate-900">{policyName}</p>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Stable policy name · set at creation/seed · read-only
+            </p>
+          </div>
+          <div className="mt-4 grid gap-4">
+            <label className="block">
+              <span className={labelClass}>Version name</span>
+              <input
+                className={`${inputClass} mt-1${nameError ? " border-rose-300" : ""}`}
+                type="text"
+                value={versionName}
+                maxLength={VERSION_NAME_MAX_LENGTH}
+                aria-label="Version name"
+                aria-invalid={nameError !== null}
+                onChange={(event) => {
+                  setVersionName(event.target.value);
+                  setNameError(null);
+                }}
+              />
+              <span className="mt-1 flex justify-between gap-3 text-[11px] text-slate-400">
+                <span>Required · 1–{VERSION_NAME_MAX_LENGTH} characters</span>
+                <span className="tabular-nums">{versionName.trim().length}</span>
+              </span>
+              {nameError ? (
+                <span role="alert" className="mt-1 block text-[11px] font-medium text-rose-700">
+                  {nameError}
+                </span>
+              ) : null}
+            </label>
+            <label className="block">
+              <span className={labelClass}>Version description</span>
+              <textarea
+                className={`${inputClass} mt-1 min-h-20${descriptionError ? " border-rose-300" : ""}`}
+                value={versionDescription}
+                maxLength={VERSION_DESCRIPTION_MAX_LENGTH}
+                aria-label="Version description"
+                aria-invalid={descriptionError !== null}
+                onChange={(event) => {
+                  setVersionDescription(event.target.value);
+                  setDescriptionError(null);
+                }}
+              />
+              <span className="mt-1 flex justify-between gap-3 text-[11px] text-slate-400">
+                <span>Optional · at most {VERSION_DESCRIPTION_MAX_LENGTH} characters</span>
+                <span className="tabular-nums">{versionDescription.trim().length}</span>
+              </span>
+              {descriptionError ? (
+                <span role="alert" className="mt-1 block text-[11px] font-medium text-rose-700">
+                  {descriptionError}
+                </span>
+              ) : null}
+            </label>
+          </div>
+        </section>
+
         <section className={`${cardClass} p-6`}>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -377,7 +468,8 @@ export function PolicyEditor({
           <p className={eyebrowClass}>Save behavior</p>
           <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">New draft, no overwrite</h2>
           <p className="mt-2 text-sm leading-6 text-slate-500">
-            Saving creates a new immutable version. The active version stays active until you choose otherwise.
+            Saving creates a new immutable version with the name and description above. The active
+            version stays active until you choose otherwise, and the policy name never changes.
           </p>
           <dl className="mt-4 space-y-2 border-t border-slate-100 pt-4 text-xs">
             <div className="flex justify-between gap-3">
@@ -387,6 +479,12 @@ export function PolicyEditor({
             <div className="flex justify-between gap-3">
               <dt className="text-slate-500">Editing</dt>
               <dd className="font-medium text-slate-800">v{versionNumber}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-slate-500">New version name</dt>
+              <dd className="max-w-[10rem] truncate font-medium text-slate-800">
+                {versionName.trim() || "—"}
+              </dd>
             </div>
             <div className="flex justify-between gap-3">
               <dt className="text-slate-500">Per-transaction</dt>
@@ -400,14 +498,18 @@ export function PolicyEditor({
           ) : null}
           <div className="mt-5 flex flex-col gap-2">
             <button className={buttonPrimaryClass} type="button" onClick={save} disabled={saving}>
-              {saving ? "Saving draft…" : "Save as new draft"}
+              {saving ? "Saving version…" : "Save as new version"}
             </button>
             <button
               className={buttonSecondaryClass}
               type="button"
               onClick={() => {
                 setConfig(structuredClone(initialConfig));
+                setVersionName(initialVersionName);
+                setVersionDescription(initialVersionDescription ?? "");
                 setError(null);
+                setNameError(null);
+                setDescriptionError(null);
               }}
               disabled={saving}
             >

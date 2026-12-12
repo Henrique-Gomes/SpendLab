@@ -20,9 +20,10 @@
  * 3. **re-activates `pv_baseline`** when an activation had archived it, and
  *    **re-points `Policy.activeVersionId` at it**.
  *
- * What survives: the `Policy` row itself, the `pv_baseline` row (its config,
- * hash, metrics, note, and `createdAt` are never rewritten), and any other policy
- * with its active version. What is lost: every draft, every activation that
+ * What survives: the `Policy` row itself, the `pv_baseline` row (its stable
+ * policy name, version name/description, config, hash, metrics, and `createdAt`
+ * are never rewritten), and any other policy with its active version. What is
+ * lost: every draft, every activation that
  * promoted a non-baseline version, and therefore the archived history those
  * activations produced — the reset reports it as deleted versions instead of
  * leaving a version history that disagrees with the active pointer.

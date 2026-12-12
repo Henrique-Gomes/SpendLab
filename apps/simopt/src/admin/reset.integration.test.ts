@@ -274,15 +274,15 @@ describeWithStores("drain and reset (Postgres ledger + control + queue, ClickHou
   async function seedControl(): Promise<void> {
     await control.query('TRUNCATE TABLE "Policy", "PolicyVersion"');
     await control.query(
-      `INSERT INTO "Policy" ("id", "name", "description")
-       VALUES ('pol_corp_spend', 'Corporate spend policy', 'Baseline policy for corporate spend.')`,
+      `INSERT INTO "Policy" ("id", "name")
+       VALUES ('pol_corp_spend', 'Corporate spend policy')`,
     );
     await control.query(
-      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "config", "configHash", "status", "note")
-       VALUES ('pv_prev_archived', 'pol_corp_spend', 1, '{"limits":{}}', 'hash-v1', 'archived', 'Previous baseline'),
-              ('pv_baseline', 'pol_corp_spend', 2, '{"limits":{}}', 'hash-v2', 'active', 'Seeded baseline'),
-              ('pv_draft_opt', 'pol_corp_spend', 3, '{"limits":{}}', 'hash-v3', 'draft', 'Optimizer candidate'),
-              ('pv_draft_manual', 'pol_corp_spend', 4, '{"limits":{}}', 'hash-v4', 'draft', 'Manual draft')`,
+      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "name", "description", "config", "configHash", "status")
+       VALUES ('pv_prev_archived', 'pol_corp_spend', 1, 'Previous baseline', 'An older baseline.', '{"limits":{}}', 'hash-v1', 'archived'),
+              ('pv_baseline', 'pol_corp_spend', 2, 'Baseline', 'Baseline policy for corporate spend.', '{"limits":{}}', 'hash-v2', 'active'),
+              ('pv_draft_opt', 'pol_corp_spend', 3, 'Optimizer candidate', 'Accepted optimizer candidate.', '{"limits":{}}', 'hash-v3', 'draft'),
+              ('pv_draft_manual', 'pol_corp_spend', 4, 'Manual draft', NULL, '{"limits":{}}', 'hash-v4', 'draft')`,
     );
     await control.query(
       `UPDATE "Policy" SET "activeVersionId" = 'pv_baseline' WHERE "id" = 'pol_corp_spend'`,
@@ -298,15 +298,15 @@ describeWithStores("drain and reset (Postgres ledger + control + queue, ClickHou
   async function seedActivatedControl(): Promise<void> {
     await control.query('TRUNCATE TABLE "Policy", "PolicyVersion"');
     await control.query(
-      `INSERT INTO "Policy" ("id", "name", "description")
-       VALUES ('pol_corp_spend', 'Corporate spend policy', 'Baseline policy for corporate spend.')`,
+      `INSERT INTO "Policy" ("id", "name")
+       VALUES ('pol_corp_spend', 'Corporate spend policy')`,
     );
     await control.query(
-      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "config", "configHash", "status", "note")
-       VALUES ('pv_prev_archived', 'pol_corp_spend', 1, '{"limits":{}}', 'hash-v1', 'archived', 'Previous baseline'),
-              ('pv_baseline', 'pol_corp_spend', 2, '{"limits":{}}', 'hash-v2', 'archived', 'Seeded baseline'),
-              ('pv_draft_opt', 'pol_corp_spend', 3, '{"limits":{}}', 'hash-v3', 'active', 'Optimizer candidate'),
-              ('pv_draft_manual', 'pol_corp_spend', 4, '{"limits":{}}', 'hash-v4', 'draft', 'Manual draft')`,
+      `INSERT INTO "PolicyVersion" ("id", "policyId", "version", "name", "description", "config", "configHash", "status")
+       VALUES ('pv_prev_archived', 'pol_corp_spend', 1, 'Previous baseline', 'An older baseline.', '{"limits":{}}', 'hash-v1', 'archived'),
+              ('pv_baseline', 'pol_corp_spend', 2, 'Baseline', 'Baseline policy for corporate spend.', '{"limits":{}}', 'hash-v2', 'archived'),
+              ('pv_draft_opt', 'pol_corp_spend', 3, 'Optimizer candidate', 'Accepted optimizer candidate.', '{"limits":{}}', 'hash-v3', 'active'),
+              ('pv_draft_manual', 'pol_corp_spend', 4, 'Manual draft', NULL, '{"limits":{}}', 'hash-v4', 'draft')`,
     );
     await control.query(
       `UPDATE "Policy" SET "activeVersionId" = 'pv_draft_opt' WHERE "id" = 'pol_corp_spend'`,

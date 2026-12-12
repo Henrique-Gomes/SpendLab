@@ -141,8 +141,8 @@ the ledger, and reproduce the reference rows (`docs/rollback-clickhouse.md`, tas
 
 | Model | Contents |
 | --- | --- |
-| `Policy` | Policy identity: `id`, `name`, optional `description`, the nullable unique `activeVersionId` active pointer with its `activeVersion` relation, the `versions` list, and `createdAt` |
-| `PolicyVersion` | Immutable version history: `id`, `policyId`, `version`, `config` (JSON), `configHash`, `status`, optional `metrics` (JSON), optional `note`, `createdAt`, and the `activeFor` reverse side of the active pointer; unique on `policyId` + `version`, indexed on `policyId` + `status` |
+| `Policy` | Stable policy identity: `id`, `name`, the nullable unique `activeVersionId` active pointer with its `activeVersion` relation, the `versions` list, and `createdAt`; there is no policy description |
+| `PolicyVersion` | Immutable version history: `id`, `policyId`, `version`, required `name` (version label, 1–80), optional `description` (at most 500), `config` (JSON), `configHash`, `status`, optional `metrics` (JSON), `createdAt`, and the `activeFor` reverse side of the active pointer; unique on `policyId` + `version`, indexed on `policyId` + `status` |
 
 The activation lifecycle lives in `PolicyVersion.status` (`draft`, `active`,
 `archived`) plus the policy's single `activeVersionId` pointer, which is what
@@ -559,6 +559,8 @@ The dataset read model of both web screens — the data screen and the dashboard
     "activeVersion": {
       "id": "pv_baseline",
       "version": 1,
+      "name": "Baseline",
+      "description": "Baseline policy for corporate spend.",
       "status": "active",
       "metrics": {
         "reviewRate": 0.579,
@@ -648,30 +650,18 @@ The detail route is `200 { policy }` or `404 POLICY_NOT_FOUND`. Both answer
 `503 STORE_UNAVAILABLE` when `CONTROL_DATABASE_URL` is unset and
 `500 POLICIES_FAILED` / `500 POLICY_READ_FAILED` for an unexpected read failure.
 
-### `PATCH /api/policies/:id`
-
-Body `{ "name": string }`. The name is **policy-level metadata**, not versioned
-configuration: the route trims it, requires 1–80 characters
-(`policyNameSchema`), writes `Policy.name` only, and returns `200 { policy }`
-with the updated policy. An empty, whitespace-only, or overlong name is
-`400 INVALID_PAYLOAD` with the Zod issues in `details`; an unknown policy is
-`404 POLICY_NOT_FOUND`; an unexpected write failure is
-`500 POLICY_UPDATE_FAILED`; an unset `CONTROL_DATABASE_URL` is
-`503 STORE_UNAVAILABLE`. No version is created, activated, or modified, and the
-active pointer, version history, configuration hashes, and stored metrics are
-untouched. The policy detail screen's inline Rename control is this route's only
-caller; the name it stores is what the dashboard, policy list, simulator, and
-optimizer read on their next load.
-
 ### `POST /api/policies/:id/versions`
 
-Body `{ "config": <policy config>, "note"?: string }`. The configuration is the
-fixed `@spendlab/domain/policy` schema; an invalid body is `400 INVALID_PAYLOAD`
-with the Zod issues in `details`, and an unknown policy is `404 POLICY_NOT_FOUND`.
-The route computes the full-dataset metrics from the analytics rows, creates one
-immutable draft with the next version number, the SHA-256 config hash, the note
-(`"Draft version"` by default), and returns `201 { version }`. Saving never
-touches an existing version and never activates the draft.
+Body `{ "config": <policy config>, "name": string, "description"?: string }`.
+The configuration is the fixed `@spendlab/domain/policy` schema; the version name
+is required (trimmed, 1–80 characters) and the optional description is trimmed
+and limited to 500 characters (an empty one is stored as `null`). An invalid body
+is `400 INVALID_PAYLOAD` with the Zod issues in `details`, and an unknown policy
+is `404 POLICY_NOT_FOUND`. The route computes the full-dataset metrics from the
+analytics rows, creates one immutable draft with the next version number, the
+version metadata, the SHA-256 config hash, and returns `201 { version }`. Saving
+never touches an existing version, never activates the draft, and never writes
+the stable policy name. The config hash excludes the version metadata.
 
 ### `POST /api/policies/:id/activate`
 
@@ -680,8 +670,9 @@ pure lifecycle decision is unchanged: unknown policy/version → `404`,
 cross-policy version or a non-draft → `400` (`VERSION_NOT_IN_POLICY`,
 `VERSION_NOT_ACTIVATABLE`), the already-active version → `200` with no write.
 Activation archives the previous active, sets the draft active, and moves the
-policy pointer in one control-store transaction; configuration, hash, note, and
-stored metrics never change.
+policy pointer in one control-store transaction; version name/description,
+configuration, hash, and stored metrics never change, and the stable policy name
+is untouched.
 
 ### `GET /api/policies/:id/compare?from=<n>&to=<n>`
 
@@ -768,16 +759,19 @@ CONTROL_DATABASE_URL=… CLICKHOUSE_URL=… npm run db:seed:simopt
 ```
 
 It computes the baseline metrics from the **drained** analytics store and writes
-`pol_corp_spend` ("Corporate spend policy", the pre-split description),
-`pv_baseline` (version 1, the default configuration, its config hash,
-`status: "active"`, the computed metrics, note "Seeded baseline"), and the
-policy's `activeVersionId`. It refuses to write without ClickHouse feature rows,
+`pol_corp_spend` with the stable policy name "Corporate spend policy",
+`pv_baseline` (version 1, version name "Baseline", version description "Baseline
+policy for corporate spend.", the default configuration, its config hash,
+`status: "active"`, and the computed metrics), and the policy's
+`activeVersionId`. It refuses to write without ClickHouse feature rows,
 or when the `FINAL` row count disagrees with the derived dataset metadata's
 `rowCount`: metrics are never stored without the rows they describe. It is idempotent: a second run verifies the
 policy, version, hash, and pointer and reports
 `created: { policy: false, version: false }`; it never rewrites an existing
-baseline or an existing activation history, and a conflicting config hash fails
-with `BASELINE_CONFIG_MISMATCH`.
+baseline's configuration, hash, metrics, or activation history, but does repair
+the seed-owned baseline metadata (stable policy name and baseline version
+name/description) so a migrated store converges on the documented labels. A
+conflicting config hash fails with `BASELINE_CONFIG_MISMATCH`.
 
 **When it runs.** Initialization order is: migrate `db-ledger` and `db-control`;
 `npm run clickhouse:bootstrap`; `npm run db:seed:ledger`; drain the published
@@ -996,8 +990,8 @@ Reset restores the sandbox's *seeded baseline*, not just a draft-free store. In 
 - **drafts of any other policy are removed** by the old draft-only rule, and such a
   policy's active version is left alone: reset cannot recreate a policy it did not
   seed. The product has no policy-create route, so this only affects tests;
-- a `Policy` row is never deleted, and `pv_baseline`'s config, hash, metrics, note,
-  and `createdAt` are never rewritten. If the baseline seed never ran, the reset
+- a `Policy` row is never deleted, and `pv_baseline`'s version name/description,
+  config, hash, metrics, and `createdAt` are never rewritten. If the baseline seed never ran, the reset
   clears what it can and reports `cleared.baselineRestored: false` — it does not
   claim a restore it could not perform.
 

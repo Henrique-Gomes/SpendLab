@@ -169,14 +169,14 @@ Store ownership:
 | --- | --- | --- |
 | `db-ledger` | `Transaction`, `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the seed fingerprint is ledger-side |
 | `db-queue` | `pgboss` schema | `TransactionCreated` v1 events only |
-| `db-control` | `Policy`, `PolicyVersion` | Immutable policy configs, one active version, and optional metrics |
+| `db-control` | `Policy`, `PolicyVersion` | Stable policy identity, immutable versions with version name/description and config, one active version, and optional metrics |
 | `clickhouse` | `policy_feature_rows`, `ingest_state` | The analytics store: one live row per delivered transaction (policy inputs, aggregates, label fields, report-only risk-engine score) and the ingest watermark. The Postgres `db-analytics` store of the split is retired; `prisma/analytics` stays only for the rollback path (`docs/rollback-clickhouse.md`) |
 
 No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. There is no decision-history or approval table: decisions are simulation response bodies, approvals are out of scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the root schema.
 
 ## API
 
-The paths and payloads of the pre-split API are unchanged; simopt serves them behind the Next rewrites.
+The paths and payloads of the pre-split API are unchanged except for version metadata: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, and the policy-level rename (`PATCH /api/policies/:id`) was removed. Simopt serves the API behind the Next rewrites.
 
 | Endpoint | Owner | Purpose |
 | --- | --- | --- |
@@ -188,8 +188,7 @@ The paths and payloads of the pre-split API are unchanged; simopt serves them be
 | `GET /api/data/summary` | simopt | Counts, baseline summary, label coverage, story sample, pipeline state |
 | `POST /api/data/reset` | simopt | Orchestrated sandbox reset across services |
 | `GET /api/policies`, `/api/policies/:id` | simopt | Policy versions |
-| `PATCH /api/policies/:id` | simopt | Rename the policy (policy-level name; no version is created) |
-| `POST /api/policies/:id/versions` | simopt | Save a draft (policy editor or optimizer accept) |
+| `POST /api/policies/:id/versions` | simopt | Save a named draft version `{ config, name, description? }` (policy editor or optimizer accept) |
 | `POST /api/policies/:id/activate` | simopt | Activate a draft; archives the previous active |
 | `GET /api/policies/:id/compare?from=&to=` | simopt | Structural diff |
 | `POST /api/simulate` | simopt | Full replay; metrics + compact decisions + flips |

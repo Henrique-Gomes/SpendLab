@@ -30,15 +30,12 @@ export default async function PolicyVersionPage({
   return (
     <div>
       <PageHeader
-        eyebrow={`Policy · v${policyVersion.version}`}
-        title={
-          policyVersion.status === POLICY_STATUS.active
-            ? "Edit active policy as a draft"
-            : policyVersion.status === POLICY_STATUS.archived
-              ? "Edit archived policy as a draft"
-              : "Edit draft policy"
+        eyebrow={`${policy.name} · v${policyVersion.version}`}
+        title={policyVersion.name}
+        description={
+          policyVersion.description ??
+          "This fixed set of knobs is the policy editor. Saving creates a new immutable version; the active policy is not overwritten."
         }
-        description="This fixed set of knobs is the policy editor. Saving creates a new immutable version; the active policy is not overwritten."
         actions={
           <>
             <Link className={buttonSecondaryClass} href={`/policies/${policy.id}`}>
@@ -61,6 +58,8 @@ export default async function PolicyVersionPage({
         versionNumber={policyVersion.version}
         status={policyVersion.status}
         initialConfig={config}
+        initialVersionName={policyVersion.name}
+        initialVersionDescription={policyVersion.description}
       />
     </div>
   );

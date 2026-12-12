@@ -125,8 +125,14 @@ export default async function DashboardPage() {
               <div>
                 <p className={eyebrowClass}>Active policy</p>
                 <h2 className="mt-2 text-xl font-semibold tracking-tight text-slate-950">{policy.name}</h2>
+                <p className="mt-1 text-sm font-medium text-slate-700">
+                  Version {activeVersion.version} · {activeVersion.name}
+                </p>
                 <p className="mt-1 text-sm text-slate-500">
-                  Version {activeVersion.version} · {activeVersion.status} ·{" "}
+                  {activeVersion.description ?? "No version description."}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {activeVersion.status} ·{" "}
                   <span className={monoClass}>{shortHash(activeVersion.configHash, 10)}</span>
                 </p>
               </div>

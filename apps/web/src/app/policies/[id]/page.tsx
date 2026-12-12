@@ -6,7 +6,6 @@ import { parsePolicyConfig } from "@spendlab/domain/policy";
 import { dateOnly, money, number, percent } from "@/lib/format";
 import { shortHash } from "@spendlab/domain/hash";
 import { ActivateButton } from "@/components/activate-button";
-import { RenamePolicy } from "@/components/rename-policy";
 import {
   PageHeader,
   StatusBadge,
@@ -42,10 +41,10 @@ function RuleRow({ label, enabled, detail }: { label: string; enabled: boolean; 
 export default async function PolicyDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   // `GET /api/policies/:id`: the helper resolves `null` on the service's
-  // `404 POLICY_NOT_FOUND`, which is this route's not-found page. The inline
-  // rename control in the header is the page's only write: it patches
-  // `Policy.name` and refreshes, so the title and every other screen read the
-  // stored name — no version is created, activated, or modified by a rename.
+  // `404 POLICY_NOT_FOUND`, which is this route's not-found page. The page title
+  // is the stable policy name; the active version supplies the version label and
+  // description. There is no policy-level rename control: version metadata is
+  // edited in the fixed-form editor, and saving creates a new version.
   const policy = await getPolicy(id);
   if (!policy) notFound();
 
@@ -58,10 +57,15 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
       <PageHeader
         eyebrow="Policy"
         title={policy.name}
-        description={policy.description ?? undefined}
+        description={
+          active
+            ? `Active version v${active.version} · ${active.name}${
+                active.description ? ` — ${active.description}` : ""
+              }`
+            : "This policy has no active version."
+        }
         actions={
           <>
-            <RenamePolicy policyId={policy.id} name={policy.name} />
             <Link className={buttonSecondaryClass} href="/policies">
               All policies
             </Link>
@@ -83,12 +87,17 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
             <div>
               <p className={eyebrowClass}>Active configuration</p>
               <h2 className="mt-2 text-xl font-semibold tracking-tight text-slate-950">
-                {active ? `Version ${active.version}` : "No active version"}
+                {active ? `Version ${active.version} · ${active.name}` : "No active version"}
               </h2>
               {active ? (
-                <p className="mt-1 text-xs text-slate-500">
-                  {shortHash(active.configHash, 12)} · created {dateOnly(active.createdAt)}
-                </p>
+                <>
+                  <p className="mt-1 text-sm leading-6 text-slate-500">
+                    {active.description ?? "No version description."}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {shortHash(active.configHash, 12)} · created {dateOnly(active.createdAt)}
+                  </p>
+                </>
               ) : null}
             </div>
             {active ? <StatusBadge status={active.status} /> : null}
@@ -223,10 +232,12 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
         </div>
         <div className={`${cardClass} overflow-hidden`}>
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] text-left text-sm">
+            <table className="w-full min-w-[980px] text-left text-sm">
               <thead className="border-b border-slate-100 bg-slate-50/70 text-[11px] uppercase tracking-[0.12em] text-slate-400">
                 <tr>
                   <th className="px-5 py-3 font-semibold">Version</th>
+                  <th className="px-5 py-3 font-semibold">Version name</th>
+                  <th className="px-5 py-3 font-semibold">Description</th>
                   <th className="px-5 py-3 font-semibold">Status</th>
                   <th className="px-5 py-3 font-semibold">Review</th>
                   <th className="px-5 py-3 font-semibold">Bad approvals</th>
@@ -240,6 +251,10 @@ export default async function PolicyDetailPage({ params }: { params: Promise<{ i
                   return (
                     <tr key={version.id}>
                       <td className="px-5 py-3 font-medium text-slate-900">v{version.version}</td>
+                      <td className="px-5 py-3 font-medium text-slate-900">{version.name}</td>
+                      <td className="max-w-[260px] px-5 py-3 text-slate-500">
+                        {version.description ?? "—"}
+                      </td>
                       <td className="px-5 py-3">
                         <StatusBadge status={version.status} />
                       </td>
