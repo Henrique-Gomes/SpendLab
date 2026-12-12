@@ -2,18 +2,39 @@ schema: spec-driven
 
 # Project context: constraints an agent cannot infer from the code alone.
 context: |
-  SpendLab is one Next.js app plus Postgres. Simulation and optimization are
-  synchronous HTTP calls; no worker, queue, Run table, retries, or dataset snapshots.
+  SpendLab runs as three deployables: a Next.js web UI (apps/web, UI only, no
+  Prisma), a ledger service (apps/ledger) that owns transaction intake and event
+  publication, and a simulator/optimizer service (apps/simopt) that owns the
+  synchronous policy, simulation, evaluation, and optimization API plus the
+  ingestion consumer.
+  Four Postgres stores: db-ledger (transactions and master data), db-queue (the
+  pg-boss schema only), db-control (policies and policy versions), and
+  db-analytics (derived feature rows). Each product store has one owner; the queue
+  is shared only as transport.
+  Simulation and optimization are synchronous HTTP calls: no run record, progress,
+  status endpoint, or cancel.
+  Ingestion is fire-and-forget: the ledger commits, then publishes one
+  TransactionCreated v1 event per transaction. There is no outbox, relay,
+  automatic retry, dead-letter queue, or backoff. Loss is accepted, the consumer
+  is idempotent by transactionId, and the watermark and lag are observable.
+  The analytics store is Postgres in this change. ClickHouse is the separate
+  follow-up change `adopt-clickhouse-analytics` and must not be specified here.
   The policy editor is a fixed form; no generic condition/rule builder.
   Outcome labels (riskOutcome, riskType, outcomeSource, labelMaturedAt) never enter
   PolicyContext or the evaluator. riskScore is a report-only decision-time input and is
   not read in this build.
-  Preserve the deterministic seed and documented demo numbers.
+  Preserve explicit activation (one active version; accepting the optimizer result
+  creates one draft and never activates), the deterministic seed, and the documented
+  demo numbers.
   Verify specs with `openspec validate --all`; code with `npm run verify`.
 
 # Per-artifact rules for spec deltas and main specs.
 rules:
   specs:
     - Write requirements as observable behavior with at least one WHEN/THEN scenario.
-    - Never specify async runs, workers, queues, or dataset snapshots.
+    - Never specify async simulation or optimization: no run record, progress or status endpoint, or cancel.
+    - Ingestion may use a queue: one `TransactionCreated` v1 event per committed transaction, published fire-and-forget. Never specify an outbox, relay, automatic retry, dead-letter queue, or automatic backoff; loss is accepted and surfaces as ingest lag.
+    - Never specify dataset snapshots, files, `datasetVersion`, READY/v2 promotion, or per-row versions; the live feature row with `asOf` and `featureVersion` cutoff is the model.
+    - Keep the analytics store in Postgres for this change; ClickHouse and other columnar engines belong to `adopt-clickhouse-analytics`.
+    - Keep the three deployables (web, ledger, simopt) and the four stores; do not add a service or store without a change.
     - Use the current code and seed numbers, not historical docs.

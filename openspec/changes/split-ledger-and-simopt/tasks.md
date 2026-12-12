@@ -2,10 +2,11 @@
 
 ## 1. Contract and agent guidance
 
-- [ ] 1.1 Update `openspec/config.yaml` context and rules: three deployables, four Postgres stores, fire-and-forget ingestion allowed, no run records/progress/cancel/retries/outbox; note that ClickHouse is a separate follow-up; verify with `openspec validate --all`.
-- [ ] 1.2 Rewrite `AGENTS.md` hard rules and repository map for web + ledger + simopt and the four stores; verify no stale "one Next.js app + one Postgres" statements remain with a repo-wide grep.
-- [ ] 1.3 Add `docs/decisions.md` rows for the topology, fire-and-forget ingestion, dedicated queue Postgres, Postgres analytics store, control-store separation, and the ClickHouse follow-up; update `docs/backlog.md` so the service split is current and the contradiction is gone; verify links and statuses read correctly.
+- [x] 1.1 Update `openspec/config.yaml` context and rules: three deployables, four Postgres stores, fire-and-forget ingestion allowed, no run records/progress/cancel/retries/outbox; note that ClickHouse is a separate follow-up; verify with `openspec validate --all`.
+- [x] 1.2 Rewrite `AGENTS.md` hard rules and repository map for web + ledger + simopt and the four stores; verify no stale "one Next.js app + one Postgres" statements remain with a repo-wide grep.
+- [x] 1.3 Add `docs/decisions.md` rows for the topology, fire-and-forget ingestion, dedicated queue Postgres, Postgres analytics store, control-store separation, and the ClickHouse follow-up; update `docs/backlog.md` so the service split is current and the contradiction is gone; verify links and statuses read correctly.
 - [ ] 1.4 Update `README.md` and `docs/README.md` with the new architecture, ports, stores, and commands; verify every documented command matches `package.json`.
+  - Phase 1 note: architecture, ports, and stores are documented. The README keeps the current root commands (they match `package.json`) and labels the workspace commands as pending. The command check against the workspace `package.json` files remains open for the workspace phase (task group 2).
 
 ## 2. Workspace scaffold
 

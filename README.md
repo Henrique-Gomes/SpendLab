@@ -2,9 +2,38 @@
 
 Corporate spending policy manager: versioned policies, a deterministic simulator, and a guarded optimizer over seeded transaction history.
 
-One Next.js app, one Postgres, no worker, no queue, no `Run` table. Simulation and optimization are synchronous and stateless.
+Target topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over four Postgres stores. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible.
+
+> **Status.** This topology is the target of the active `split-ledger-and-simopt` change. The workspace, services, schemas, and compose described here are not built yet: until the workspace phase lands, the repository is one package and the commands under [Run](#run) are the ones that work today. Task 1.4's check that every documented command matches `package.json` is pending the workspace phase.
+
+## Topology (target)
+
+| Deployable | Role | Stores / ports |
+| --- | --- | --- |
+| `apps/web` | Next.js UI only. No Prisma and no domain imports. `next.config.ts` rewrites `/api/*` to simopt and `/ledger/*` to the ledger; server components fetch the services instead of a database. | web on host `3000` |
+| `apps/ledger` | Fastify service: `POST /transactions`, deterministic seed loader, `TransactionCreated` v1 publisher, health, and reset. | own `db-ledger` on host `5433`; internal service port |
+| `apps/simopt` | Fastify service: ingestion consumer, ingest watermark and lag, policy and policy-version API, synchronous simulation, evaluation, and optimization, drain, and reset. | own `db-control` on host `5435` and `db-analytics` on host `5436`; connects to `db-queue` on host `5434`; internal service port |
+| `init` | One-shot: applies the three Prisma migration chains (ledger, control, analytics) and seeds through the ledger ingest path. `web` never migrates or seeds. | — |
+
+`db-queue` is a dedicated Postgres instance holding only the `pgboss` schema; it is transport for `TransactionCreated` events and has no product tables.
+
+Packages and schemas:
+
+- `packages/domain` and `packages/optimizer` receive the pure code unchanged; npm workspaces connect the packages to the apps.
+- `prisma/ledger`, `prisma/control`, and `prisma/analytics` hold the three schemas and migration chains. `db-queue` is managed by pg-boss, not Prisma.
+
+## Ingestion (target)
+
+- The ledger commits a transaction batch, then publishes one `TransactionCreated` v1 event per transaction to `db-queue`. A publish failure does not roll back the commit or fail the request.
+- There is no outbox, relay, automatic retry, dead-letter queue, or backoff. Loss is accepted and leaves a permanent gap until a reset.
+- The simopt consumer processes ordered micro-batches and upserts one `PolicyFeatureRow` per `transactionId`, so duplicate deliveries leave one row. Unknown schema versions and invalid payloads are dropped without failing the process.
+- Simopt reports the last processed event time, processed count, feature-row count, and lag against the ledger totals in health and data-summary responses. Lag is zero once the pipeline is caught up.
+- `POST /admin/drain` processes everything currently queued and returns the processed count: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
+- Reset is orchestrated across the two services: purge queued events, truncate the analytics rows and control-store drafts, truncate and reseed the ledger, republish, and drain.
 
 ## Run
+
+> The target stack is not built yet. The commands below are the current pre-split ones and match the root `package.json`; workspace and four-database compose commands land in the workspace and deployment phases.
 
 Docker (one-shot migrate + seed, then the standalone web image):
 
@@ -24,16 +53,19 @@ npm run db:seed
 npm run dev
 ```
 
-Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds; drafts and any activation are lost.
+Reset the sandbox from `/data` or `POST /api/data/reset`. Reset truncates and reseeds the current database; drafts and any activation are lost.
+
+Target after the split: `docker compose up --build` starts `db-ledger`, `db-queue`, `db-control`, `db-analytics`, `init`, `ledger`, `simopt`, and `web`; `init` exits successfully before the services serve traffic and both services are healthy before web serves. This command does not exist yet, and task 1.4's command check is pending the workspace phase.
 
 ## Demo flow
 
-1. Dashboard: baseline review rate, bad approvals, review cost, dataset.
-2. Simulator: run the active policy over 30k transactions; open any decision to see its checks.
+1. Dashboard: baseline review rate, bad approvals, review cost, dataset and pipeline state.
+2. Simulator: run the active policy over the analytics feature rows; open any decision to see its checks.
 3. Optimizer: select knobs, run the guarded search, inspect the diff and flips.
 4. Accept the candidate as a draft from the optimizer.
 5. Re-run the simulator with the draft against v1.
 6. Activate the draft; the dashboard and simulator default to it.
+7. Reset: counts, analytics rows, and the fingerprint return to the seeded baseline after a drain.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
@@ -57,44 +89,53 @@ and false rejections by matured rows.
 in this build: it never enters `PolicyContext`, no policy rule or optimizer knob references it, and
 per-band calibration on the dashboard and data screen is diagnostic. See `docs/labels.md`.
 
+After the split, label and score fields travel in the `TransactionCreated` payload so the consumer can
+persist them for metrics. They still never enter `PolicyContext` or the evaluator.
+
 ## Stack
 
-Next.js 16.5 · React 19 · TypeScript · Prisma 6 · Postgres 16 · Tailwind 4 · Vitest · Docker Compose.
+Next.js 16.5 · React 19 · TypeScript · Fastify · Prisma 6 · Postgres 16 (four stores) · pg-boss · Tailwind 4 · Vitest · npm workspaces · Docker Compose.
 
 ## Data
 
-| Table | Purpose |
-| --- | --- |
-| `Policy`, `PolicyVersion` | Immutable configs, one active version, optional metrics |
-| `Employee`, `Merchant`, `Department` | Seeded master data |
-| `Transaction`, `TransactionDecision`, `ApprovalRequest` | Schema-only in the current build; no approval API or inbox |
-| `PolicyFeatureRow` | Live flat row per transaction; policy inputs + aggregates + risk-engine score |
-| `OutcomeEvent` | Append-only observed outcomes; labels are derived as of the label date |
-| `FeatureMeta` | Feature version, fingerprint, seed, row count, label date, calibration |
+Target store ownership:
 
-No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`.
+| Store | Tables | Purpose |
+| --- | --- | --- |
+| `db-ledger` | `Transaction`, `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the seed fingerprint is ledger-side |
+| `db-queue` | `pgboss` schema | `TransactionCreated` v1 events only |
+| `db-control` | `Policy`, `PolicyVersion`, `OutcomeEvent` | Immutable policy configs, one active version, optional metrics, and outcome-label records |
+| `db-analytics` | `PolicyFeatureRow`, ingest watermark, dataset metadata | Live flat row per transaction; policy inputs + aggregates + risk-engine score |
+
+No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. `TransactionDecision` and `ApprovalRequest` remain schema-only: no service writes decision history or approval requests.
 
 ## API
 
-| Endpoint | Purpose |
-| --- | --- |
-| `GET /api/health` | DB and dataset status |
-| `GET /api/data/summary` | Counts and baseline summary |
-| `POST /api/data/reset` | Truncate and reseed |
-| `GET /api/policies`, `/api/policies/:id` | Policy versions |
-| `POST /api/policies/:id/versions` | Save a draft (policy editor or optimizer accept) |
-| `POST /api/policies/:id/activate` | Activate a draft; archives the previous active |
-| `GET /api/policies/:id/compare?from=&to=` | Structural diff |
-| `POST /api/simulate` | Full replay; metrics + compact decisions + flips |
-| `GET /api/evaluate` | One transaction's full check list |
-| `POST /api/optimize` | Guarded coordinate hill climb; returns a proposal |
+Target owners after the split; existing paths and payloads stay unchanged and are served by simopt behind the Next rewrites.
+
+| Endpoint | Owner | Purpose |
+| --- | --- | --- |
+| `POST /transactions` | ledger | Batch intake; persists, commits, then publishes events |
+| `GET /health` | ledger, simopt | Per-service store status; simopt adds dataset metadata, watermark, and lag |
+| `POST /admin/reset` | ledger, simopt | Per-service reset steps; internal, orchestrated by the data-screen reset |
+| `POST /admin/drain` | simopt | Process queued events; deterministic test seam, not a job lifecycle |
+| `GET /api/health` | simopt | DB and dataset status, proxied by web |
+| `GET /api/data/summary` | simopt | Counts, baseline summary, pipeline state |
+| `POST /api/data/reset` | simopt | Orchestrated sandbox reset across services |
+| `GET /api/policies`, `/api/policies/:id` | simopt | Policy versions |
+| `POST /api/policies/:id/versions` | simopt | Save a draft (policy editor or optimizer accept) |
+| `POST /api/policies/:id/activate` | simopt | Activate a draft; archives the previous active |
+| `GET /api/policies/:id/compare?from=&to=` | simopt | Structural diff |
+| `POST /api/simulate` | simopt | Full replay; metrics + compact decisions + flips |
+| `GET /api/evaluate` | simopt | One transaction's full check list |
+| `POST /api/optimize` | simopt | Guarded coordinate hill climb; returns a proposal |
 
 `POST /api/simulate` returns the full 30k decision list (~19 MB) for client paging. Server-side paging is the next scale step.
 
 Label fields in responses:
 
 - Compact decisions and the evaluation detail carry `riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`, and the risk-engine score (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`). `expectedAction` is no longer returned.
-- Simulation and optimizer responses report `labelAsOf`, labeled rows, unknown rows, and coverage; the data summary and health endpoint report the same metadata plus the calibration bands.
+- Simulation and optimizer responses report `labelAsOf`, labeled rows, unknown rows, coverage, the ingest watermark, and lag; the data summary and health endpoint report the same metadata plus the calibration bands.
 
 ## Optimizer contract
 
@@ -107,6 +148,8 @@ Label fields in responses:
 
 ## Commands
 
+Current single-package commands (they match the root `package.json`):
+
 ```bash
 npm run verify   # lint + tests + production build
 npm run e2e      # reset → simulate → optimize → accept → compare → simulate → activate → reset
@@ -116,10 +159,15 @@ openspec list --specs
 openspec validate --all
 ```
 
+Target after the split, not available yet: `verify` runs lint, unit tests, and a production build for
+every workspace from the root; `e2e` performs the orchestrated reset and an explicit drain before its
+assertions; each schema has its own migrate command; `docker compose up --build` starts the eight
+services. Task 1.4's command check against the workspace `package.json` files is pending.
+
 ## Docs
 
 - `openspec/specs/` — current behavior contract; start here.
-- `openspec/changes/` — planned changes and archived baselines.
+- `openspec/changes/` — planned changes and archived baselines; `split-ledger-and-simopt` holds the target topology.
 - `docs/demo.md` — current demo script.
 - `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
 - `docs/decisions.md`, `docs/backlog.md` — decisions and deferred work.
@@ -128,4 +176,4 @@ openspec validate --all
 
 ## Non-goals
 
-Auth, approval inbox, card-network/virtual cards/PO matching, multi-tenancy, outbox, retries, DLQ, snapshots, analytics DB, service split, Redis, Kafka/RabbitMQ, cube, 3M scale, mobile.
+Auth, approval inbox, card-network/virtual cards/PO matching, multi-tenancy, outbox, retries, DLQ, snapshots, Redis, Kafka/RabbitMQ, an aggregate cube, 3M scale, mobile. ClickHouse is the separate follow-up `adopt-clickhouse-analytics`, not part of this change. Ingestion events are not a run lifecycle: no run record, progress, or cancel.

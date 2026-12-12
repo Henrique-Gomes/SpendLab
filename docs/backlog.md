@@ -2,16 +2,24 @@
 
 Deferred work and options that are not part of the current behavior contract. Current behavior lives in `openspec/specs/`.
 
+## Current architecture
+
+`split-ledger-and-simopt` is the current architecture work: web (Next.js UI), ledger, and simopt
+over `db-ledger`, `db-queue`, `db-control`, and `db-analytics`. Its follow-up,
+`adopt-clickhouse-analytics`, replaces only the analytics Postgres store. The rows below are
+deferred relative to that target; the previous deferral of the service split is closed by that
+change.
+
 ## Follow-ups from the OpenSpec baseline
 
 | Item | Why it is deferred | Revisit trigger |
 | --- | --- | --- |
 | `targetReviewReduction` is echoed but not enforced | `minReviewReduction` is the current feasibility threshold; changing the search contract needs a behavior change | A product decision that the target must drive feasibility |
 | Policy activation has no approval or RBAC | Activation is a one-click sandbox action; a production workflow needs roles and an approval step | An approval or RBAC requirement |
-| `Transaction`/`TransactionDecision`/`ApprovalRequest` are schema-only | No internal-payments API or inbox is implemented; specifying them would invent behavior | A real approval path or ledger write path |
+| `TransactionDecision`/`ApprovalRequest` are schema-only | The ledger writes transactions through `POST /transactions`, but no service writes decision history or approval requests; specifying them would invent behavior | A real approval or decision-history path |
 | Simulation response is ~19 MB at 30k rows | Client-side paging works for the demo | Larger datasets or a paging/latency requirement |
 | Wall-clock budget can truncate optimizer search | The evaluation budget is the deterministic limit | A need for bit-identical results under wall-clock limits |
-| Scale and service-boundary research assumes async runs | It predates the stateless pivot | Promoting any scale item into a change |
+| Scale work beyond the split | The split adopts synchronous services with fire-and-forget ingestion; the research's async-run and worker assumptions do not apply. Remaining scale items (optimizer workers, 3M rows) have no evidence yet | Promoting a scale item into a change |
 
 ## Follow-ups from outcome feedback
 
@@ -27,16 +35,16 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 | Option | Status | Note |
 | --- | --- | --- |
 | Approval/RBAC around policy activation | Deferred | Activation exists; roles and an approval step are not part of the sandbox. |
-| Internal payments API and approval ledger writes | Deferred | The schema exists; no route writes it. Keep the sandbox as the focus. |
+| Internal payments API and approval ledger writes | Deferred | The ledger ingest route writes transactions; no route writes approval records. Keep the sandbox as the focus. |
 | Server-side decision paging or result artifact | Deferred | Client paging is enough at 30k; revisit at 3M or when the response size hurts. |
 | Async run model with progress/cancel | Rejected for v1 | It was removed deliberately; revisit only if progress/cancel becomes a requirement. |
-| Outbox, relay, automatic retries, DLQ, backoff | Rejected | Failures surface; the operator re-runs. |
+| Outbox, relay, automatic retries, DLQ, backoff | Rejected | Run failures surface and the operator re-runs; ingestion is fire-and-forget with accepted loss, visible as lag. |
 | Dataset snapshots, files, or READY/v2 promotion | Rejected | The live table plus `asOf` and `featureVersion` is the chosen model. |
 | Redis cache or feature store | Deferred | Revisit with real-time authorization or read QPS pressure. |
-| Kafka/RabbitMQ event plane | Deferred | Revisit with many consumers, replay, or cross-language routing. |
-| Cube, OLAP, or analytics database | Deferred | Screening/dashboards only; not exact policy decisions. |
-| Service split or `worker-opt` replicas | Deferred | Revisit independent scaling or isolation requirements. |
-| Columnar engine, rule masks, prefix sums, sampling | Deferred | Revisit when the optimizer budget misses at scale. |
+| Kafka/RabbitMQ event plane | Deferred | The current transport is pg-boss in `db-queue`. Revisit with many consumers, replay, or cross-language routing. |
+| Aggregate cube or dashboard read cache | Deferred | The Postgres analytics store serves exact policy decisions; a cube is screening-only. Revisit with dashboard QPS or latency pressure. |
+| Optimizer `worker-opt` replicas | Deferred | The web + ledger + simopt split is delivered by `split-ledger-and-simopt`; splitting the synchronous search into its own worker needs a scaling or isolation requirement (and a run model). |
+| ClickHouse/columnar analytics, rule masks, prefix sums, sampling | Deferred | ClickHouse is the active follow-up `adopt-clickhouse-analytics`; masks, prefix sums, and sampling wait for a scale need. |
 | Successive halving, Pareto, Bayesian/TPE, LLM proposals | Deferred | The contract supports alternatives; no current need. |
 | Generic condition/rule builder | Rejected | The fixed form keeps the policy typed, diffable, and explainable. |
 | Multi-currency and FX | Rejected | Single-currency demo; integer cents. |
@@ -53,10 +61,10 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 | 3M-row decisions or a response-size problem | Server-side paging, a decision artifact, or a columnar engine. |
 | Progress or cancel becomes required | Async run model with a result store. |
 | Real-time authorization or high read QPS | Redis feature store, incremental features, rate limits. |
-| Many event consumers or event replay | Kafka or another event plane. |
+| Many event consumers or event replay | Kafka or another event plane; the current pg-boss queue is single-purpose. |
 | Dashboard QPS or latency pressure | Aggregate cube or a read cache. |
-| Optimizer misses its budget | Sampling, masks, prefix sums, successive halving, or a columnar engine. |
-| Multiple deployables or independent scaling | Worker split, then service extraction. |
+| Optimizer misses its budget | Sampling, masks, prefix sums, successive halving, or ClickHouse after the follow-up. |
+| Independent scaling or isolation of optimizer work | `worker-opt` replicas, or a separate optimizer deployable, once a run model or scaling evidence exists. |
 | A real approval path | Internal-payments API, approval records, idempotency by transaction id. |
 | An approval or RBAC requirement around activation | Add roles and an approval step before the active pointer changes. |
 | A decision that should read the risk-engine score | A fixed policy rule plus an optimizer knob, with a policy schema change. |

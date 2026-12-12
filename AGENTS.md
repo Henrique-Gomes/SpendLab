@@ -24,30 +24,57 @@ Operating manual for this repo. Read before changing code.
 
 One demo org, one seeded dataset, versioned spend policies. The differentiator is the optimizer contract, not a sophisticated search algorithm.
 
+## Topology
+
+Three deployables and four Postgres stores. Ownership is strict: each product store has one owning service and no service reads another service's store directly. `db-queue` is transport only: the ledger enqueues and simopt consumes.
+
+| Deployable | Role | Owns |
+| --- | --- | --- |
+| `apps/web` | Next.js UI only. No Prisma and no domain imports. Same-origin rewrites send `/api/*` to simopt and `/ledger/*` to the ledger. | — |
+| `apps/ledger` | Fastify transaction intake, deterministic seed loader, `TransactionCreated` v1 publisher, health, reset. | `db-ledger` |
+| `apps/simopt` | Fastify ingestion consumer, policy CRUD, synchronous simulation, evaluation, and optimization, health, drain, reset. | `db-control`, `db-analytics`; connects to `db-queue` for queue operations only |
+
+| Store | Contents |
+| --- | --- |
+| `db-ledger` (Postgres, host 5433) | Transactions and master data (departments, employees, merchants), seed metadata and fingerprint |
+| `db-queue` (Postgres, host 5434) | The `pgboss` schema only; `TransactionCreated` v1 events |
+| `db-control` (Postgres, host 5435) | Policies, policy versions, the active pointer, and outcome-label records |
+| `db-analytics` (Postgres, host 5436) | Live `PolicyFeatureRow` rows, the ingest watermark, and analytics dataset metadata |
+
+`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine stays Postgres in this change; ClickHouse is the separate follow-up `adopt-clickhouse-analytics`.
+
 ## Hard rules
 
-- One Next.js app + one Postgres. No worker, queue, `Run` table, polling, progress, or cancel.
-- Simulation and optimization are synchronous HTTP calls. Results are response bodies.
+- Only the three deployables above. Do not add a service, a worker pool for simulation or optimization, or a second owner for a store without a change.
+- Simulation and optimization are synchronous HTTP calls served by simopt. Results are response bodies. No run record, polling, progress, status endpoint, or cancel.
+- Ingestion is fire-and-forget: the ledger commits, then publishes one `TransactionCreated` v1 event per transaction. No outbox, relay, automatic retries, DLQ, or backoff; a publish failure does not fail the request and loss is accepted. The consumer upserts by `transactionId` and reports a watermark and lag.
 - `PolicyFeatureRow` is live: `transactionId` key, `asOf` + `featureVersion` cutoff. No snapshots, files, `datasetVersion`, READY/v2 promotion, or per-row versions.
-- No outbox, relay, retries, DLQ, or automatic backoff. Failures surface; the operator re-runs.
-- Outcome labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) never enter `PolicyContext` or the evaluator. `riskScore` is a report-only decision-time input and is not read in this build.
-- No auth, approval inbox, card networks, virtual cards, PO/ERP, multi-tenancy, Redis, Kafka/RabbitMQ, analytics DB, service split, cube, or 3M-scale work.
+- Outcome labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) never enter `PolicyContext` or the evaluator. `riskScore` is a report-only decision-time input and is not read in this build. Labels may travel in the event payload, but only for metrics.
+- No auth, approval inbox, card networks, virtual cards, PO/ERP, multi-tenancy, Redis, Kafka/RabbitMQ, an aggregate cube, or 3M-scale work.
 - The policy editor is a fixed form; no generic condition/rule builder.
+- Activation is explicit: at most one active version per policy, and activating archives the previous active in one transaction.
 - Optimizer accepts only a feasible candidate; accepting creates one draft, never activates.
-- Keep the build deterministic: same seed + policy + feature version → identical decisions.
+- Keep the build deterministic: same seed + policy + feature version + analytics state → identical decisions.
 
 ## Stack
 
-Next.js 16.5 App Router · TypeScript strict · Prisma 6 · Postgres 16 · Tailwind 4 · Vitest · Docker Compose.
+Next.js 16.5 App Router · React 19 · TypeScript strict · Fastify · Prisma 6 · Postgres 16 (four stores) · pg-boss · Tailwind 4 · Vitest · npm workspaces · Docker Compose.
 
 ## OpenSpec
 
 - `openspec/specs/` is the behavior contract. Read the relevant capability before changing code.
 - `openspec/changes/` holds planned changes. Start one with the `openspec-propose` skill; apply and archive with the matching skills.
+- `openspec/changes/split-ledger-and-simopt/` is the target topology; its delta specs are authoritative for the split until the change is archived.
 - Validate with `openspec validate --all` before archiving.
 - `docs/` is non-spec context: demo, decisions, backlog, and historical research. Never treat it as a contract.
 
+## Status
+
+The split is being implemented in phases from `openspec/changes/split-ledger-and-simopt/tasks.md`. Until the workspace phase lands, the code still lives in `src/` and `prisma/` at the repo root and the root scripts are the single-package ones. Do not add new code to the pre-split layout or reintroduce Prisma in the web app; move existing code as the phases direct.
+
 ## Commands
+
+Current single-package commands:
 
 ```bash
 npm run dev
@@ -60,18 +87,21 @@ openspec validate --all
 docker compose up --build
 ```
 
+Workspace commands (per-workspace scripts, per-service migrate and seed, and the four-database compose) land in phases 2 and 6. Do not claim them before the workspace exists.
+
 ## Map
 
 | Path | Contents |
 | --- | --- |
-| `src/lib/domain` | Policy schema, evaluator, metrics, diff; pure and tested |
-| `src/lib/sim` | Prisma loading, replay, compact decisions, evaluate-one |
-| `src/lib/optimizer` | Knobs, guarded coordinate hill climb |
-| `src/lib/seed.ts` | Deterministic 30,010-row seed + feature pipeline |
-| `src/app/api` | Stateless route handlers |
-| `src/app` | Dashboard, policies, editor, compare, simulator, optimizer, data |
-| `src/components` | UI shell, decision table/drawer, editor, simulator/optimizer clients |
-| `prisma/schema.prisma` | Ledger, policies, live feature rows |
+| `apps/web` | Next.js UI, pages, components, rewrites, service fetch helpers; no Prisma or domain imports |
+| `apps/ledger` | Fastify ledger: `POST /transactions`, seed loader, event publisher, health, reset |
+| `apps/simopt` | Fastify API: ingestion consumer, policies, simulation, evaluation, optimization, drain, reset |
+| `packages/domain` | Policy schema, evaluator, metrics, diff; pure and tested |
+| `packages/optimizer` | Knobs, guarded coordinate hill climb |
+| `prisma/ledger` | Ledger schema and migration chain |
+| `prisma/control` | Control schema and migration chain |
+| `prisma/analytics` | Analytics schema and migration chain |
+| `scripts/e2e.ts` | Golden path with orchestrated reset and deterministic drain |
 | `openspec/specs/` | Current behavior contract, one spec per capability |
 | `openspec/changes/` | Planned changes and archived baselines |
 | `docs/` | Demo, decisions, backlog, historical research |
@@ -100,11 +130,12 @@ docker compose up --build
 - Total spend $4,640,582.00; review rate 57.9%; bad approvals 11.8%; review cost $212,072.
 - Fingerprint `63ada325c5ece451bd7576298b8e4352877c8e023420d391db696866c520d7fb`.
 - Default optimizer: 7 evaluations, ~1–2s, 20.4% review, 5.8% bad approvals, 6.1% deny.
+- The seed loads the ledger through the ingest path and publishes one event per transaction. The fingerprint is ledger-side; after a drain, analytics rows must match the reference feature rows.
 
 ## Local notes
 
-- Compose exposes Postgres on `5433`; the app uses `db:5432` internally.
-- Compose builds two targets from one Dockerfile: `init` (migrate + seed) and `web` (standalone).
-- `/data` reset truncates the dataset, policies, and drafts.
-- The old async scaffold was deleted. Do not reintroduce `Run`, `RunDecision`, snapshots, or a worker.
+- Target compose (phase 6): `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, and `web` 3000; ledger and simopt are internal services reached through Next rewrites. Today the pre-split compose starts only `db` on 5433.
+- Target Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`). Today it builds `init` and `web` from one Dockerfile.
+- Reset is orchestrated across ledger and simopt: purge the queue, truncate analytics and control-store drafts, truncate and reseed the ledger, republish, and drain. Drafts and activation are lost.
+- The old async scaffold was deleted. Do not reintroduce `Run`, `RunDecision`, snapshots, or a worker for simulation and optimization.
 - This machine's npm config omits dev dependencies; use `npm install --include=dev`.
