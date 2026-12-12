@@ -1,15 +1,20 @@
 /**
  * Ledger service entry point.
  *
- * Phase 2.3 scope: a Fastify skeleton with `GET /health` that probes db-ledger.
- * Transaction intake, the seed loader, the TransactionCreated publisher, the
- * queue probe, and `POST /admin/reset` arrive in task group 3.
+ * Phase 3.2 scope: `GET /health` probes db-ledger and `POST /transactions`
+ * validates and persists batches atomically. The seed loader, the
+ * TransactionCreated publisher, the queue probe, and `POST /admin/reset` arrive
+ * in tasks 3.3-3.5.
  */
 
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import { loadConfig, type LedgerConfig } from "./config.js";
 import { createPostgresStore, type Store, type StoreStatus } from "./stores.js";
+import { MAX_BATCH_BODY_BYTES } from "./transactions/contract.js";
+import { createPrismaTransactionWriter } from "./transactions/prisma-writer.js";
+import { registerTransactionRoutes } from "./transactions/routes.js";
+import { createIngestService } from "./transactions/service.js";
 
 export const SERVICE_NAME = "ledger";
 export const SERVICE_VERSION = "0.1.0";
@@ -23,17 +28,29 @@ export interface HealthBody {
   error?: string;
 }
 
-export function buildServer(config: LedgerConfig = loadConfig()): FastifyInstance {
+/** Optional build overrides; tests silence the request log. */
+export interface BuildServerOptions {
+  logger?: boolean;
+}
+
+export function buildServer(
+  config: LedgerConfig = loadConfig(),
+  options: BuildServerOptions = {},
+): FastifyInstance {
   // db-ledger is the ledger's only store in this phase. The queue probe is
   // added with the publisher in task 3.4.
   const stores: Store[] = [
     createPostgresStore("ledger", "LEDGER_DATABASE_URL", config.ledgerDatabaseUrl),
   ];
 
-  const app = Fastify({ logger: true });
+  // Intake is the only writer; the Prisma client is created on the first
+  // batch so a service without LEDGER_DATABASE_URL still boots and reports 503.
+  const transactionWriter = createPrismaTransactionWriter(config.ledgerDatabaseUrl);
+
+  const app = Fastify({ logger: options.logger ?? true, bodyLimit: MAX_BATCH_BODY_BYTES });
 
   app.addHook("onClose", async () => {
-    await Promise.all(stores.map((store) => store.close()));
+    await Promise.all([...stores.map((store) => store.close()), transactionWriter.close()]);
   });
 
   app.get("/health", async (_request, reply) => {
@@ -62,6 +79,8 @@ export function buildServer(config: LedgerConfig = loadConfig()): FastifyInstanc
     };
     return reply.code(200).send(body);
   });
+
+  registerTransactionRoutes(app, { ingest: createIngestService(transactionWriter) });
 
   return app;
 }

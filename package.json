@@ -26,6 +26,7 @@
     "db:generate:ledger": "npm run db:generate --workspace apps/ledger",
     "db:migrate:ledger": "npm run db:migrate --workspace apps/ledger",
     "test": "vitest run",
+    "pretest": "npm run db:generate:ledger",
     "test:watch": "vitest",
     "verify": "npm run lint && npm run test && npm run build",
     "e2e": "tsx scripts/e2e.ts"
