@@ -56,11 +56,6 @@ export interface PolicyListBody {
   policies: Awaited<ReturnType<PolicyService["list"]>>;
 }
 
-/** Success body of the detail and activation routes. */
-export interface PolicyBody {
-  policy: Awaited<ReturnType<PolicyService["get"]>>;
-}
-
 /** Success body of the create-draft route. */
 export interface PolicyVersionBody {
   version: Awaited<ReturnType<PolicyService["createVersion"]>>;

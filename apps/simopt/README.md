@@ -5,7 +5,7 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.7 API handlers.** `GET /health`, `GET /api/data/summary`,
+> **Status: phase 4.8 glue audit.** `GET /health`, `GET /api/data/summary`,
 > `GET /api/policies`, `GET /api/policies/:id`,
 > `POST /api/policies/:id/versions`, `POST /api/policies/:id/activate`,
 > `GET /api/policies/:id/compare`, `POST /api/simulate`, `GET /api/evaluate`,
@@ -25,6 +25,15 @@ optimization, health, drain, and reset.
 > written by `npm run db:seed:simopt` after the ledger seed and the drain. Drain
 > processes the queue synchronously; reset orchestrates both services, clears
 > drafts, and drains back to the seeded baseline.
+>
+> The policy, simulation, evaluation, and optimization glue lives **only** here.
+> The pre-split `apps/web/src/lib/policies.ts` and `apps/web/src/lib/sim/` files
+> are unchanged and stay until phase 5 rewires the UI; nothing in simopt imports
+> them, and no behavior exists only there. `apps/web/src/lib/dataset.ts`
+> (label-coverage metadata for the pre-split data screen) is the one web helper
+> with no service-side counterpart: the split's summary reports `FeatureMeta`
+> instead, and the delta specs do not require coverage, so phase 5 decides whether
+> the data screen keeps showing it.
 
 ## Environment
 

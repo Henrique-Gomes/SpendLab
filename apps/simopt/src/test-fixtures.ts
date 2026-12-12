@@ -8,7 +8,7 @@
  */
 
 import { labelMaturedAt } from "@spendlab/domain/labels";
-import type { ActivePolicySummary, PolicyVersionRecord } from "./policies/types.js";
+import type { PolicyVersionRecord } from "./policies/types.js";
 import type { FeatureMetaRow, FeatureRow } from "./sim/types.js";
 
 export const OCCURRED_AT = new Date("2025-03-03T12:00:00.000Z");
@@ -86,24 +86,6 @@ export function makePolicyVersion(
     metrics: { reviewRate: 0.579 },
     note: "Seeded baseline",
     createdAt: OCCURRED_AT,
-    ...overrides,
-  };
-}
-
-/** The data summary's active-policy block. */
-export function makeActivePolicy(
-  overrides: Partial<ActivePolicySummary> = {},
-): ActivePolicySummary {
-  return {
-    id: "pol_corp_spend",
-    name: "Corporate spend policy",
-    activeVersion: {
-      id: "pv_baseline",
-      version: 1,
-      status: "active",
-      metrics: { reviewRate: 0.579 },
-      configHash: "hash-v1",
-    },
     ...overrides,
   };
 }
