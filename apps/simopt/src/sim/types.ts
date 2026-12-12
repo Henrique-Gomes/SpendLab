@@ -1,0 +1,113 @@
+/**
+ * Analytics-store read types for simulation, evaluation, and optimization.
+ *
+ * The service reads `PolicyFeatureRow` and `FeatureMeta` from `db-analytics` and
+ * nothing else: policies come from `db-control` (`src/policies/`), the ledger is
+ * a peer read over HTTP for lag, and no reader here joins a ledger table. That is
+ * why these types are self-contained instead of reusing the generated Prisma
+ * model in public signatures: the routes and the pure helpers must be testable
+ * without a generated client, a database, or a Prisma engine.
+ *
+ * `riskScore`, `labelMaturedAt`, and `riskScoreAsOf` are nullable in the analytics
+ * schema (the `TransactionCreated` v1 payload may omit them), unlike the
+ * pre-split feature row. The response builders preserve the pre-split JSON shape
+ * by falling back as documented in `src/sim/view.ts` and `src/sim/labels.ts`.
+ */
+
+/** One live `PolicyFeatureRow` (the analytics store's own copy of a transaction). */
+export interface FeatureRow {
+  transactionId: string;
+  featureVersion: string;
+  occurredAt: Date;
+  amountCents: number;
+  currency: string;
+  employeeId: string;
+  employeeName: string;
+  departmentId: string;
+  departmentName: string;
+  seniority: string;
+  employeeCountry: string;
+  merchantId: string;
+  merchantName: string;
+  merchantCategory: string;
+  merchantCountry: string;
+  approvedVendor: boolean;
+  hourOfDay: number;
+  dayOfWeek: number;
+  isWeekend: boolean;
+  employeeDailySpendCents: number;
+  employeeMonthlySpendCents: number;
+  departmentMonthlySpendCents: number;
+  employeeCategoryMonthlySpendCents: number;
+  employeeTxnCount24h: number;
+  employeeTxnCount7d: number;
+  employeeMerchantTxnCount30d: number;
+  duplicateCount48h: number;
+  amountZscore: number;
+  isNewMerchant: boolean;
+  countryMismatch: boolean;
+  isStory: boolean;
+  riskOutcome: string;
+  riskType: string;
+  outcomeSource: string;
+  labelMaturedAt: Date | null;
+  riskScore: number | null;
+  riskEngineVersion: string | null;
+  riskScoreAsOf: Date | null;
+  createdAt: Date;
+}
+
+/**
+ * The analytics-side dataset identity (`FeatureMeta`, id `current`).
+ *
+ * `lastTransactionAt` is the `asOf` default and the upper bound of a simulation;
+ * `labelAsOf` is the label date the pipeline stamped (the seed's
+ * `2026-02-28T23:59:59.999Z`), and it is the default label date of simulation and
+ * optimization.
+ */
+export interface FeatureMetaRow {
+  featureVersion: string;
+  fingerprint: string;
+  rowCount: number;
+  lastTransactionAt: Date | null;
+  labelAsOf: Date | null;
+}
+
+/** The dataset metadata plus the rows selected by one read cutoff. */
+export interface FeatureRowsResult {
+  meta: FeatureMetaRow;
+  /** Rows in the feature version inside the requested range, occurrence order. */
+  rows: FeatureRow[];
+}
+
+/** Range and cutoff of one analytics read (all optional: the dataset decides). */
+export interface FeatureRowQuery {
+  /** Cutoff; defaults to `FeatureMeta.lastTransactionAt`, then now. */
+  asOf?: Date;
+  /** Inclusive lower bound on `occurredAt`. */
+  from?: Date;
+  /** Inclusive upper bound; capped at `asOf` like the pre-split simulator. */
+  to?: Date;
+}
+
+/**
+ * The read seam simulation, evaluation, optimization, and the policy-version
+ * metrics use.
+ *
+ * `getFeatureMeta` and `loadFeatureRows` reject with `DATASET_NOT_SEEDED` when
+ * the analytics store has no `FeatureMeta.current` row, exactly as the pre-split
+ * `lib/sim/simulate.ts` did; the routes map that to `422 DATASET_NOT_SEEDED`.
+ */
+export interface AnalyticsReader {
+  /** False when `ANALYTICS_DATABASE_URL` is unset; routes answer 503. */
+  readonly configured: boolean;
+  /** `FeatureMeta`; rejects `DATASET_NOT_SEEDED` instead of returning `null`. */
+  getFeatureMeta(): Promise<FeatureMetaRow>;
+  /** `FeatureMeta`, or `null` when nothing has been ingested (evaluation). */
+  findFeatureMeta(): Promise<FeatureMetaRow | null>;
+  /** Dataset metadata plus the rows inside the cutoff, occurrence order. */
+  loadFeatureRows(options?: FeatureRowQuery): Promise<FeatureRowsResult>;
+  /** One feature row by transaction id (the single-transaction view). */
+  findFeatureRow(transactionId: string): Promise<FeatureRow | null>;
+  close(): Promise<void>;
+}

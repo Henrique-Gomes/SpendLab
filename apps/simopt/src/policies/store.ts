@@ -1,0 +1,371 @@
+/**
+ * `db-control` store: policy and policy-version CRUD.
+ *
+ * This is the pre-split `apps/web/src/lib/policies.ts` Prisma access moved behind
+ * an injected store, with the same queries and the same shape:
+ *
+ * - `listPolicies` / `getPolicy` include the active version and the full version
+ *   history ordered newest first (`version: "desc"`), and list by `createdAt`
+ *   ascending — the pre-split dashboard's "first policy" semantics;
+ * - `createPolicyVersion` inserts one immutable draft;
+ * - `activateVersion` archives the current active, flips the requested version to
+ *   active, and moves the policy pointer **in one transaction**, so the two
+ *   sources of truth cannot disagree;
+ * - `seedBaseline` is the deterministic baseline writer used by
+ *   `npm run db:seed:simopt` (see `src/seed/control-policy.ts`): it creates the
+ *   baseline policy, version, and pointer once, and verifies rather than rewrites
+ *   an existing baseline.
+ *
+ * The client is generated into the gitignored `apps/simopt/generated/control` and
+ * imported lazily through `#prisma/control`, so the service boots, health
+ * answers, and unit tests run without `npm run db:generate`.
+ *
+ * Nothing here touches `db-analytics`: the service composes the two stores, so
+ * the policy store stays a pure control-plane component.
+ */
+
+import type { Prisma, PrismaClient } from "#prisma/control";
+import type {
+  PolicyRecord,
+  PolicyRef,
+  PolicyVersionRecord,
+  PolicyVersionRef,
+} from "./types.js";
+
+/** The active version plus the history, ordered newest first. */
+const POLICY_INCLUDE = {
+  activeVersion: true,
+  versions: { orderBy: { version: "desc" as const } },
+};
+
+/** A version insert: everything is written once, at creation. */
+export interface NewPolicyVersion {
+  id: string;
+  policyId: string;
+  version: number;
+  config: unknown;
+  configHash: string;
+  status: string;
+  metrics: unknown;
+  note: string | null;
+}
+
+/** The deterministic baseline the seed writes once. */
+export interface BaselineSeedInput {
+  policyId: string;
+  name: string;
+  description: string | null;
+  versionId: string;
+  version: number;
+  config: unknown;
+  configHash: string;
+  metrics: unknown;
+  note: string;
+}
+
+/** What the baseline seed created, as opposed to verified. */
+export interface BaselineSeedResult {
+  policy: PolicyRecord;
+  created: { policy: boolean; version: boolean };
+}
+
+/** The control-plane seam the policy service, the routes, and the seed use. */
+export interface ControlStore {
+  /** False when `CONTROL_DATABASE_URL` is unset; routes answer 503. */
+  readonly configured: boolean;
+  listPolicies(): Promise<PolicyRecord[]>;
+  getPolicy(id: string): Promise<PolicyRecord | null>;
+  /** The first policy by `createdAt`, with its active version (data summary). */
+  getActivePolicy(): Promise<PolicyRecord | null>;
+  getVersion(id: string): Promise<PolicyVersionRecord | null>;
+  getVersionByNumber(policyId: string, version: number): Promise<PolicyVersionRecord | null>;
+  /** Highest version number for a policy; `0` when it has none. */
+  latestVersionNumber(policyId: string): Promise<number>;
+  getPolicyRef(id: string): Promise<PolicyRef | null>;
+  getVersionRef(id: string): Promise<PolicyVersionRef | null>;
+  createPolicyVersion(input: NewPolicyVersion): Promise<PolicyVersionRecord>;
+  /** Archive the active version, activate `versionId`, move the pointer. */
+  activateVersion(policyId: string, versionId: string): Promise<PolicyRecord>;
+  /** Create the baseline once; verify and leave an existing one untouched. */
+  seedBaseline(input: BaselineSeedInput): Promise<BaselineSeedResult>;
+  close(): Promise<void>;
+}
+
+/** Minimal logger seam; `app.log` satisfies it. */
+export interface ControlStoreLogger {
+  error(context: Record<string, unknown>, message: string): void;
+}
+
+export interface PrismaControlStoreOptions {
+  /** `CONTROL_DATABASE_URL`; `undefined` keeps the store unconfigured. */
+  controlDatabaseUrl: string | undefined;
+  logger?: ControlStoreLogger;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Create the Prisma-backed control store.
+ *
+ * The client is created on first use, so a service with a missing or unreachable
+ * control store still boots; health reports the store down and API routes answer
+ * `503 STORE_UNAVAILABLE`.
+ */
+export function createPrismaControlStore(options: PrismaControlStoreOptions): ControlStore {
+  const { controlDatabaseUrl, logger } = options;
+
+  let client: PrismaClient | undefined;
+  let loading: Promise<PrismaClient> | undefined;
+
+  async function load(): Promise<PrismaClient> {
+    if (client !== undefined) {
+      return client;
+    }
+    if (controlDatabaseUrl === undefined || controlDatabaseUrl.length === 0) {
+      throw new Error("CONTROL_DATABASE_URL is not set");
+    }
+    if (loading === undefined) {
+      loading = (async () => {
+        const { PrismaClient: ControlClient } = await import("#prisma/control");
+        const created = new ControlClient({ datasourceUrl: controlDatabaseUrl });
+        client = created;
+        return created;
+      })();
+      // Do not cache a failed load: the next request retries the import instead
+      // of failing forever with a stale rejection.
+      loading.catch(() => {
+        loading = undefined;
+      });
+    }
+    return loading;
+  }
+
+  function asPolicy(policy: unknown): PolicyRecord {
+    return policy as PolicyRecord;
+  }
+
+  function asVersion(version: unknown): PolicyVersionRecord {
+    return version as PolicyVersionRecord;
+  }
+
+  return {
+    configured: controlDatabaseUrl !== undefined && controlDatabaseUrl.length > 0,
+
+    async listPolicies(): Promise<PolicyRecord[]> {
+      const prisma = await load();
+      const policies = await prisma.policy.findMany({
+        include: POLICY_INCLUDE,
+        orderBy: { createdAt: "asc" },
+      });
+      return policies.map(asPolicy);
+    },
+
+    async getPolicy(id: string): Promise<PolicyRecord | null> {
+      const prisma = await load();
+      const policy = await prisma.policy.findUnique({ where: { id }, include: POLICY_INCLUDE });
+      return policy === null ? null : asPolicy(policy);
+    },
+
+    async getActivePolicy(): Promise<PolicyRecord | null> {
+      const prisma = await load();
+      const policy = await prisma.policy.findFirst({
+        include: POLICY_INCLUDE,
+        orderBy: { createdAt: "asc" },
+      });
+      return policy === null ? null : asPolicy(policy);
+    },
+
+    async getVersion(id: string): Promise<PolicyVersionRecord | null> {
+      const prisma = await load();
+      const version = await prisma.policyVersion.findUnique({ where: { id } });
+      return version === null ? null : asVersion(version);
+    },
+
+    async getVersionByNumber(
+      policyId: string,
+      version: number,
+    ): Promise<PolicyVersionRecord | null> {
+      const prisma = await load();
+      const found = await prisma.policyVersion.findUnique({
+        where: { policyId_version: { policyId, version } },
+      });
+      return found === null ? null : asVersion(found);
+    },
+
+    async latestVersionNumber(policyId: string): Promise<number> {
+      const prisma = await load();
+      const latest = await prisma.policyVersion.aggregate({
+        where: { policyId },
+        _max: { version: true },
+      });
+      return latest._max.version ?? 0;
+    },
+
+    async getPolicyRef(id: string): Promise<PolicyRef | null> {
+      const prisma = await load();
+      return prisma.policy.findUnique({
+        where: { id },
+        select: { id: true, activeVersionId: true },
+      });
+    },
+
+    async getVersionRef(id: string): Promise<PolicyVersionRef | null> {
+      const prisma = await load();
+      return prisma.policyVersion.findUnique({
+        where: { id },
+        select: { id: true, policyId: true, status: true },
+      });
+    },
+
+    async createPolicyVersion(input: NewPolicyVersion): Promise<PolicyVersionRecord> {
+      const prisma = await load();
+      const version = await prisma.policyVersion.create({
+        data: {
+          id: input.id,
+          policyId: input.policyId,
+          version: input.version,
+          config: input.config as Prisma.InputJsonValue,
+          configHash: input.configHash,
+          status: input.status,
+          metrics: input.metrics as Prisma.InputJsonValue,
+          note: input.note,
+        },
+      });
+      return asVersion(version);
+    },
+
+    async activateVersion(policyId: string, versionId: string): Promise<PolicyRecord> {
+      const prisma = await load();
+      const policy = await prisma.$transaction(async (transaction) => {
+        await transaction.policyVersion.updateMany({
+          where: { policyId, status: "active" },
+          data: { status: "archived" },
+        });
+        await transaction.policyVersion.update({
+          where: { id: versionId },
+          data: { status: "active" },
+        });
+        return transaction.policy.update({
+          where: { id: policyId },
+          data: { activeVersionId: versionId },
+          include: POLICY_INCLUDE,
+        });
+      });
+      return asPolicy(policy);
+    },
+
+    async seedBaseline(input: BaselineSeedInput): Promise<BaselineSeedResult> {
+      const prisma = await load();
+
+      return prisma.$transaction(async (transaction) => {
+        let policy = await transaction.policy.findUnique({
+          where: { id: input.policyId },
+          include: POLICY_INCLUDE,
+        });
+        const byId = await transaction.policyVersion.findUnique({
+          where: { id: input.versionId },
+        });
+
+        if (byId !== null) {
+          if (byId.policyId !== input.policyId || byId.version !== input.version) {
+            throw new Error(
+              `BASELINE_VERSION_CONFLICT: ${byId.id} is version ${byId.version} of ${byId.policyId}`,
+            );
+          }
+          if (byId.configHash !== input.configHash) {
+            throw new Error(
+              `BASELINE_CONFIG_MISMATCH: ${byId.id} has config hash ${byId.configHash}, expected ${input.configHash}`,
+            );
+          }
+          if (policy === null) {
+            throw new Error(`BASELINE_POLICY_MISSING: ${input.policyId} has a baseline version but no policy`);
+          }
+          // Repair only a missing pointer: the version is the seeded baseline and
+          // is still active. An existing activation history is never rewritten.
+          if (policy.activeVersionId === null && byId.status === "active") {
+            policy = await transaction.policy.update({
+              where: { id: input.policyId },
+              data: { activeVersionId: input.versionId },
+              include: POLICY_INCLUDE,
+            });
+          }
+          return {
+            policy: asPolicy(policy),
+            created: { policy: false, version: false },
+          };
+        }
+
+        const byNumber = await transaction.policyVersion.findUnique({
+          where: {
+            policyId_version: { policyId: input.policyId, version: input.version },
+          },
+        });
+        if (byNumber !== null) {
+          throw new Error(
+            `BASELINE_VERSION_CONFLICT: ${byNumber.id} already holds version ${byNumber.version} of ${input.policyId}`,
+          );
+        }
+
+        let createdPolicy = false;
+        if (policy === null) {
+          policy = await transaction.policy.create({
+            data: {
+              id: input.policyId,
+              name: input.name,
+              description: input.description,
+            },
+            include: POLICY_INCLUDE,
+          });
+          createdPolicy = true;
+        } else {
+          // Deterministic identity: a re-run of the seed restores the documented
+          // name and description instead of drifting with a manual edit.
+          policy = await transaction.policy.update({
+            where: { id: input.policyId },
+            data: { name: input.name, description: input.description },
+            include: POLICY_INCLUDE,
+          });
+        }
+
+        // At most one active version, even if the store already held another one.
+        await transaction.policyVersion.updateMany({
+          where: { policyId: input.policyId, status: "active" },
+          data: { status: "archived" },
+        });
+        await transaction.policyVersion.create({
+          data: {
+            id: input.versionId,
+            policyId: input.policyId,
+            version: input.version,
+            config: input.config as Prisma.InputJsonValue,
+            configHash: input.configHash,
+            status: "active",
+            metrics: input.metrics as Prisma.InputJsonValue,
+            note: input.note,
+          },
+        });
+        const seeded = await transaction.policy.update({
+          where: { id: input.policyId },
+          data: { activeVersionId: input.versionId },
+          include: POLICY_INCLUDE,
+        });
+
+        return { policy: asPolicy(seeded), created: { policy: createdPolicy, version: true } };
+      });
+    },
+
+    async close(): Promise<void> {
+      const active = client;
+      client = undefined;
+      loading = undefined;
+      if (active === undefined) {
+        return;
+      }
+      await active.$disconnect().catch((error: unknown) => {
+        logger?.error({ err: describeError(error) }, "control client could not be disconnected");
+      });
+    },
+  };
+}

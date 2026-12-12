@@ -27,14 +27,18 @@
     "db:migrate:analytics:dev": "prisma migrate dev --schema ../../prisma/analytics/schema.prisma",
     "db:generate:control": "prisma generate --schema ../../prisma/control/schema.prisma",
     "db:migrate:control": "prisma migrate deploy --schema ../../prisma/control/schema.prisma",
-    "db:migrate:control:dev": "prisma migrate dev --schema ../../prisma/control/schema.prisma"
+    "db:migrate:control:dev": "prisma migrate dev --schema ../../prisma/control/schema.prisma",
+    "predb:seed": "npm run db:generate",
+    "db:seed": "tsx src/seed/main.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
     "@spendlab/domain": "*",
+    "@spendlab/optimizer": "*",
     "fastify": "^5.12.9",
     "pg": "^8.23.1",
-    "pg-boss": "^12.41.0"
+    "pg-boss": "^12.41.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

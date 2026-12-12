@@ -11,8 +11,13 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AnalyticsStats } from "../analytics/stats.js";
 import type { LedgerRead } from "../ledger/client.js";
-import { DATA_SUMMARY_PATH, registerDataRoutes, type DataSummaryBody } from "./routes.js";
+import {
+  DATA_SUMMARY_PATH,
+  registerDataRoutes,
+  type DataSummaryBody,
+} from "./routes.js";
 import type { ErrorEnvelope } from "../http/errors.js";
+import type { ActivePolicySummary } from "../policies/types.js";
 
 const DATASET: NonNullable<AnalyticsStats["dataset"]> = {
   featureVersion: "features-v1",
@@ -66,6 +71,39 @@ const LEDGER_UNKNOWN: LedgerRead = {
   error: "LEDGER_URL is not set",
 };
 
+const POLICY: ActivePolicySummary = {
+  id: "pol_corp_spend",
+  name: "Corporate spend policy",
+  activeVersion: {
+    id: "pv_baseline",
+    version: 1,
+    status: "active",
+    metrics: { reviewRate: 0.579 },
+    configHash: "8f2c0d",
+  },
+};
+
+interface FakePolicies {
+  reader: { activeSummary(): Promise<ActivePolicySummary | null> };
+  reads: number;
+}
+
+function fakePolicies(result: ActivePolicySummary | null | Error = POLICY): FakePolicies {
+  const fake: FakePolicies = {
+    reads: 0,
+    reader: {
+      async activeSummary(): Promise<ActivePolicySummary | null> {
+        fake.reads += 1;
+        if (result instanceof Error) {
+          throw result;
+        }
+        return result;
+      },
+    },
+  };
+  return fake;
+}
+
 interface FakeStats {
   reader: { read(): Promise<AnalyticsStats> };
   reads: number;
@@ -110,9 +148,17 @@ function fakeLedger(result: LedgerRead | Error = LEDGER_UP): FakeLedger {
 
 const apps: FastifyInstance[] = [];
 
-function buildApp(stats = fakeStats(), ledger = fakeLedger()): FastifyInstance {
+function buildApp(
+  stats = fakeStats(),
+  ledger = fakeLedger(),
+  policies = fakePolicies(),
+): FastifyInstance {
   const app = Fastify({ logger: false });
-  registerDataRoutes(app, { stats: stats.reader, ledger: ledger.ledger });
+  registerDataRoutes(app, {
+    stats: stats.reader,
+    ledger: ledger.ledger,
+    policies: policies.reader,
+  });
   apps.push(app);
   return app;
 }
@@ -131,7 +177,7 @@ describe("GET /api/data/summary", () => {
     const body = response.json() as DataSummaryBody;
     expect(body).toEqual({
       dataset: DATASET,
-      policy: null,
+      policy: POLICY,
       transactions: {
         count: 30_010,
         amountCents: 464_058_200,
@@ -195,8 +241,20 @@ describe("GET /api/data/summary", () => {
     expect(response.statusCode).toBe(200);
     const body = response.json() as DataSummaryBody;
     expect(body.dataset).toBeNull();
+    expect(body.policy).toEqual(POLICY);
     expect(body.transactions).toEqual({ count: 0, amountCents: 0, firstAt: null, lastAt: null, stories: 0 });
     expect(body.lag).toBe(0);
+  });
+
+  it("reports no policy when the control store holds none", async () => {
+    const app = buildApp(fakeStats(), fakeLedger(), fakePolicies(null));
+
+    const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as DataSummaryBody;
+    expect(body.policy).toBeNull();
+    expect(body.featureRows).toBe(30_010);
   });
 
   it("reports the ledger as unknown with null lag and no error status", async () => {
@@ -217,7 +275,8 @@ describe("GET /api/data/summary", () => {
 
   it("returns 503 with the stable envelope when the analytics store cannot be read", async () => {
     const ledger = fakeLedger();
-    const app = buildApp(fakeStats(new Error("ANALYTICS_DATABASE_URL is not set")), ledger);
+    const policies = fakePolicies();
+    const app = buildApp(fakeStats(new Error("ANALYTICS_DATABASE_URL is not set")), ledger, policies);
 
     const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
 
@@ -229,6 +288,27 @@ describe("GET /api/data/summary", () => {
       },
     } satisfies ErrorEnvelope);
     // Nothing is reported that the store did not answer for.
+    expect(ledger.reads).toBe(0);
+    expect(policies.reads).toBe(0);
+  });
+
+  it("returns 503 with the stable envelope when the control store cannot be read", async () => {
+    const ledger = fakeLedger();
+    const app = buildApp(
+      fakeStats(),
+      ledger,
+      fakePolicies(new Error("CONTROL_DATABASE_URL is not set")),
+    );
+
+    const response = await app.inject({ method: "GET", url: DATA_SUMMARY_PATH });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({
+      error: {
+        code: "STORE_UNAVAILABLE",
+        message: "control store unavailable: CONTROL_DATABASE_URL is not set",
+      },
+    } satisfies ErrorEnvelope);
     expect(ledger.reads).toBe(0);
   });
 

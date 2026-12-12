@@ -5,9 +5,12 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.6 drain and reset.** `GET /health`, `GET /api/data/summary`,
-> `POST /admin/drain`, `POST /admin/reset`, and `POST /api/data/reset` are the
-> routes so far. `prisma/analytics/schema.prisma` and
+> **Status: phase 4.7 API handlers.** `GET /health`, `GET /api/data/summary`,
+> `GET /api/policies`, `GET /api/policies/:id`,
+> `POST /api/policies/:id/versions`, `POST /api/policies/:id/activate`,
+> `GET /api/policies/:id/compare`, `POST /api/simulate`, `GET /api/evaluate`,
+> `POST /api/optimize`, `POST /admin/drain`, `POST /admin/reset`, and
+> `POST /api/data/reset` are served. `prisma/analytics/schema.prisma` and
 > `prisma/control/schema.prisma` (each with its initial migration) define the
 > `db-analytics` and `db-control` stores and their dedicated Prisma clients, and
 > `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
@@ -16,10 +19,12 @@ optimization, health, drain, and reset.
 > upserts `PolicyFeatureRow`, recomputes every computed feature column from the
 > persisted rows, and advances the `IngestState` watermark in one transaction.
 > Health and the summary report the `FeatureMeta` dataset metadata, the ingest
-> watermark, the feature-row count, the ledger totals, and lag. Drain processes
-> the queue synchronously; reset orchestrates both services, clears drafts, and
-> drains back to the seeded baseline. The policy/simulation/optimization API is
-> 4.7.
+> watermark, the feature-row count, the ledger totals, lag, and the active policy
+> block. Policies and versions live only in `db-control`; simulation, evaluation,
+> and optimization read only `db-analytics`. The deterministic baseline policy is
+> written by `npm run db:seed:simopt` after the ledger seed and the drain. Drain
+> processes the queue synchronously; reset orchestrates both services, clears
+> drafts, and drains back to the seeded baseline.
 
 ## Environment
 
@@ -49,17 +54,19 @@ npm run db:generate:analytics  # generate the analytics Prisma client
 npm run db:migrate:analytics   # prisma migrate deploy against ANALYTICS_DATABASE_URL
 npm run db:generate:control    # generate the control Prisma client
 npm run db:migrate:control     # prisma migrate deploy against CONTROL_DATABASE_URL
+npm run db:seed:simopt         # seed pol_corp_spend/pv_baseline from the drained analytics store
 ```
 
 Or from `apps/simopt`: `npm run dev`, `npm run build`, `npm run typecheck`,
 `npm run start`, `npm run db:generate` (both clients),
 `npm run db:generate:analytics`, `npm run db:migrate:analytics`,
 `npm run db:migrate:analytics:dev`, `npm run db:generate:control`,
-`npm run db:migrate:control`, and `npm run db:migrate:control:dev` (creates a new
-migration). `build` and `typecheck` generate both clients first, so a fresh
-checkout needs no manual step. `prisma generate` does not need a live database,
-but `prisma validate` and every migrate command need the store URL (`prisma`
-resolves `env()` while loading the schema).
+`npm run db:migrate:control`, `npm run db:migrate:control:dev` (creates a new
+migration), and `npm run db:seed` (the baseline policy seed; its `predb:seed`
+generates both clients). `build` and `typecheck` generate both clients first, so a
+fresh checkout needs no manual step. `prisma generate` does not need a live
+database, but `prisma validate` and every migrate command need the store URL
+(`prisma` resolves `env()` while loading the schema).
 
 ## Analytics schema
 
@@ -459,7 +466,22 @@ here). `200`:
     "calibration": null,
     "updatedAt": "2026-01-02T03:04:05.000Z"
   },
-  "policy": null,
+  "policy": {
+    "id": "pol_corp_spend",
+    "name": "Corporate spend policy",
+    "activeVersion": {
+      "id": "pv_baseline",
+      "version": 1,
+      "status": "active",
+      "metrics": {
+        "reviewRate": 0.579,
+        "badApprovalRate": 0.118,
+        "denyRate": 0.061,
+        "reviewCostCents": 21207200
+      },
+      "configHash": "8f0c…"
+    }
+  },
   "transactions": {
     "count": 30010,
     "amountCents": 464058200,
@@ -497,9 +519,10 @@ here). `200`:
   `firstAt`/`lastAt` are the occurrence window of the **present** rows.
 - `dataset` is `null` and every count is `0` before anything is ingested — a
   missing seed is reported, never an error.
-- `policy` is a placeholder for the active policy block, which task 4.7 adds with
-  the control-plane read; it stays `null` so the data page can read one stable
-  shape.
+- `policy` is the control store's first policy by `createdAt` — the pre-split
+  summary query — with its active version's stored `metrics` and `configHash`, or
+  `null` when the control store holds no policy. It is a live read of `db-control`,
+  not a value cached from the seed.
 - The label-coverage fields the pre-split route derived (`labeledRows`,
   `unknownRows`, `coverage`) are not part of this block: they are a page-level
   derivation from `dataset.labelAsOf`, and task 5.2 adapts the data page when it
@@ -512,8 +535,174 @@ Failures use the stable envelope `{ error: { code, message, details? } }`:
 
 | Status | `code` | When |
 | --- | --- | --- |
-| 503 | `STORE_UNAVAILABLE` | `ANALYTICS_DATABASE_URL` is unset or unreachable, or the reads fail. The summary is derived from analytics, so there is nothing honest to report without it. |
+| 503 | `STORE_UNAVAILABLE` | `ANALYTICS_DATABASE_URL` is unset or unreachable, or the reads fail. The summary is derived from analytics, so there is nothing honest to report without it. The same status/code reports a `CONTROL_DATABASE_URL` that cannot be read for the policy block. |
 | 500 | `SUMMARY_FAILED` | An unexpected failure while assembling the body. |
+
+## Policy API, simulation, evaluation, and optimization
+
+The pre-split Next.js `/api/policies*`, `/api/simulate`, `/api/evaluate`, and
+`/api/optimize` handlers are served by simopt at the same paths with the same
+payloads and response bodies. Policies and versions are read and written only in
+`db-control`; simulation, evaluation, and optimization read feature rows, dataset
+metadata, and labels only in `db-analytics`. The ledger is not involved.
+
+### `GET /api/policies`, `GET /api/policies/:id`
+
+`200 { policies }` with every policy, its `activeVersion`, and its `versions`
+ordered by version descending (oldest policy first, exactly the pre-split query).
+The detail route is `200 { policy }` or `404 POLICY_NOT_FOUND`. Both answer
+`503 STORE_UNAVAILABLE` when `CONTROL_DATABASE_URL` is unset and
+`500 POLICIES_FAILED` / `500 POLICY_READ_FAILED` for an unexpected read failure.
+
+### `POST /api/policies/:id/versions`
+
+Body `{ "config": <policy config>, "note"?: string }`. The configuration is the
+fixed `@spendlab/domain/policy` schema; an invalid body is `400 INVALID_PAYLOAD`
+with the Zod issues in `details`, and an unknown policy is `404 POLICY_NOT_FOUND`.
+The route computes the full-dataset metrics from the analytics rows, creates one
+immutable draft with the next version number, the SHA-256 config hash, the note
+(`"Draft version"` by default), and returns `201 { version }`. Saving never
+touches an existing version and never activates the draft.
+
+### `POST /api/policies/:id/activate`
+
+Body `{ "versionId": string }`. `200 { policy }` with the updated policy. The
+pure lifecycle decision is unchanged: unknown policy/version → `404`,
+cross-policy version or a non-draft → `400` (`VERSION_NOT_IN_POLICY`,
+`VERSION_NOT_ACTIVATABLE`), the already-active version → `200` with no write.
+Activation archives the previous active, sets the draft active, and moves the
+policy pointer in one control-store transaction; configuration, hash, note, and
+stored metrics never change.
+
+### `GET /api/policies/:id/compare?from=<n>&to=<n>`
+
+`200 { from, to, diffs }`, where `diffs` is the structural `diffPolicy` output
+(`path`, `before`, `after`, `direction`, `label`). A non-numeric version is
+`400 INVALID_QUERY`; an unknown version (including a missing query, which the
+pre-split handler parsed as `0`) is `404 POLICY_VERSION_NOT_FOUND`.
+
+### `POST /api/simulate`
+
+Body: required `policyVersionId`; optional `baselineVersionId`, `from`, `to`,
+`asOf`. The replay is synchronous and stateless: one compact decision per row,
+full metrics, optional baseline metrics, flips (total, destination counts, first
+50), and a `dataset` block. `asOf` defaults to the dataset's last transaction,
+`to` is capped at `asOf`, rows are evaluated in occurrence order, and no run
+record, job, progress, or cancel exists.
+
+The response's `dataset` block is the pre-split one plus the pipeline state the
+split's `policy-simulation` delta requires:
+
+```json
+"dataset": {
+  "featureVersion": "features-v1",
+  "fingerprint": "63ada325…d7fb",
+  "rows": 30010,
+  "asOf": "2025-11-30T23:56:00.000Z",
+  "from": "2025-01-01T00:00:00.000Z",
+  "to": "2025-11-30T23:59:59.999Z",
+  "labelAsOf": "2026-02-28T23:59:59.999Z",
+  "labeledRows": 30010,
+  "unknownRows": 0,
+  "coverage": 1,
+  "ingest": { "lastProcessedEventAt": "…", "processedEventCount": 30010, "lastEventId": "…", "updatedAt": "…" },
+  "lag": 0
+}
+```
+
+Errors: `400 INVALID_PAYLOAD` / `INVALID_DATE` / `INVALID_RANGE`,
+`404 POLICY_VERSION_NOT_FOUND` / `BASELINE_VERSION_NOT_FOUND`,
+`422 DATASET_NOT_SEEDED`, `500 SIMULATION_FAILED`.
+
+### `GET /api/evaluate?policyVersionId=&transactionId=`
+
+`200 { row, decision, policyVersion }`: the complete feature row (every policy
+input, the label fields, and the report-only risk-engine score with its
+provenance), the full decision with every explanation, and the version identity.
+A missing parameter is `400 INVALID_QUERY`; an unknown version or transaction is
+`404`; anything else is `500 EVALUATION_FAILED`.
+
+### `POST /api/optimize`
+
+Body: required `baselineVersionId`; optional `labelAsOf`, `knobIds`, thresholds,
+seed, and budgets (defaults `0.3`, `0.2`, `0.05`, `0.01`, `0.01`, `1337`, `300`,
+`20000`, exactly the pre-split schema). The search runs synchronously in the
+request and returns the complete contract (baseline/candidate configs with train,
+validation, and full metrics, hash, score, feasibility, diffs, flips, history,
+warnings, budget, selected knobs, thresholds, seed, algorithm version). The
+`dataset` block carries the same `ingest` and `lag` fields as simulation.
+Errors: `404` unknown baseline, `400 INVALID_PAYLOAD` / `INVALID_DATE` /
+`NO_KNOBS_SELECTED`, `422 DATASET_NOT_SEEDED` / `INSUFFICIENT_DATA` /
+`INSUFFICIENT_LABELED_DATA`, and `500 OPTIMIZATION_FAILED`.
+
+### Labels in the analytics store
+
+The split removed the `OutcomeEvent` table: the ledger derives each transaction's
+label at `DEFAULT_LABEL_AS_OF` (`2026-02-28T23:59:59.999Z`) and ships it in the
+`TransactionCreated` v1 payload, and the analytics row stores `riskOutcome`,
+`riskType`, `outcomeSource`, and `labelMaturedAt`. Simulation, evaluation, and
+optimization build the label view from those columns: a row whose maturity
+(`labelMaturedAt`, or `occurredAt + 90 days` when absent) is after the requested
+label date is `unknown`; otherwise the stored label applies. That is exactly the
+old `deriveLabels` result for the seeded dataset, where a bad outcome is observed
+at maturity and a clean override one day after occurrence, so the default run
+still reports 57.9% review, 11.8% bad approvals, 6.1% deny, and $212,072 review
+cost. Labels are attached only when metrics and response views are built; they
+never enter `PolicyContext` or the evaluator.
+
+### Baseline policy seed (`npm run db:seed:simopt`)
+
+The baseline is created by an explicit command, not by reset:
+
+```bash
+CONTROL_DATABASE_URL=… ANALYTICS_DATABASE_URL=… npm run db:seed:simopt
+```
+
+It computes the baseline metrics from the **drained** analytics store and writes
+`pol_corp_spend` ("Corporate spend policy", the pre-split description),
+`pv_baseline` (version 1, the default configuration, its config hash,
+`status: "active"`, the computed metrics, note "Seeded baseline"), and the
+policy's `activeVersionId`. It refuses to write without feature rows or when the
+feature-row count disagrees with `FeatureMeta.rowCount`: metrics are never stored
+without the rows they describe. It is idempotent: a second run verifies the
+policy, version, hash, and pointer and reports
+`created: { policy: false, version: false }`; it never rewrites an existing
+baseline or an existing activation history, and a conflicting config hash fails
+with `BASELINE_CONFIG_MISMATCH`.
+
+**When it runs.** Initialization order is: migrate `db-ledger`, `db-control`, and
+`db-analytics`; `npm run db:seed:ledger`; drain the published events (`POST
+/admin/drain`, or the consumer catching up); then `npm run db:seed:simopt`. The
+target `init` container (phase 6.2) runs exactly that sequence, and `scripts/e2e.ts`
+(phase 7.1) starts against the resulting baseline and relies on `POST
+/api/data/reset` preserving it — reset clears drafts only, so e2e does not need to
+reseed the policy (see *Active policy behavior*).
+
+### API contract suite
+
+`src/api.integration.test.ts` runs the whole real topology against four disposable
+Postgres 16 stores: it seeds the ledger (30,010 transactions and events), drains
+them, runs the baseline seed command twice, and drives every route over
+`app.inject`. It asserts the documented demo numbers (57.9% / 11.8% / 6.1% /
+$212,072; optimizer 7 evaluations to 20.4% review, 5.8% bad approvals, 6.1%
+deny), the policy lifecycle and compare, 30,010-row simulations, evaluation, all
+400/404/422 paths, deterministic repeats, and seed idempotence. It is skipped
+unless `LEDGER_TEST_DATABASE_URL`, `CONTROL_TEST_DATABASE_URL`,
+`ANALYTICS_TEST_DATABASE_URL`, and `QUEUE_TEST_DATABASE_URL` are set:
+
+```bash
+LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
+CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
+ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
+LEDGER_TEST_DATABASE_URL=postgresql://... \
+  CONTROL_TEST_DATABASE_URL=postgresql://... \
+  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
+  QUEUE_TEST_DATABASE_URL=postgresql://... \
+  npx vitest run apps/simopt/src/api.integration.test.ts
+```
+
+It takes about three minutes and truncates all four stores; never point it at the
+sandbox databases.
 
 ## `POST /admin/drain`
 
@@ -674,10 +863,10 @@ root database, or any store outside control/analytics/queue/ledger.
 Reset clears the sandbox's *experiments*, not its baseline. It deletes only
 `PolicyVersion` rows with `status = 'draft'`:
 
-- **the active baseline policy and version survive.** Simopt does not seed the
-  baseline policy, so the reset must not delete the policy it cannot recreate; the
-  sandbox comes back at the seeded baseline instead of needing a control-plane
-  reseed;
+- **the active baseline policy and version survive.** The baseline is created by
+  `npm run db:seed:simopt` (see *Baseline policy seed*), not by reset, so the reset
+  must not delete the policy it cannot recreate; the sandbox comes back at the
+  seeded baseline instead of needing a control-plane reseed;
 - **archived versions survive too** — they are the activation history the
   compare/diff screens read, and the lifecycle treats them as terminal records;
 - a `Policy` row is never deleted. A policy whose only versions were drafts would

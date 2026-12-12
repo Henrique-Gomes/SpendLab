@@ -100,4 +100,49 @@ describe("simopt server without store URLs", () => {
       await app.close();
     }
   });
+
+  it("serves the policy API with the control-store envelope when the URL is unset", async () => {
+    const app = buildServer(UNCONFIGURED, { logger: false });
+    try {
+      const list = await app.inject({ method: "GET", url: "/api/policies" });
+      expect(list.statusCode).toBe(503);
+      expect(list.json()).toEqual({
+        error: {
+          code: "STORE_UNAVAILABLE",
+          message: "control store unavailable: CONTROL_DATABASE_URL is not set",
+        },
+      });
+
+      const detail = await app.inject({ method: "GET", url: "/api/policies/pol_corp_spend" });
+      expect(detail.statusCode).toBe(503);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("serves simulate, evaluate, and optimize with the store envelope when unconfigured", async () => {
+    const app = buildServer(UNCONFIGURED, { logger: false });
+    try {
+      for (const [method, url, payload] of [
+        ["POST", "/api/simulate", { policyVersionId: "pv_baseline" }],
+        ["GET", "/api/evaluate?policyVersionId=pv_baseline&transactionId=txn_1", undefined],
+        ["POST", "/api/optimize", { baselineVersionId: "pv_baseline" }],
+      ] as const) {
+        const response = await app.inject({
+          method,
+          url,
+          ...(payload === undefined ? {} : { payload }),
+        });
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).toEqual({
+          error: {
+            code: "STORE_UNAVAILABLE",
+            message: "control store unavailable: CONTROL_DATABASE_URL is not set",
+          },
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  });
 });

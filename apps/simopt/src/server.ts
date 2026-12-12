@@ -11,6 +11,9 @@
  *   ingest watermark, and lag against the ledger (`src/health/routes.ts`);
  * - `GET /api/data/summary` is the data screen's read model
  *   (`src/data/routes.ts`);
+ * - the policy API (`src/policies/`), synchronous `POST /api/simulate`,
+ *   `GET /api/evaluate`, and `POST /api/optimize` (`src/sim/`) read policies from
+ *   `db-control` and feature rows from `db-analytics`;
  * - `POST /admin/drain` processes everything queued synchronously
  *   (`src/admin/drain.ts`), and `POST /admin/reset` plus `POST /api/data/reset`
  *   run the two-service reset (`src/admin/reset.ts`).
@@ -20,11 +23,9 @@
  * a reset, and a missing or unreachable ledger reports the ledger as unknown with
  * `lag: null` instead of failing health.
  *
- * The policy API, simulation, evaluation, and optimization land later in task
- * group 4.
- *
  * Every store URL is optional at boot: a missing URL makes health report that
- * store down and disables the consumer, instead of failing the process.
+ * store down and the routes that need it answer `503 STORE_UNAVAILABLE`, instead
+ * of failing the process.
  */
 
 import { pathToFileURL } from "node:url";
@@ -38,10 +39,16 @@ import { registerAdminRoutes } from "./admin/routes.js";
 import { createAnalyticsStatsStore } from "./analytics/stats.js";
 import { loadConfig, type SimoptConfig } from "./config.js";
 import { registerDataRoutes } from "./data/routes.js";
+import { registerErrorEnvelope } from "./http/errors.js";
 import { registerHealthRoutes } from "./health/routes.js";
 import { createIngestionConsumer, type IngestionConsumer } from "./ingest/consumer.js";
 import { createPrismaFeatureStore } from "./ingest/store.js";
 import { createLedgerClient } from "./ledger/client.js";
+import { registerPolicyRoutes } from "./policies/routes.js";
+import { createPolicyService } from "./policies/service.js";
+import { createPrismaControlStore } from "./policies/store.js";
+import { createPrismaAnalyticsReader } from "./sim/analytics.js";
+import { registerSimRoutes } from "./sim/routes.js";
 import { createPostgresStore, type Store } from "./stores.js";
 
 export const SERVICE_NAME = "simopt";
@@ -50,7 +57,12 @@ export const SERVICE_VERSION = "0.1.0";
 export type { DrainSummary } from "./admin/drain.js";
 export type { ResetSummary } from "./admin/reset.js";
 export type { DataSummaryBody } from "./data/routes.js";
+export type { ErrorEnvelope } from "./http/errors.js";
 export type { HealthBody } from "./health/routes.js";
+export type { PolicyCompareBody, PolicyListBody, PolicyVersionBody } from "./policies/routes.js";
+export type { ActivePolicySummary } from "./policies/types.js";
+export type { EvaluationResponse } from "./sim/simulate.js";
+export type { OptimizationBody, SimulationBody } from "./sim/routes.js";
 export type { StoreStatus } from "./stores.js";
 
 /** Optional build overrides; tests silence the request log. */
@@ -77,6 +89,9 @@ export function buildService(
   options: BuildServiceOptions = {},
 ): SimoptService {
   const app = Fastify({ logger: options.logger ?? true });
+  // Framework-level request errors (malformed JSON, oversized body, …) use the
+  // same `{ error: { code, message, details? } }` envelope as every route.
+  registerErrorEnvelope(app);
 
   // The queue probe is a plain connectivity check; the consumer below is what
   // actually works jobs.
@@ -98,6 +113,18 @@ export function buildService(
   // The ledger client is lazy: nothing is contacted until health or the summary
   // is requested, and an unset URL reports the ledger as unknown.
   const ledgerClient = createLedgerClient({ ledgerUrl: config.ledgerUrl });
+
+  // The policy API's two stores. Both clients load lazily, so a service with a
+  // missing URL still boots and the routes answer 503 per missing store.
+  const controlStore = createPrismaControlStore({
+    controlDatabaseUrl: config.controlDatabaseUrl,
+    logger: app.log,
+  });
+  const analyticsReader = createPrismaAnalyticsReader({
+    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+    logger: app.log,
+  });
+  const policies = createPolicyService({ control: controlStore, analytics: analyticsReader });
 
   const ingestion = createIngestionConsumer({
     queueDatabaseUrl: config.queueDatabaseUrl,
@@ -133,6 +160,8 @@ export function buildService(
       ...stores.map((store) => store.close()),
       featureStore.close(),
       statsStore.close(),
+      controlStore.close(),
+      analyticsReader.close(),
       queuePurger.close(),
       analyticsResetter.close(),
       controlDraftResetter.close(),
@@ -147,7 +176,16 @@ export function buildService(
     ledger: ledgerClient,
   });
 
-  registerDataRoutes(app, { stats: statsStore, ledger: ledgerClient });
+  registerDataRoutes(app, { stats: statsStore, ledger: ledgerClient, policies });
+
+  registerPolicyRoutes(app, { policies });
+
+  registerSimRoutes(app, {
+    policies,
+    analytics: analyticsReader,
+    stats: statsStore,
+    ledger: ledgerClient,
+  });
 
   registerAdminRoutes(app, {
     drain,
