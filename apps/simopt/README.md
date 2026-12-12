@@ -5,14 +5,16 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.1 analytics schema.** Only `GET /health` exists as a route.
-> `prisma/analytics/schema.prisma` and its initial migration define the
-> `db-analytics` store and its dedicated Prisma client, and
-> `npm run db:generate:analytics` / `npm run db:migrate:analytics` operate it.
+> **Status: phase 4.2 control schema.** Only `GET /health` exists as a route.
+> `prisma/analytics/schema.prisma` and `prisma/control/schema.prisma` (each with
+> its initial migration) define the `db-analytics` and `db-control` stores and
+> their dedicated Prisma clients, and
+> `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
+> `npm run db:generate:control` / `npm run db:migrate:control` operate them.
 > The pg-boss consumer, feature pipeline, watermark/lag reporting, policy API,
 > simulation, evaluation, optimization, `POST /admin/drain`, and
 > `POST /admin/reset` still land later in task group 4 of
-> `split-ledger-and-simopt`; the control schema is task 4.2.
+> `split-ledger-and-simopt`.
 
 ## Environment
 
@@ -34,17 +36,23 @@ From the repository root:
 
 ```bash
 npm run dev:simopt             # tsx watch src/server.ts
-npm run build:simopt           # generate the analytics client, tsc -> apps/simopt/dist
+npm run build:simopt           # generate both Prisma clients, tsc -> apps/simopt/dist
 npm run start:simopt           # node dist/server.js
 npm run db:generate:analytics  # generate the analytics Prisma client
 npm run db:migrate:analytics   # prisma migrate deploy against ANALYTICS_DATABASE_URL
+npm run db:generate:control    # generate the control Prisma client
+npm run db:migrate:control     # prisma migrate deploy against CONTROL_DATABASE_URL
 ```
 
 Or from `apps/simopt`: `npm run dev`, `npm run build`, `npm run typecheck`,
-`npm run start`, `npm run db:generate:analytics`, `npm run db:migrate:analytics`,
-and `npm run db:migrate:analytics:dev` (creates a new migration). `build` and
-`typecheck` generate the analytics client first, so a fresh checkout needs no
-manual step.
+`npm run start`, `npm run db:generate` (both clients),
+`npm run db:generate:analytics`, `npm run db:migrate:analytics`,
+`npm run db:migrate:analytics:dev`, `npm run db:generate:control`,
+`npm run db:migrate:control`, and `npm run db:migrate:control:dev` (creates a new
+migration). `build` and `typecheck` generate both clients first, so a fresh
+checkout needs no manual step. `prisma generate` does not need a live database,
+but `prisma validate` and every migrate command need the store URL (`prisma`
+resolves `env()` while loading the schema).
 
 ## Analytics schema
 
@@ -69,6 +77,36 @@ client. Source code imports it through the `#prisma/analytics` subpath declared
 in `package.json`, so the same specifier resolves from `src/` (tsx) and `dist/`
 (node). The root `db:generate`, `db:migrate`, and `db:*:ledger` scripts still
 operate on their own schemas.
+
+## Control schema
+
+`prisma/control/schema.prisma` owns `db-control` and nothing else:
+
+| Model | Contents |
+| --- | --- |
+| `Policy` | Policy identity: `id`, `name`, optional `description`, the nullable unique `activeVersionId` active pointer with its `activeVersion` relation, the `versions` list, and `createdAt` |
+| `PolicyVersion` | Immutable version history: `id`, `policyId`, `version`, `config` (JSON), `configHash`, `status`, optional `metrics` (JSON), optional `note`, `createdAt`, and the `activeFor` reverse side of the active pointer; unique on `policyId` + `version`, indexed on `policyId` + `status` |
+
+The activation lifecycle lives in `PolicyVersion.status` (`draft`, `active`,
+`archived`) plus the policy's single `activeVersionId` pointer, which is what
+keeps "at most one active version per policy" true: activation sets the pointer,
+flips the draft to `active`, and archives the previous active in one
+transaction, so the pointer and the one `active` row cannot disagree. New
+versions are drafts, archived versions are terminal, and activating the already
+active version changes nothing. The columns were carried over from the pre-split
+`prisma/schema.prisma` unchanged so the policy handlers ported in task 4.7 keep
+the same contract.
+
+The control store holds no transactions, master data, feature rows, dataset
+metadata, decisions, approval requests, or outcome events: those belong to
+`prisma/ledger`, `prisma/analytics`, a response body, or nothing at all in this
+build. Outcome labels travel in the `TransactionCreated` v1 payload and are
+persisted on the analytics feature row for metrics.
+
+Like the analytics schema, the control schema generates its own client into
+`apps/simopt/generated/control` (gitignored) and is imported through the
+`#prisma/control` subpath, so control, analytics, the ledger client, and the root
+client stay separate clients of separate stores.
 
 ## `GET /health`
 

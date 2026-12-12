@@ -32,7 +32,7 @@ const eslintConfig = defineConfig([
     "**/coverage/**",
     "**/*.tsbuildinfo",
     // Prisma client output (`npm run db:generate:ledger`,
-    // `npm run db:generate:analytics`):
+    // `npm run db:generate:analytics`, `npm run db:generate:control`):
     "apps/ledger/generated/**",
     "apps/simopt/generated/**",
   ]),

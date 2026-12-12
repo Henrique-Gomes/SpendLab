@@ -28,6 +28,8 @@
     "db:seed:ledger": "npm run db:seed --workspace apps/ledger",
     "db:generate:analytics": "npm run db:generate:analytics --workspace apps/simopt",
     "db:migrate:analytics": "npm run db:migrate:analytics --workspace apps/simopt",
+    "db:generate:control": "npm run db:generate:control --workspace apps/simopt",
+    "db:migrate:control": "npm run db:migrate:control --workspace apps/simopt",
     "test": "vitest run",
     "pretest": "npm run db:generate:ledger",
     "test:watch": "vitest",

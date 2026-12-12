@@ -9,16 +9,24 @@
     "#prisma/analytics": {
       "types": "./generated/analytics/index.d.ts",
       "default": "./generated/analytics/index.js"
+    },
+    "#prisma/control": {
+      "types": "./generated/control/index.d.ts",
+      "default": "./generated/control/index.js"
     }
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "npm run db:generate:analytics && tsc -p tsconfig.json",
-    "typecheck": "npm run db:generate:analytics && tsc -p tsconfig.json --noEmit",
+    "build": "npm run db:generate && tsc -p tsconfig.json",
+    "typecheck": "npm run db:generate && tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
+    "db:generate": "npm run db:generate:analytics && npm run db:generate:control",
     "db:generate:analytics": "prisma generate --schema ../../prisma/analytics/schema.prisma",
     "db:migrate:analytics": "prisma migrate deploy --schema ../../prisma/analytics/schema.prisma",
-    "db:migrate:analytics:dev": "prisma migrate dev --schema ../../prisma/analytics/schema.prisma"
+    "db:migrate:analytics:dev": "prisma migrate dev --schema ../../prisma/analytics/schema.prisma",
+    "db:generate:control": "prisma generate --schema ../../prisma/control/schema.prisma",
+    "db:migrate:control": "prisma migrate deploy --schema ../../prisma/control/schema.prisma",
+    "db:migrate:control:dev": "prisma migrate dev --schema ../../prisma/control/schema.prisma"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
