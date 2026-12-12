@@ -26,7 +26,7 @@ service split and the analytics engine are closed by those changes.
 | Item | Why it is deferred | Revisit trigger |
 | --- | --- | --- |
 | Fixed risk-score policy rule and optimizer knob | The score is report-only in this build; a rule would change the fixed policy schema, the editor, the knob contract, and the documented demo numbers | A product decision that the risk-engine score should influence a decision |
-| Real outcome/feedback ingestion | Outcomes come from the deterministic seed; there is no chargeback, audit, HR, or risk-engine feed, and no ingestion delay handling beyond the 90-day window | A real chargeback feed, audit export, or manager-override source |
+| Real outcome/feedback ingestion | `POST /transactions/:id/outcomes` and the seed write observations already, but there is no chargeback, audit, HR, or risk-engine feed pushing into it, no bulk import, and no per-source delay handling beyond the 90-day window | A real chargeback feed, audit export, or manager-override source wired to the feedback endpoint |
 
 ## Options ledger
 
@@ -52,7 +52,7 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 | Multi-tenancy, auth, approval inbox, mobile, i18n | Rejected | Out of scope for the demo. |
 | 3M-scale work | Deferred | Needs its own evidence and change; the current ceiling is 30k. |
 | Fixed risk-score policy rule and optimizer knob | Deferred | Score is report-only; revisit when a decision should read it. |
-| Real outcome/feedback ingestion (chargeback, audit, manager override) | Deferred | Seed-only outcomes; revisit with a real feed or an ingestion API. |
+| Real outcome/feedback ingestion (chargeback, audit, manager override) | Deferred | The feedback endpoint and the seed exist; an external feed, importer, or bulk backfill does not. Revisit with a real source. |
 
 ## Revisit triggers
 
@@ -68,7 +68,7 @@ Statuses: **Deferred** (future, with a trigger), **Rejected** (with a reason), *
 | A real approval path | Internal-payments API, approval records, idempotency by transaction id. |
 | An approval or RBAC requirement around activation | Add roles and an approval step before the active pointer changes. |
 | A decision that should read the risk-engine score | A fixed policy rule plus an optimizer knob, with a policy schema change. |
-| A real chargeback, audit, or manager-override source | Outcome ingestion endpoint or importer, with per-source delays feeding the label view. |
+| A real chargeback, audit, or manager-override source | The feedback endpoint exists (`POST /transactions/:id/outcomes`, `OutcomeObserved`, append-only source + replica); next is an importer/feed and per-source delays feeding the label view. |
 
 ## Open questions
 

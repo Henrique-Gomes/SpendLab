@@ -31,25 +31,26 @@ Three deployables over three Postgres stores and the ClickHouse analytics store.
 | Deployable | Role | Owns |
 | --- | --- | --- |
 | `apps/web` | Next.js UI only. No Prisma and no domain imports. Same-origin rewrites send `/api/*` to simopt and `/ledger/*` to the ledger. | — |
-| `apps/ledger` | Fastify transaction intake, deterministic seed loader, `TransactionCreated` v1 publisher, health, reset. | `db-ledger` |
-| `apps/simopt` | Fastify ingestion consumer, policy CRUD, synchronous simulation, evaluation, and optimization, health, drain, reset. | `db-control`, `clickhouse`; connects to `db-queue` for queue operations only |
+| `apps/ledger` | Fastify transaction intake, append-only outcome feedback (`POST /transactions/:id/outcomes`), deterministic seed loader, `TransactionCreated` and `OutcomeObserved` v1 publisher, health, reset. | `db-ledger` |
+| `apps/simopt` | Fastify ingestion consumer for both event streams, policy CRUD, synchronous simulation, evaluation, and optimization over derived labels, health, drain, reset. | `db-control`, `clickhouse`; connects to `db-queue` for queue operations only |
 
 | Store | Contents |
 | --- | --- |
-| `db-ledger` (Postgres, host 5433) | Transactions and master data (departments, employees, merchants), seed metadata and fingerprint |
-| `db-queue` (Postgres, host 5434) | The `pgboss` schema only; `TransactionCreated` v1 events |
-| `db-control` (Postgres, host 5435) | Policies, policy versions, the active pointer, and outcome-label records |
-| `clickhouse` (host 8123) | The analytics store: `policy_feature_rows` (one live row per delivered transaction) and `ingest_state` (the ingest watermark) |
+| `db-ledger` (Postgres, host 5433) | Transactions and master data (departments, employees, merchants), the authoritative `transaction_outcomes` observations, seed metadata and fingerprint |
+| `db-queue` (Postgres, host 5434) | The `pgboss` schema only; `TransactionCreated` and `OutcomeObserved` v1 events |
+| `db-control` (Postgres, host 5435) | Policies, policy versions, and the active pointer |
+| `clickhouse` (host 8123) | The analytics store: `policy_feature_rows` (one live row per delivered transaction, no label columns), the derived `transaction_outcomes` replica, `ingest_state`, and `outcome_ingest_state` |
 
-`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine is ClickHouse (`adopt-clickhouse-analytics` phases 1–3): the consumer writes `policy_feature_rows` and `ingest_state` in batches, every read uses `FINAL`, and the split's `db-analytics` Postgres service, schema, and volume are gone.
+`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine is ClickHouse (`adopt-clickhouse-analytics` phases 1–3): the consumer writes `policy_feature_rows`, the `transaction_outcomes` replica, and both watermarks in batches, every read uses `FINAL`, and the split's `db-analytics` Postgres service, schema, and volume are gone. Since `transaction-outcomes` (phases 1–5) the ledger's `transaction_outcomes` is the **source of truth** and the ClickHouse table is its **replica**: outcome labels are derived at read time (`deriveLabels`) from the replica plus each row's `occurredAt`, never stored on a feature row.
 
 ## Hard rules
 
 - Only the three deployables above. Do not add a service, a worker pool for simulation or optimization, or a second owner for a store without a change.
 - Simulation and optimization are synchronous HTTP calls served by simopt. Results are response bodies. No run record, polling, progress, status endpoint, or cancel.
-- Ingestion is fire-and-forget: the ledger commits, then publishes one `TransactionCreated` v1 event per transaction. No outbox, relay, automatic retries, DLQ, or backoff; a publish failure does not fail the request and loss is accepted. The consumer upserts by `transactionId` and reports a watermark and lag.
-- `PolicyFeatureRow` is live: `transactionId` key, `asOf` + `featureVersion` cutoff. No snapshots, files, `datasetVersion`, READY/v2 promotion, or per-row versions.
-- Outcome labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) never enter `PolicyContext` or the evaluator. `riskScore` is a report-only decision-time input and is not read in this build. Labels may travel in the event payload, but only for metrics.
+- Ingestion is fire-and-forget: the ledger commits, then publishes one `TransactionCreated` v1 event per transaction and one `OutcomeObserved` v1 event per outcome. No outbox, relay, automatic retries, DLQ, or backoff; a publish failure does not fail the request and loss is accepted. The consumer upserts by `transactionId` / outcome id and reports two watermarks and two lags.
+- Outcome observations are append-only: `db-ledger.transaction_outcomes` is the source of truth, `clickhouse.transaction_outcomes` a derived replica, and `POST /transactions/:id/outcomes` the only write path. No outcome edit, delete, bulk import, or per-policy outcome variant; a later observation changes the as-of label view only.
+- `PolicyFeatureRow` is live: `transactionId` key, `asOf` + `featureVersion` cutoff. No snapshots, files, `datasetVersion`, READY/v2 promotion, or per-row versions. It carries policy inputs and the report-only risk-engine fields, and **no label columns**.
+- Outcome labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) never enter `PolicyContext`, the evaluator, or the policy config. They are derived at read time from the replica and used only by metrics, coverage, and optimizer scoring. `riskScore` is a report-only decision-time input and is not read in this build. `TransactionCreated` v1 carries no outcome labels.
 - No auth, approval inbox, card networks, virtual cards, PO/ERP, multi-tenancy, Redis, Kafka/RabbitMQ, an aggregate cube, or 3M-scale work.
 - The policy editor is a fixed form; no generic condition/rule builder.
 - Activation is explicit: at most one active version per policy, and activating archives the previous active in one transaction.
@@ -71,6 +72,8 @@ Next.js 16.5 App Router · React 19 · TypeScript strict · Fastify · Prisma 6 
 ## Status
 
 Both the split and ClickHouse changes are archived. The runtime is web + ledger + simopt over `db-ledger`, `db-queue` (transport), `db-control`, and ClickHouse; the e2e, ClickHouse parity, and reset are verified. The delivered code lives in `apps/web`, `apps/ledger`, `apps/simopt`, `packages/domain`, and `packages/optimizer`, with the ledger and control Prisma chains under `prisma/`. The architecture and route inventory are in `docs/architecture.md`. There is no root `src/`, no root `prisma/schema.prisma`, and no single-app seed. Do not add code to the pre-split layout or reintroduce Prisma in the web app.
+
+`transaction-outcomes` phases 1–5 are implemented and verified (source table and feedback endpoint, ClickHouse replica, seeded outcomes and derived labels, read surfaces, demo UI, e2e and docs); the change is not archived yet. The analytics is still ClickHouse only: there is no Postgres analytics store and no rollback path.
 
 ## Commands
 
@@ -106,13 +109,13 @@ Per-store: `db:{generate,migrate}:{ledger,control}` and `db:seed:ledger`. Init o
 | Path | Contents |
 | --- | --- |
 | `apps/web` | Next.js UI, pages, components, rewrites, service fetch helpers; no Prisma or domain imports |
-| `apps/ledger` | Fastify ledger: `POST /transactions`, seed loader, event publisher, health, reset |
-| `apps/simopt` | Fastify API: ingestion consumer, policies, simulation, evaluation, optimization, drain, reset |
-| `packages/domain` | Policy schema, evaluator, metrics, diff; pure and tested |
+| `apps/ledger` | Fastify ledger: `POST /transactions`, `POST /transactions/:id/outcomes`, seed loader (transactions and outcomes), `TransactionCreated`/`OutcomeObserved` publisher, health, reset |
+| `apps/simopt` | Fastify API: ingestion consumer for both streams, policies, simulation, evaluation, optimization over derived labels, drain, reset |
+| `packages/domain` | Policy schema, evaluator, metrics, diff, outcome labels (`deriveLabels`) and outcome generation; pure and tested |
 | `packages/optimizer` | Knobs, guarded coordinate hill climb |
-| `prisma/ledger` | Ledger schema and migration chain |
+| `prisma/ledger` | Ledger schema (`Transaction`, `TransactionOutcome`, master data, `LedgerMeta`) and migration chain |
 | `prisma/control` | Control schema and migration chain |
-| `scripts/e2e.ts` | Golden path against the composed stack: health via the proxy, orchestrated reset with its drain, baseline/draft replays, optimizer, activation, final baseline reset |
+| `scripts/e2e.ts` | Golden path against the source stack: health via the proxy (both lanes), orchestrated reset with its drain, baseline/draft replays and the seeded label distribution, optimizer, activation, manual transaction, outcome feedback (source → replica → derived label), final baseline reset |
 | `scripts/docker-init.sh` | One-shot Compose init: ledger and control migrations → ClickHouse bootstrap → ledger seed → drain → baseline policy |
 | `docker-compose.yml` | Eight services: three Postgres stores, ClickHouse, ledger, simopt, one-shot init, web |
 | `Dockerfile` | Four final targets (`web`, `ledger`, `simopt`, `init`) over one shared build |
@@ -156,7 +159,7 @@ Per-store: `db:{generate,migrate}:{ledger,control}` and `db:seed:ledger`. Init o
 
 - Compose: `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `clickhouse` 8123, and `web` 3000; ledger and simopt are internal services reached through Next rewrites and publish no host ports. `docker compose up --build` runs all eight services, including the one-shot `init` (~1 min on a clean volume with the ClickHouse store).
 - Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`) from one shared build stage. The web target uses `apps/web/.next/standalone/apps/web/server.js`; ledger and simopt ship `dist/server.js` plus their generated Prisma clients (simopt also needs the external `@clickhouse/client`); init carries the migrations, seeds, the ClickHouse bootstrap, `tsx`, and `curl`.
-- Reset is orchestrated across ledger and simopt: purge the queue, truncate analytics, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain synchronously (~2 min for 30k rows). Drafts and activations are lost; the seeded dataset and baseline policy come back.
+- Reset is orchestrated across ledger and simopt: purge both queues, truncate the feature rows, the outcome replica, and both watermarks, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger (transactions and outcomes), republish both streams, and drain synchronously (~30–35 s for the 30k/20k seed on the source stack). Drafts and activations are lost; the seeded dataset, its 20,472 source outcomes, and the baseline policy come back.
 - Local values live in `.env.example` (development defaults; loaded with `set -a; . ./.env.example; set +a`). Compose supplies its own values and never reads the file.
 - The old async scaffold was deleted. Do not reintroduce `Run`, `RunDecision`, snapshots, or a worker for simulation and optimization.
 - This machine's npm config omits dev dependencies; use `npm install --include=dev`.

@@ -33,13 +33,13 @@ flowchart LR
 
     subgraph stack["Current runtime - Docker Compose, 8 services"]
         WEB["web<br/>Next.js 16 App Router<br/>UI only, no Prisma<br/>host port 3000"]
-        LEDGER["ledger<br/>Fastify<br/>intake, seed, publisher, health, reset<br/>internal port 4010"]
-        SIMOPT["simopt<br/>Fastify<br/>ingestion consumer and policy lab API<br/>internal port 4020"]
+        LEDGER["ledger<br/>Fastify<br/>intake, outcome feedback, seed, publisher, health, reset<br/>internal port 4010"]
+        SIMOPT["simopt<br/>Fastify<br/>ingestion consumer (both lanes) and policy lab API<br/>internal port 4020"]
         INIT["init<br/>one-shot<br/>migrate, ClickHouse bootstrap, seed, drain, baseline"]
         DBLEDGER[("db-ledger<br/>Postgres 16<br/>host port 5433")]
         DBQUEUE[("db-queue<br/>Postgres 16<br/>pgboss schema only<br/>host port 5434")]
         DBCTRL[("db-control<br/>Postgres 16<br/>host port 5435")]
-        CH[("clickhouse<br/>ClickHouse 26.8<br/>policy_feature_rows and ingest_state<br/>host port 8123")]
+        CH[("clickhouse<br/>ClickHouse 26.8<br/>feature rows, outcome replica, watermarks<br/>host port 8123")]
     end
 
     BROWSER -->|"same-origin /api/* and /ledger/*"| WEB
@@ -48,16 +48,16 @@ flowchart LR
     WEB -->|"rewrite /api/* to simopt /api/*"| SIMOPT
     WEB -->|"rewrite /ledger/* to the ledger routes"| LEDGER
 
-    LEDGER -->|"owns: Transaction, Department, Employee, Merchant, LedgerMeta"| DBLEDGER
-    LEDGER -->|"publishes TransactionCreated v1 after commit"| DBQUEUE
-    SIMOPT -->|"consumes ordered micro-batches"| DBQUEUE
+    LEDGER -->|"owns: Transaction, TransactionOutcome, Department, Employee, Merchant, LedgerMeta"| DBLEDGER
+    LEDGER -->|"publishes TransactionCreated and OutcomeObserved v1 after commit"| DBQUEUE
+    SIMOPT -->|"consumes ordered micro-batches from both queues"| DBQUEUE
     SIMOPT -->|"owns: Policy, PolicyVersion"| DBCTRL
-    SIMOPT -->|"writes feature rows and watermark, every read uses FINAL"| CH
-    SIMOPT -->|"peer read: ledger totals for lag"| LEDGER
+    SIMOPT -->|"writes feature rows, outcome replica, both watermarks; every read uses FINAL"| CH
+    SIMOPT -->|"peer read: ledger totals for both lags"| LEDGER
 
     INIT -->|"ledger and control migration chains"| DBLEDGER
     INIT -->|"control migration chain"| DBCTRL
-    INIT -->|"bootstrap policy_feature_rows and ingest_state"| CH
+    INIT -->|"bootstrap feature, outcome, and watermark tables"| CH
     INIT -->|"runs the ledger and baseline seeds, waits for health, POST /admin/drain"| SIMOPT
 ```
 
@@ -71,8 +71,11 @@ Ownership rules that the diagram encodes, and that the specs enforce:
 - One owner per store. The ledger never reads `db-control` or ClickHouse; simopt never reads
   `db-ledger`; the web app has no database access at all.
 - `db-queue` holds only the `pgboss` schema. It is transport, not a product store.
-- The ledger is a **peer** of simopt, not a store of simopt: simopt calls its `GET /health` (lag) and
-  `POST /admin/reset` (orchestrated reset) over HTTP at `LEDGER_URL`.
+- The ledger is a **peer** of simopt, not a store of simopt: simopt calls its `GET /health` (both
+  totals for lag) and `POST /admin/reset` (orchestrated reset) over HTTP at `LEDGER_URL`.
+- `transaction_outcomes` exists twice on purpose: the Postgres table in `db-ledger` is the
+  authoritative append-only source, and the ClickHouse table is the derived read replica the label
+  view uses. The replica can lag; the outcome watermark/lag makes that visible.
 
 ## Current: local deployment
 
@@ -155,7 +158,9 @@ esbuild bundles share one dependency install. The web rewrites are compiled into
 `SIMOPT_URL` and `LEDGER_URL` are Compose build args **and** runtime env, because the build needs them
 for `routes-manifest.json` and the server components read them per request.
 
-There is no Postgres analytics schema or volume: ClickHouse owns the analytics store.
+There is no Postgres analytics schema or volume: ClickHouse owns the analytics store — the
+feature rows, the `transaction_outcomes` replica, and both watermarks. The outcome **source** lives in
+`db-ledger` (`transaction_outcomes`), owned by the ledger.
 
 Sources: [`docker-compose.yml`](../docker-compose.yml), [`Dockerfile`](../Dockerfile),
 [`scripts/docker-init.sh`](../scripts/docker-init.sh).
@@ -166,22 +171,25 @@ Sources: [`docker-compose.yml`](../docker-compose.yml), [`Dockerfile`](../Docker
 flowchart TB
     subgraph WEBP["apps/web - Next.js 16 App Router, UI only, no Prisma, no domain imports"]
         PAGES["Pages<br/>/ dashboard, /data, /policies, /policies/[id],<br/>/policies/[id]/v/[version], /policies/[id]/compare,<br/>/simulator, /simulator/one, /optimizer"]
-        COMPONENTS["Components<br/>policy editor with version metadata, activate, simulator client,<br/>single-transaction builder, optimizer client,<br/>decision table and checks, pipeline panel,<br/>calibration panel, metrics diff, reset"]
+        COMPONENTS["Components<br/>policy editor with version metadata, activate, simulator client,<br/>single-transaction builder, optimizer client,<br/>decision table and drawer, outcome feedback panel,<br/>pipeline panel, calibration panel, metrics diff, reset"]
         REWRITES["next.config.ts rewrites<br/>/api/health to simopt /health<br/>/api/* to simopt /api/*<br/>/ledger/* to the ledger routes"]
         HELPERS["src/lib/services<br/>simopt and ledger fetch helpers, no-store"]
     end
 
     subgraph LEDGERP["apps/ledger - Fastify, owns db-ledger"]
         L_ROUTES["transactions/routes.ts and service.ts<br/>validate, atomic commit, then publish"]
-        L_SEED["seed/dataset.ts and seed/seed.ts<br/>mulberry32, 30,010 rows, ledger fingerprint"]
-        L_EVENTS["events/transaction-created.ts and publisher.ts<br/>TransactionCreated v1 through pg-boss"]
+        L_OUTCOMES["outcomes/routes.ts, service.ts, writer<br/>append-only feedback, then publish OutcomeObserved"]
+        L_SEED["seed/dataset.ts and seed/seed.ts<br/>mulberry32, 30,010 rows + 20,472 observations, ledger fingerprint"]
+        L_EVENTS["events/transaction-created.ts, outcome-observed.ts, publisher.ts<br/>TransactionCreated and OutcomeObserved v1 through pg-boss"]
         L_ADMIN["health/routes.ts and admin/reset.ts"]
     end
 
     subgraph SIMOPTP["apps/simopt - Fastify, owns db-control and ClickHouse"]
-        S_CONSUMER["ingest/consumer.ts<br/>ordered micro-batches, 100 jobs per poll"]
+        S_CONSUMER["ingest/consumer.ts<br/>ordered micro-batches, 100 jobs per poll, both lanes"]
         S_PIPELINE["ingest/feature-pipeline.ts and clickhouse-store.ts<br/>recompute windows, insert 5,000 rows per chunk"]
+        S_OUTCOMES["ingest/outcome-event.ts and outcome-store.ts<br/>OutcomeObserved to the replica, outcome watermark"]
         S_CLICKHOUSE["clickhouse/<br/>client, ddl, bootstrap, mapper, executor"]
+        S_LABELS["sim/labels.ts<br/>read-time label derivation over the replica"]
         S_POLICIES["policies/routes.ts and service.ts<br/>versions, version metadata, activate, compare"]
         S_SIM["sim/routes.ts, simulate.ts, hypothetical.ts<br/>simulate, evaluate, optimize"]
         S_OPTIMIZER["@spendlab/optimizer search<br/>coordinate hill climb"]
@@ -212,35 +220,44 @@ flowchart TB
     REWRITES -->|"proxied product API"| S_HEALTH
     REWRITES -->|"proxied product API"| S_ADMIN
     REWRITES -->|"proxied ledger API"| L_ROUTES
+    REWRITES -->|"proxied ledger API"| L_OUTCOMES
     REWRITES -->|"proxied ledger API"| L_ADMIN
 
     L_ROUTES -->|"Prisma write"| DBLEDGER
     L_ROUTES --> L_EVENTS
-    L_SEED -->|"same ingest service as the route"| L_ROUTES
-    L_EVENTS -->|"pg-boss publish"| DBQUEUE
+    L_OUTCOMES -->|"Prisma append"| DBLEDGER
+    L_OUTCOMES --> L_EVENTS
+    L_SEED -->|"same ingest and feedback services as the routes"| L_ROUTES
+    L_SEED --> L_OUTCOMES
+    L_EVENTS -->|"pg-boss publish, two queues"| DBQUEUE
     L_ADMIN --> DBLEDGER
     L_ADMIN --> DBQUEUE
 
-    S_CONSUMER -->|"pg-boss fetch and complete"| DBQUEUE
+    S_CONSUMER -->|"pg-boss fetch and complete, both lanes"| DBQUEUE
     S_CONSUMER --> S_PIPELINE
+    S_CONSUMER --> S_OUTCOMES
     S_PIPELINE --> S_CLICKHOUSE
+    S_OUTCOMES --> S_CLICKHOUSE
     S_CLICKHOUSE --> CH
     S_POLICIES -->|"Prisma read and write"| DBCTRL
     S_POLICIES -->|"stored metrics on save"| S_CLICKHOUSE
     S_SIM -->|"version configs"| S_POLICIES
-    S_SIM -->|"feature rows with FINAL"| S_CLICKHOUSE
+    S_SIM -->|"feature rows and outcome replica with FINAL"| S_CLICKHOUSE
+    S_SIM --> S_LABELS
     S_SIM --> S_OPTIMIZER
-    S_DATA -->|"totals, watermark, labels"| S_CLICKHOUSE
+    S_DATA -->|"totals, watermarks, label inputs, replica"| S_CLICKHOUSE
+    S_DATA --> S_LABELS
     S_DATA -->|"active policy"| DBCTRL
     S_HEALTH -->|"probe"| DBCTRL
     S_HEALTH -->|"probe and stats"| S_CLICKHOUSE
     S_HEALTH -->|"probe"| DBQUEUE
-    S_ADMIN -->|"truncate"| S_CLICKHOUSE
-    S_ADMIN -->|"purge"| DBQUEUE
+    S_ADMIN -->|"truncate feature rows, replica, watermarks"| S_CLICKHOUSE
+    S_ADMIN -->|"purge both queues"| DBQUEUE
     S_ADMIN -->|"restore baseline"| DBCTRL
     S_ADMIN -.->|"POST /admin/reset over HTTP"| L_ADMIN
 
     S_SIM --> DOMAIN
+    S_LABELS --> DOMAIN
     S_POLICIES --> DOMAIN
     L_SEED --> DOMAIN
     S_OPTIMIZER --> OPTIMIZER
@@ -250,9 +267,12 @@ Two boundaries are worth naming because they are easy to violate:
 
 - `apps/web` imports **no Prisma and no domain code**. Server components use
   [`apps/web/src/lib/services/`](../apps/web/src/lib/services/index.ts); client components call
-  same-origin `/api/*` and `/ledger/*` and let the rewrites route the request.
+  same-origin `/api/*` and `/ledger/*` and let the rewrites route the request. The outcome feedback
+  panel and the drawer's **Record outcome** action post through `/ledger/transactions/:id/outcomes`
+  and read the pipeline numbers back from `GET /api/data/summary`.
 - The API surface lives in `apps/simopt/src/{sim,policies,data,health,admin}/routes.ts` and
-  `apps/ledger/src/{transactions,health,admin}/routes.ts`. Nothing else serves HTTP.
+  `apps/ledger/src/{transactions,outcomes,master-data,health,admin}/routes.ts`. Nothing else serves
+  HTTP.
 
 Sources: [`AGENTS.md`](../AGENTS.md) map, [`apps/web/src`](../apps/web/src),
 [`apps/ledger/src`](../apps/ledger/src), [`apps/simopt/src`](../apps/simopt/src),
@@ -260,16 +280,17 @@ Sources: [`AGENTS.md`](../AGENTS.md) map, [`apps/web/src`](../apps/web/src),
 
 ## Current: ingestion data flow (ledger → pg-boss → consumer → ClickHouse)
 
-The seam is *commit, then publish*: the ledger commits a batch in one Postgres transaction and only
-then publishes one `TransactionCreated` v1 event per committed row. A publish failure does not fail
-the request and the loss is accepted — there is no outbox, relay, retry, or dead-letter queue. The
-consumer is idempotent by `(feature_version, transaction_id)` and every read uses `FINAL`, so a
-redelivery collapses instead of double-counting.
+The seam is *commit, then publish*: the ledger commits in one Postgres transaction and only
+then publishes one `TransactionCreated` v1 event per committed row (and, on the outcome lane, one
+`OutcomeObserved` v1 event per observation). A publish failure does not fail the request and the loss
+is accepted — there is no outbox, relay, retry, or dead-letter queue. The consumer is idempotent by
+`(feature_version, transaction_id)` and by outcome id, and every read uses `FINAL`, so a redelivery
+collapses instead of double-counting.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant SRC as Ledger seed or POST /transactions
+    participant SRC as Ledger seed, POST /transactions, POST /transactions/:id/outcomes
     participant L as ledger
     participant PG as db-ledger
     participant Q as db-queue (pg-boss)
@@ -278,45 +299,102 @@ sequenceDiagram
     participant R as simopt reads
     participant LH as ledger GET /health
 
-    SRC->>L: batch of transactions
-    L->>L: validate the batch
+    SRC->>L: batch of transactions (or one outcome observation)
+    L->>L: validate the payload
     L->>PG: atomic commit (one transaction)
     PG-->>L: committed rows
-    L->>Q: publish one TransactionCreated v1 event per row
+    L->>Q: publish TransactionCreated per row / OutcomeObserved per observation
     Note over L,Q: after the commit. A publish failure is logged, the request still answers 201, and the event is lost. No outbox, retry, DLQ, or backoff.
     L-->>SRC: 201 accepted with per-row rejects
 
-    loop poll every 1 s while events remain
-        C->>Q: fetch an ordered micro-batch (up to 100 jobs)
+    loop poll every 1 s while events remain in either lane
+        C->>Q: fetch ordered micro-batches (up to 100 jobs per queue)
         C->>C: order by occurredAt, then transactionId
         C->>CH: read the persisted rows for the touched feature versions (FINAL)
         C->>C: overlay the batch and recompute spend, velocity, duplicate and z-score windows
         C->>CH: INSERT policy_feature_rows in 5,000-row chunks
         C->>CH: write the ingest_state watermark last
+        C->>CH: INSERT transaction_outcomes replica rows for OutcomeObserved
+        C->>CH: write the outcome_ingest_state watermark last
         C->>Q: complete the jobs
     end
 
     R->>CH: SELECT ... FINAL (simulate, optimize, GET /api/evaluate, data summary, health)
-    R->>LH: GET /health totals
-    R->>R: lag = max(0, ledger transactions - feature rows)
-    Note over CH,R: an unreachable ledger reports status unknown with lag null, so a peer outage never restarts simopt. The watermark names the state a response was computed from.
+    R->>CH: join the outcome replica for the derived label view
+    R->>LH: GET /health totals (transactions and source outcomes)
+    R->>R: lag = ledger transactions - feature rows, outcomeLag = source outcomes - replica rows
+    Note over CH,R: an unreachable ledger reports status unknown with both lags null, so a peer outage never restarts simopt. The watermarks name the state a response was computed from.
 ```
 
-Operational consequences, all specified in [`ledger-ingestion`](../openspec/specs/ledger-ingestion/spec.md)
-and [`clickhouse-analytics`](../openspec/specs/clickhouse-analytics/spec.md):
+Operational consequences, all specified in [`ledger-ingestion`](../openspec/specs/ledger-ingestion/spec.md),
+[`outcome-feedback`](../openspec/specs/outcome-feedback/spec.md), and
+[`clickhouse-analytics`](../openspec/specs/clickhouse-analytics/spec.md):
 
 - A lost event leaves a **permanent** gap and shows up as lag; only a reset or a re-drain closes it.
+  The two lanes are independent: either can be behind while the other is caught up.
 - The watermark is written last, so a crash mid-batch can leave rows newer than the watermark. The
   specs define determinism against the `FINAL` row set and require the response to report the
   watermark instead of hiding the gap.
-- `POST /admin/drain` is the deterministic readiness seam: it processes everything queued and returns
-  the count and lag. It is not a job lifecycle — no run id, progress, status, or cancel.
+- `POST /admin/drain` is the deterministic readiness seam: it processes everything queued in both
+  lanes and returns the counts and both lags. It is not a job lifecycle — no run id, progress, status,
+  or cancel.
 
 Sources: [`apps/ledger/src/events`](../apps/ledger/src/events),
+[`apps/ledger/src/outcomes`](../apps/ledger/src/outcomes),
 [`apps/simopt/src/ingest/consumer.ts`](../apps/simopt/src/ingest/consumer.ts),
 [`apps/simopt/src/ingest/clickhouse-store.ts`](../apps/simopt/src/ingest/clickhouse-store.ts),
+[`apps/simopt/src/ingest/outcome-store.ts`](../apps/simopt/src/ingest/outcome-store.ts),
 [`apps/simopt/src/pipeline/state.ts`](../apps/simopt/src/pipeline/state.ts),
 [`apps/simopt/src/clickhouse/ddl.ts`](../apps/simopt/src/clickhouse/ddl.ts).
+
+## Current: outcome feedback flow (source → replica → derived label)
+
+Outcomes are observations, not label columns. The feedback endpoint appends one immutable row to the
+Postgres source, publishes one event, and lets the consumer append the same observation to the
+ClickHouse replica; the label view is derived from the replica at read time, so it never moves before
+the replica holds the observation. Nothing rewrites a feature row, and the evaluator never reads a
+label.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Data screen panel or simulator drawer
+    participant W as web (rewrite /ledger/*)
+    participant L as ledger
+    participant PG as db-ledger.transaction_outcomes (source)
+    participant Q as db-queue (pg-boss)
+    participant C as simopt consumer
+    participant CH as ClickHouse.transaction_outcomes (replica)
+    participant S as simopt reads
+
+    UI->>W: POST /ledger/transactions/:id/outcomes { source, outcome, riskType, observedAt, amountCents? }
+    W->>L: POST /transactions/:id/outcomes
+    L->>L: validate (400 INVALID_OUTCOME) and check the transaction (404)
+    L->>PG: append one observation
+    PG-->>L: committed row
+    L->>Q: publish OutcomeObserved v1 (fire-and-forget)
+    L-->>UI: 201 the committed observation (the SOURCE accepted it)
+    Note over UI,L: accepted is not replicated. The source is durable; the replica applies the event later.
+
+    Q->>C: ordered micro-batch
+    C->>CH: append the replica row, deduplicated by outcome id
+    C->>CH: write outcome_ingest_state last
+
+    UI->>S: GET /api/data/summary (on demand, no polling contract)
+    S->>CH: SELECT transaction_outcomes FINAL
+    S-->>UI: outcomeRows, outcomeIngest, outcomeLag, derived label coverage
+    S->>CH: SELECT policy_feature_rows FINAL + replica, derive labels
+    S-->>UI: the label view the panel and the drawer show
+    Note over S,CH: while outcomeLag > 0 the row keeps its previous label. The evaluator never reads it.
+```
+
+Sources: [`apps/ledger/src/outcomes/routes.ts`](../apps/ledger/src/outcomes/routes.ts),
+[`apps/ledger/src/outcomes/service.ts`](../apps/ledger/src/outcomes/service.ts),
+[`apps/simopt/src/ingest/outcome-store.ts`](../apps/simopt/src/ingest/outcome-store.ts),
+[`apps/simopt/src/sim/labels.ts`](../apps/simopt/src/sim/labels.ts),
+[`packages/domain/src/labels.ts`](../packages/domain/src/labels.ts),
+[`apps/web/src/components/outcome-feedback.tsx`](../apps/web/src/components/outcome-feedback.tsx),
+[`../openspec/specs/outcome-feedback/spec.md`](../openspec/specs/outcome-feedback/spec.md).
 
 ## Current: evaluation flow
 
@@ -420,15 +498,18 @@ sequenceDiagram
     S->>DC: read the policy version and the optional baseline version
     DC-->>S: config, hash, stored metrics
     S->>CH: SELECT feature rows FINAL where occurredAt within range and asOf/featureVersion pin the state
-    CH-->>S: rows in occurrence order with their stored label fields
+    CH-->>S: feature rows in occurrence order (policy inputs + report-only risk-engine score, no labels)
+    S->>CH: SELECT transaction_outcomes replica FINAL
+    CH-->>S: the observations of the same transactions
+    S->>S: derive the labels at labelAsOf (as-of, most severe, latest; 90-day maturity)
     S->>S: evaluate every row with the pure evaluator
     S->>S: compute metrics (decision mix, bad approvals, false rejections, review cost, coverage)
     alt baseline supplied
         S->>S: count flips by destination and keep the first 50 in row order
     end
-    S->>CH: read the ingest watermark
+    S->>CH: read both watermarks
     S->>L: GET /health totals
-    S->>S: lag = max(0, ledger transactions - feature rows)
+    S->>S: lag = ledger transactions - feature rows; outcomeLag = source outcomes - replica rows
     S-->>W: 200 with metrics, compact decisions, flips, dataset and pipeline state
     W-->>UI: response body
     Note over S,UI: no result is stored. A reload or a repeat request recomputes it. The 30k body is ~19 MB and paged on the client.
@@ -436,7 +517,8 @@ sequenceDiagram
 
 Sources: [`../openspec/specs/policy-simulation/spec.md`](../openspec/specs/policy-simulation/spec.md),
 [`apps/simopt/src/sim/routes.ts`](../apps/simopt/src/sim/routes.ts),
-[`apps/simopt/src/sim/simulate.ts`](../apps/simopt/src/sim/simulate.ts).
+[`apps/simopt/src/sim/simulate.ts`](../apps/simopt/src/sim/simulate.ts),
+[`apps/simopt/src/sim/labels.ts`](../apps/simopt/src/sim/labels.ts).
 
 ## Current: optimizer sequence
 
@@ -458,8 +540,11 @@ sequenceDiagram
     S->>S: validate bounds (400 INVALID_PAYLOAD, NO_KNOBS_SELECTED)
     S->>DC: read the baseline version config
     DC-->>S: PolicyConfig
-    S->>CH: SELECT labeled feature rows FINAL at labelAsOf, matured labels only
-    CH-->>S: rows with bad/clean/unknown labels
+    S->>CH: SELECT feature rows FINAL at asOf/featureVersion
+    CH-->>S: feature rows (no labels)
+    S->>CH: SELECT transaction_outcomes replica FINAL
+    CH-->>S: replicate observations, joined in memory
+    S->>S: derive labels at labelAsOf, matured rows decide bad approvals
     S->>S: classify target and caps on train and validation splits
 
     loop coordinate hill climb until budget or convergence
@@ -470,8 +555,8 @@ sequenceDiagram
 
     S->>S: validate the top candidates on the validation split
     S->>S: compute diffs, flips sample, feasibility, history
-    S->>CH: read the ingest watermark
-    S->>S: lag = max(0, ledger transactions - feature rows)
+    S->>CH: read both watermarks
+    S->>S: lag = ledger transactions - feature rows; outcomeLag = source outcomes - replica rows
     S-->>UI: 200 with candidate config, metrics per split, target, measure,<br/>caps, reductions, diffs, flips, feasibility, budget, pipeline state
 
     UI->>POL: POST /api/policies/:id/versions with the candidate config
@@ -543,14 +628,15 @@ Sources: [`../openspec/specs/policy-management/spec.md`](../openspec/specs/polic
 ## Current: data model across db-ledger, db-control, and ClickHouse
 
 Three stores, three owners, no foreign key across a store boundary. The ClickHouse rows are a
-projection of the ledger's event stream keyed by `transaction_id`; the relationship is logical and the
-only durable link is the event.
+projection of the ledger's event streams keyed by `transaction_id` / outcome id; the relationships are
+logical and the only durable link is the event.
 
 ```mermaid
 erDiagram
     DEPARTMENT ||--o{ EMPLOYEE : "has"
     EMPLOYEE ||--o{ TRANSACTION : "makes"
     MERCHANT ||--o{ TRANSACTION : "receives"
+    TRANSACTION ||--o{ TRANSACTION_OUTCOME : "observations"
     POLICY ||--o{ POLICY_VERSION : "versions"
     POLICY |o--o| POLICY_VERSION : "activeVersionId"
 
@@ -577,8 +663,17 @@ erDiagram
         int amountCents
         datetime occurredAt
         bool isStory
-        string riskOutcome
-        string outcomeSource
+        int riskScore "report-only, nullable"
+    }
+    TRANSACTION_OUTCOME {
+        string id PK
+        string transactionId FK
+        string source "chargeback, audit_finding, manager_override"
+        string outcome "bad or clean"
+        string riskType
+        datetime observedAt
+        int amountCents "optional"
+        datetime createdAt
     }
     LEDGER_META {
         string id PK
@@ -606,12 +701,14 @@ erDiagram
 ```
 
 The ClickHouse side is a separate diagram because it shares no keys with the Postgres stores in the
-database sense — only `transaction_id` carried by the event:
+database sense — only the ids carried by the events:
 
 ```mermaid
 erDiagram
     TRANSACTION ||..o{ POLICY_FEATURE_ROWS : "derived by TransactionCreated, no FK"
+    TRANSACTION_OUTCOME ||..o{ OUTCOME_REPLICA : "derived by OutcomeObserved, no FK"
     INGEST_STATE ||..o{ POLICY_FEATURE_ROWS : "watermark, no FK"
+    OUTCOME_INGEST_STATE ||..o{ OUTCOME_REPLICA : "watermark, no FK"
 
     TRANSACTION {
         string id "db-ledger, owned by ledger"
@@ -619,6 +716,14 @@ erDiagram
         string merchantId
         int amountCents
         datetime occurredAt
+    }
+    TRANSACTION_OUTCOME {
+        string id "db-ledger source, owned by ledger"
+        string transactionId
+        string source
+        string outcome
+        string riskType
+        datetime observedAt
     }
     POLICY_FEATURE_ROWS {
         string transaction_id "sort key with feature_version"
@@ -632,12 +737,25 @@ erDiagram
         float amount_zscore
         bool is_new_merchant
         bool is_story
-        string risk_outcome "label, low cardinality"
-        string outcome_source "label, low cardinality"
-        datetime label_matured_at
         int risk_score "report-only, nullable"
     }
+    OUTCOME_REPLICA {
+        string id "outcome id, deduped with transaction_id"
+        string transaction_id
+        string source
+        string outcome
+        string risk_type
+        datetime observed_at
+        int amount_cents "nullable"
+    }
     INGEST_STATE {
+        string id "single current row"
+        datetime last_processed_event_at
+        int processed_event_count
+        string last_event_id
+        datetime updated_at
+    }
+    OUTCOME_INGEST_STATE {
         string id "single current row"
         datetime last_processed_event_at
         int processed_event_count
@@ -648,23 +766,29 @@ erDiagram
 
 | Store | Owner | Entities | Authoritative definition |
 | --- | --- | --- | --- |
-| `db-ledger` | ledger | `Department`, `Employee`, `Merchant`, `Transaction`, `LedgerMeta` | [`prisma/ledger/schema.prisma`](../prisma/ledger/schema.prisma) |
+| `db-ledger` | ledger | `Department`, `Employee`, `Merchant`, `Transaction`, `TransactionOutcome` (`transaction_outcomes`), `LedgerMeta` | [`prisma/ledger/schema.prisma`](../prisma/ledger/schema.prisma) |
 | `db-control` | simopt | `Policy`, `PolicyVersion` (one `activeVersionId` pointer) | [`prisma/control/schema.prisma`](../prisma/control/schema.prisma) |
-| `clickhouse` | simopt | `policy_feature_rows` (`ReplacingMergeTree` ordered by `(feature_version, transaction_id)`), `ingest_state` (one `current` row) | [`apps/simopt/src/clickhouse/ddl.ts`](../apps/simopt/src/clickhouse/ddl.ts) |
-| `db-queue` | pg-boss, transport only | the `pgboss` schema; `TransactionCreated` v1 jobs | [`apps/simopt/src/ingest/event.ts`](../apps/simopt/src/ingest/event.ts) |
+| `clickhouse` | simopt | `policy_feature_rows` (`ReplacingMergeTree` ordered by `(feature_version, transaction_id)`), `transaction_outcomes` replica, `ingest_state` and `outcome_ingest_state` (one `current` row each) | [`apps/simopt/src/clickhouse/ddl.ts`](../apps/simopt/src/clickhouse/ddl.ts) |
+| `db-queue` | pg-boss, transport only | the `pgboss` schema; `TransactionCreated` and `OutcomeObserved` v1 jobs | [`apps/simopt/src/ingest/event.ts`](../apps/simopt/src/ingest/event.ts), [`apps/simopt/src/ingest/outcome-event.ts`](../apps/simopt/src/ingest/outcome-event.ts) |
 
 Notes on the model:
 
 - No store has a database-level reference to another store. The ledger's `Transaction.id` reaches
-  ClickHouse through the event payload and becomes `policy_feature_rows.transaction_id`.
+  ClickHouse through the event payload and becomes `policy_feature_rows.transaction_id`; the ledger's
+  `TransactionOutcome.id` becomes the replica's `id`.
 - `policy_feature_rows` is live: one logical row per `(feature_version, transaction_id)`, with
   `occurred_at <= asOf` plus `feature_version` as the cutoff. There is no snapshot, dataset version,
   READY/v2 promotion, or per-row version history.
-- `ingest_state` is the consumer watermark: last processed event time, processed-event counter, and
-  last event id, versioned by `updated_at` so `FINAL` reads the newest write.
-- Labels (`risk_outcome`, `risk_type`, `outcome_source`, `label_matured_at`) and the report-only
-  risk-engine fields are stored on the feature row for metrics. They never enter `PolicyContext` or
-  the evaluator.
+- The two watermarks are one row each: last processed event time, processed-event counter, and last
+  event id, versioned by `updated_at` so `FINAL` reads the newest write. They are independent, so one
+  lane can lag without the other.
+- `transaction_outcomes` is **append-only in both stores**: the Postgres source is authoritative and
+  never rewritten, and the ClickHouse replica deduplicates by outcome id and transaction without
+  updating a row. Multiple observations per transaction are expected; the read-time derivation picks
+  the as-of label.
+- The feature row carries **no label columns**: only policy inputs and the report-only risk-engine
+  fields. `riskOutcome`, `riskType`, `outcomeSource`, and `labelMaturedAt` are derived at read time
+  from the replica plus `occurred_at`, and they never enter `PolicyContext` or the evaluator.
 - There is no `db-analytics` store in this model: ClickHouse owns the analytics tables.
 
 ## Current API inventory
@@ -682,45 +806,46 @@ though the path also matches a page route.
 | --- | --- | --- | --- |
 | any | `/api/health` | `GET simopt /health` | Product health path; exact entry so the wildcard does not request simopt's `/api/health` |
 | any | `/api/*` | `simopt /api/*` | Product API: policies, simulate, evaluate, optimize, data summary, data reset |
-| any | `/ledger/*` | `ledger /*` | Ledger surface: `/ledger/health` → ledger `GET /health`, `/ledger/master-data` → ledger `GET /master-data` (manual transaction builder), `/ledger/transactions` → ledger `POST /transactions`, `/ledger/admin/reset` → ledger `POST /admin/reset` |
+| any | `/ledger/*` | `ledger /*` | Ledger surface: `/ledger/health` → ledger `GET /health`, `/ledger/master-data` → ledger `GET /master-data` (manual transaction builder), `/ledger/transactions` → ledger `POST /transactions`, `/ledger/transactions/:id/outcomes` → ledger `POST /transactions/:id/outcomes` (outcome feedback), `/ledger/admin/reset` → ledger `POST /admin/reset` |
 
 The proxy timeout is raised to 240 s (`experimental.proxyTimeout`) because the synchronous reset drains
-the republished event stream before answering (~2 min at 30k rows) and Next's 30 s default would cut
-it off.
+both republished event streams before answering (~32 s at 30k transactions + 20k outcomes) and Next's
+30 s default would cut it off.
 
 ### simopt (owner of `db-control`, ClickHouse, and the ingestion consumer)
 
 | Method | Path | Purpose | Owning capability | Route module |
 | --- | --- | --- | --- | --- |
-| GET | `/health` | Probe `db-control`, ClickHouse, and `db-queue`; report dataset metadata, ingest watermark, feature-row count, ledger totals, and lag. `503` when a required store is down | `platform-operations`, `clickhouse-analytics`, `ledger-ingestion` | [`health/routes.ts`](../apps/simopt/src/health/routes.ts) |
-| GET | `/api/data/summary` | Data screen and dashboard read model: analytics totals, feature-row count, dataset metadata, label coverage, story rows, active policy, ingest watermark, ledger totals, lag | `spend-dataset`, `dashboard` | [`data/routes.ts`](../apps/simopt/src/data/routes.ts) |
+| GET | `/health` | Probe `db-control`, ClickHouse, and `db-queue`; report dataset metadata, both watermarks and row counts, ledger totals (transactions and source outcomes), and both lags. `503` when a required store is down | `platform-operations`, `clickhouse-analytics`, `ledger-ingestion`, `outcome-feedback` | [`health/routes.ts`](../apps/simopt/src/health/routes.ts) |
+| GET | `/api/data/summary` | Data screen and dashboard read model: analytics totals, feature-row count, outcome-replica count, dataset metadata, derived label coverage, story rows, active policy, both watermarks, ledger totals, both lags | `spend-dataset`, `dashboard`, `outcome-feedback` | [`data/routes.ts`](../apps/simopt/src/data/routes.ts) |
 | POST | `/api/data/reset` | Product reset path for the data screen; same handler and body as `/admin/reset` | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
-| POST | `/admin/drain` | Process everything queued synchronously; return the processed count and lag. Test/readiness seam, not a job lifecycle | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
-| POST | `/admin/reset` | Orchestrated two-service reset: purge the queue, truncate ClickHouse, restore `pv_baseline`, truncate and reseed the ledger over HTTP, republish, drain | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
+| POST | `/admin/drain` | Process everything queued in both lanes synchronously; return the processed counts and both lags. Test/readiness seam, not a job lifecycle | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
+| POST | `/admin/reset` | Orchestrated two-service reset: purge both queues, truncate ClickHouse (feature rows, outcome replica, both watermarks), restore `pv_baseline`, truncate and reseed the ledger (transactions and outcomes) over HTTP, republish both streams, drain | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/simopt/src/admin/routes.ts) |
 | GET | `/api/policies` | List policies with versions (version name/description), active pointer, and stored metrics | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | GET | `/api/policies/:id` | Policy detail with versions and the active version | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | POST | `/api/policies/:id/versions` | Save a named draft from the editor or an optimizer accept (`{ config, name, description? }`); validates the fixed schema and version metadata, and records metrics computed from ClickHouse | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | POST | `/api/policies/:id/activate` | Activate a draft, archive the previous active, re-point `activeVersionId` in one transaction | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
 | GET | `/api/policies/:id/compare?from=&to=` | Structural config diff plus metric deltas between two versions | `policy-management` | [`policies/routes.ts`](../apps/simopt/src/policies/routes.ts) |
-| POST | `/api/simulate` | Full synchronous replay: metrics, one compact decision per row, flips against a baseline, dataset and pipeline state (~19 MB at 30k rows) | `policy-simulation` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
-| GET | `/api/evaluate?policyVersionId=&transactionId=` | One stored transaction's full twelve-check explanation | `policy-evaluation` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
+| POST | `/api/simulate` | Full synchronous replay: metrics, one compact decision per row with its derived label, flips against a baseline, dataset and pipeline state (~19 MB at 30k rows) | `policy-simulation` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
+| GET | `/api/evaluate?policyVersionId=&transactionId=` | One stored transaction's full twelve-check explanation plus its derived label view | `policy-evaluation` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
 | POST | `/api/evaluate` | Hypothetical transaction (single-transaction builder): body `{ policyVersionId, context }`, reads `db-control` only, evaluates, writes nothing and never reads ClickHouse | `policy-evaluation`, `policy-simulation` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
-| POST | `/api/optimize` | Synchronous guarded coordinate hill climb; returns a proposal and never persists it | `policy-optimization` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
+| POST | `/api/optimize` | Synchronous guarded coordinate hill climb over the derived label view; returns a proposal and never persists it | `policy-optimization` | [`sim/routes.ts`](../apps/simopt/src/sim/routes.ts) |
 
 ### ledger (owner of `db-ledger`, publisher into `db-queue`)
 
 | Method | Path | Purpose | Owning capability | Route module |
 | --- | --- | --- | --- | --- |
-| POST | `/transactions` | Batch intake: validate, commit atomically, then publish one event per committed row. `201` even when the publish failed | `ledger-ingestion` | [`transactions/routes.ts`](../apps/ledger/src/transactions/routes.ts) |
+| POST | `/transactions` | Batch intake: validate, commit atomically, then publish one `TransactionCreated` event per committed row. `201` even when the publish failed | `ledger-ingestion` | [`transactions/routes.ts`](../apps/ledger/src/transactions/routes.ts) |
+| POST | `/transactions/:id/outcomes` | Append one outcome observation `{ source, outcome, riskType, observedAt, amountCents? }` to the source, then publish `OutcomeObserved` v1. `201` committed, `400 INVALID_OUTCOME`, `404 TRANSACTION_NOT_FOUND`. Never rewrites a feature row or an existing observation | `ledger-ingestion`, `outcome-feedback` | [`outcomes/routes.ts`](../apps/ledger/src/outcomes/routes.ts) |
 | GET | `/master-data` | Read-only departments, employees (with department), and merchants for the data screen's manual transaction builder. `503` when `db-ledger` is unreadable; no write path | `ledger-ingestion`, `dashboard` | [`master-data/routes.ts`](../apps/ledger/src/master-data/routes.ts) |
-| GET | `/health` | Probe `db-ledger` and `db-queue`; report seeded totals, seed identity, feature version, and fingerprint | `platform-operations` | [`health/routes.ts`](../apps/ledger/src/health/routes.ts) |
-| POST | `/admin/reset` | Truncate the ledger, purge the queue, reseed through the ingest path, republish; returns the reset summary | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/ledger/src/admin/routes.ts) |
+| GET | `/health` | Probe `db-ledger` and `db-queue`; report seeded totals (transactions and source outcomes), seed identity, feature version, and fingerprint | `platform-operations` | [`health/routes.ts`](../apps/ledger/src/health/routes.ts) |
+| POST | `/admin/reset` | Truncate the ledger (outcomes included), purge the queue, reseed through the ingest and feedback paths, republish both streams; returns the reset summary | `ledger-ingestion`, `platform-operations` | [`admin/routes.ts`](../apps/ledger/src/admin/routes.ts) |
 
 ### ClickHouse bootstrap (not HTTP)
 
 | Command | Purpose | Source |
 | --- | --- | --- |
-| `npm run clickhouse:bootstrap` | Create the database, `policy_feature_rows`, and `ingest_state` idempotently, then verify engine, sort key, and column types. Run by `init` after the Prisma chains, safe to run repeatedly | [`apps/simopt/src/clickhouse/bootstrap.ts`](../apps/simopt/src/clickhouse/bootstrap.ts), [`ddl.ts`](../apps/simopt/src/clickhouse/ddl.ts) |
+| `npm run clickhouse:bootstrap` | Create the database, `policy_feature_rows`, the `transaction_outcomes` replica, `ingest_state`, and `outcome_ingest_state` idempotently, then verify engine, sort key, and column types. Run by `init` after the Prisma chains, safe to run repeatedly | [`apps/simopt/src/clickhouse/bootstrap.ts`](../apps/simopt/src/clickhouse/bootstrap.ts), [`ddl.ts`](../apps/simopt/src/clickhouse/ddl.ts) |
 
 Every endpoint uses the same error envelope, `{ error: { code, message, details? } }`: `400` for
 validation, `404` for a missing resource, `422` for an unseeded or insufficient dataset, `503` for an

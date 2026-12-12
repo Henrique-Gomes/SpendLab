@@ -4,20 +4,22 @@ Corporate spending policy manager: versioned policies, a deterministic simulator
 
 Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over three Postgres stores and the ClickHouse analytics store. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible. The diagrams for all of it — containers, deployment, components, ingestion, evaluation, simulation, optimizer, policy lifecycle, and the data model, plus the API inventory — are in [`docs/architecture.md`](docs/architecture.md).
 
-> **Status.** The split is implemented and archived: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), three Postgres stores plus ClickHouse, the multi-target Dockerfile, and the eight-service Compose stack. `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy, the orchestrated reset with its synchronous drain, the baseline replay, the default optimizer, accept/compare/draft replay, the activation contract, and a final reset that restores the seeded baseline policy. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
+> **Status.** The split is implemented and archived: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), three Postgres stores plus ClickHouse, the multi-target Dockerfile, and the eight-service Compose stack. `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy (both event lanes), the orchestrated reset with its synchronous drain, the baseline replay and the seeded label distribution, the default optimizer, accept/compare/draft replay, the activation contract, Save and Activate, a manual transaction with its outcome feedback, and a final reset that restores the seeded baseline policy. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
 >
-> **ClickHouse analytics store.** `openspec/changes/adopt-clickhouse-analytics` phases 1–3 are implemented and archived: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows` and `ingest_state` tables idempotently, the ingestion consumer inserts feature rows in ordered micro-batches, and simulation, optimization, evaluation, the data summary, and health all read ClickHouse with `FINAL`. The split's `db-analytics` Postgres service, schema, and named volume are **removed**; there is no Postgres analytics store, migration chain, or rollback path.
+> **ClickHouse analytics store.** `openspec/changes/adopt-clickhouse-analytics` phases 1–3 are implemented and archived: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows`, `transaction_outcomes`, and watermark tables idempotently, the ingestion consumer inserts feature rows and outcome-replica rows in ordered micro-batches, and simulation, optimization, evaluation, the data summary, and health all read ClickHouse with `FINAL`. The split's `db-analytics` Postgres service, schema, and named volume are **removed**; there is no Postgres analytics store, migration chain, or rollback path.
+>
+> **Transaction outcomes.** `openspec/changes/transaction-outcomes` phases 1–5 are implemented (the change is not archived yet): `db-ledger.transaction_outcomes` is the append-only **source of truth** for outcome observations, `clickhouse.transaction_outcomes` is its **derived replica** fed by the `OutcomeObserved` v1 event, and `POST /transactions/:id/outcomes` is the feedback path behind the data screen's panel and the simulator drawer's **Record outcome** action. Feature rows carry **no label column**: each label is derived at read time from the replica plus the row's `occurredAt` (`bad` / `clean` / `unknown`, 90-day maturity, as-of label date) for metrics, coverage, simulation, evaluation, optimization, and the dashboard.
 
 ## Topology
 
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
 | `apps/web` | Next.js UI only. No Prisma and no domain imports. `next.config.ts` rewrites `/api/*` to simopt and `/ledger/*` to the ledger; server components fetch the services instead of a database. | web on host `3000` |
-| `apps/ledger` | Fastify service: `POST /transactions`, the read-only `GET /master-data` listing the manual transaction builder selects from, deterministic seed loader, `TransactionCreated` v1 publisher, health, and reset. | own `db-ledger` on host `5433`; internal service port |
-| `apps/simopt` | Fastify service: ingestion consumer, ingest watermark and lag, policy and policy-version API, synchronous simulation, evaluation, and optimization, drain, and reset. | own `db-control` on host `5435` and the `clickhouse` analytics store on host `8123`; connects to `db-queue` on host `5434`; internal service port |
-| `init` | One-shot: applies the ledger and control Prisma migration chains, bootstraps the ClickHouse tables, and seeds through the ledger ingest path. `web` never migrates or seeds. | — |
+| `apps/ledger` | Fastify service: `POST /transactions`, append-only outcome feedback (`POST /transactions/:id/outcomes`), the read-only `GET /master-data` listing the manual transaction builder selects from, deterministic seed loader for transactions and outcomes, `TransactionCreated` and `OutcomeObserved` v1 publisher, health, and reset. | own `db-ledger` on host `5433`; internal service port |
+| `apps/simopt` | Fastify service: ingestion consumer for both event streams, two watermarks and lags, policy and policy-version API, synchronous simulation, evaluation, and optimization over derived labels, drain, and reset. | own `db-control` on host `5435` and the `clickhouse` analytics store on host `8123`; connects to `db-queue` on host `5434`; internal service port |
+| `init` | One-shot: applies the ledger and control Prisma migration chains, bootstraps the ClickHouse tables, and seeds through the ledger ingest and feedback paths. `web` never migrates or seeds. | — |
 
-`db-queue` is a dedicated Postgres instance holding only the `pgboss` schema; it is transport for `TransactionCreated` events and has no product tables. `clickhouse` holds the derived analytics rows (`policy_feature_rows`) and the ingest watermark (`ingest_state`); it replaces the Postgres `db-analytics` store the split used to ship.
+`db-queue` is a dedicated Postgres instance holding only the `pgboss` schema; it is transport for `TransactionCreated` and `OutcomeObserved` events and has no product tables. `clickhouse` holds the derived analytics rows: `policy_feature_rows` (feature-only), the `transaction_outcomes` replica, and the `ingest_state` / `outcome_ingest_state` watermarks. It replaces the Postgres `db-analytics` store the split used to ship.
 
 Packages and schemas:
 
@@ -26,12 +28,25 @@ Packages and schemas:
 
 ## Ingestion
 
-- The ledger commits a transaction batch, then publishes one `TransactionCreated` v1 event per transaction to `db-queue`. A publish failure does not roll back the commit or fail the request.
-- There is no outbox, relay, automatic retry, dead-letter queue, or backoff. Loss is accepted and leaves a permanent gap until a reset.
-- The simopt consumer processes ordered micro-batches and inserts one `policy_feature_rows` row per `transactionId` into ClickHouse; `ReplacingMergeTree` ordered by `(feature_version, transaction_id)` plus `FINAL` reads make duplicate deliveries collapse to one logical row. Unknown schema versions and invalid payloads are dropped without failing the process.
-- Simopt reports the last processed event time, processed count, feature-row count (`FINAL`), and lag against the ledger totals in health and data-summary responses. Lag is zero once the pipeline is caught up.
-- `POST /admin/drain` processes everything currently queued and returns the processed count: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
-- Reset is orchestrated across the two services: purge queued events, truncate the ClickHouse tables, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain.
+Two event lanes, one pattern. The ledger commits, then publishes; simopt consumes, then reports a watermark and a lag per lane.
+
+- **Transactions.** The ledger commits a transaction batch, then publishes one `TransactionCreated` v1 event per transaction to `db-queue`. A publish failure does not roll back the commit or fail the request.
+- **Outcomes.** `POST /transactions/:id/outcomes` commits one append-only `transaction_outcomes` row and publishes one `OutcomeObserved` v1 event carrying the outcome identity, source, outcome, risk type, observed time, and optional amount. `TransactionCreated` v1 carries no outcome labels.
+- There is no outbox, relay, automatic retry, dead-letter queue, or backoff in either lane. Loss is accepted and leaves a permanent gap until a reset.
+- The simopt consumer processes ordered micro-batches: one `policy_feature_rows` row per `transactionId` and one `transaction_outcomes` replica row per outcome id. `ReplacingMergeTree` plus `FINAL` reads make duplicate deliveries collapse to one logical row. Unknown schema versions and invalid payloads are dropped without failing the process.
+- Simopt reports the last processed event time, processed count, row count (`FINAL`), and lag for both lanes — `ingest`/`featureRows`/`lag` for transactions and `outcomeIngest`/`outcomeRows`/`outcomeLag` for outcomes — in health, the data summary, and the simulation/optimization dataset block. Either lane can be behind without the other; lag is zero once that lane is caught up (`lag` = ledger transactions − feature rows, `outcomeLag` = source outcomes − replica rows).
+- `POST /admin/drain` processes everything currently queued in both lanes and returns the processed counts and both lags: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
+- Reset is orchestrated across the two services: purge both queues, truncate the ClickHouse feature rows, the outcome replica, and both watermarks, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger (transactions and outcomes), republish both event streams, and drain them synchronously.
+
+## Outcome feedback
+
+Outcomes are observations, not label columns. The data screen's **Outcome feedback** panel and the simulator decision drawer's **Record outcome** action both post one observation to `POST /ledger/transactions/:id/outcomes` (the ledger's `POST /transactions/:id/outcomes` through the rewrite):
+
+- **Source of truth.** `db-ledger.transaction_outcomes` is append-only: one row per observation with `id`, `transactionId`, `source` (`chargeback`, `audit_finding`, `manager_override`), `outcome` (`bad`, `clean`), `riskType`, `observedAt`, optional `amountCents`, and `createdAt`. A transaction may collect several observations; none is edited or deleted, and none rewrites a feature row.
+- **Replica.** The `OutcomeObserved` v1 event appends the observation to `clickhouse.transaction_outcomes`. The replica can lag or lose an event; the source stays durable and the read result reports the replica's watermark and lag.
+- **Request contract.** `201` returns the committed observation, `400 INVALID_OUTCOME` rejects an invalid payload (including the derived states `assumed_clean`/`pending`, which are not observations), and `404 TRANSACTION_NOT_FOUND` rejects an unknown transaction. Nothing is stored on a rejection, and a publish failure after the commit is accepted.
+- **Derived label.** The read path joins the replica to the feature row by `transactionId` and derives `bad`/`clean`/`unknown` at the label date, with the 90-day maturity window, `riskType`, `outcomeSource`, and `labelMaturedAt`. The evaluator never reads it.
+- **Demo surfaces.** The panel shows the source/replica counts, the outcome lag, and the derived coverage; the drawer action keeps the current simulation result and asks the operator to re-run once the replica catches up. Neither surface evaluates a policy, updates a feature row, or invents a label before the replica holds the observation.
 
 ## Manual transaction builder
 
@@ -54,19 +69,22 @@ without reseeding. It is the operator's way to exercise ledger → pg-boss → c
 - **Intake only.** No policy is evaluated when the transaction is created, and the
   web app stores nothing: the row lives in `db-ledger` and, after the consumer
   applies it, in ClickHouse.
-- **Unlabeled by design.** The payload omits the label and risk-engine fields, so
-  the ledger stores `riskOutcome` `unknown`, `riskType` `none`, and
-  `outcomeSource` `pending`. The row is never counted as clean or bad; it is
-  reported as unknown and lowers label coverage by one.
+- **No observation, no label.** The payload carries no label field, and the feature row it becomes has no label column. Until an outcome is recorded its derived label is `unknown`/pending: the row is never counted as clean or bad and it lowers the label coverage by one.
 - **Accepted is not consumed.** The form shows the ledger's 201
   (`{ accepted, rejected }`) immediately, then the pipeline numbers — ledger count,
   feature rows, and lag — read from `GET /api/data/summary`. While lag is non-zero
   the event is still queued and the feature row does not exist yet; once the
   consumer applies it, the row appears and lag returns to zero. There is no polling
   contract: the form refreshes once after the submit and on demand.
-- **Reset removes it.** `POST /api/data/reset` truncates the ledger and the
-  analytics tables, so the manual transaction and its feature row go with the rest
-  of the sandbox state. There is no separate delete endpoint.
+- **Feedback turns it into a labeled row.** Record an outcome for the new id from
+  the same data screen (or from the simulator drawer); the source commits, the
+  `OutcomeObserved` event reaches the replica, and the derived label becomes
+  `bad`/`clean` with its source, risk type, and maturity. Until the replica
+  catches up the row keeps its previous label and the panel shows the outcome lag.
+- **Reset removes it.** `POST /api/data/reset` truncates the ledger, the ClickHouse
+  feature rows, and the outcome replica, so the manual transaction, its feature
+  row, and its observations go with the rest of the sandbox state. There is no
+  separate delete endpoint.
 
 ## Run
 
@@ -116,13 +134,14 @@ runtime chains (ledger and control); there is no analytics migration. The web ap
 `apps/web` has no Prisma dependency and its client `/api/*` calls are proxied by `next.config.ts` to
 simopt.
 
-Reset the sandbox from `/data` or `POST /api/data/reset`. Reset purges queued events, truncates the
-ClickHouse feature and watermark tables, deletes every policy version except `pv_baseline` (restoring
-it as the active version), truncates and reseeds the ledger through the ingest path, republishes one
-event per transaction, and drains them synchronously — about 35 s in the Compose stack (33.5 s and
-34.0 s measured for the two e2e resets, and ~29 s per case in the reset integration suite), with no
-progress endpoint and no cancel. Drafts and activations are lost; the seeded dataset and the seeded
-baseline policy come back.
+Reset the sandbox from `/data` or `POST /api/data/reset`. Reset purges both queues, truncates the
+ClickHouse feature rows, the outcome replica, and both watermarks, deletes every policy version except
+`pv_baseline` (restoring it as the active version), truncates and reseeds the ledger through the ingest
+and feedback paths, republishes one event per transaction and per outcome, and drains both lanes
+synchronously — roughly 30 s per reset (three green e2e runs measured 30.1–33.1 s per reset and
+87.5–92.9 s for the whole golden path), with no progress endpoint and no cancel. Drafts and activations
+are lost; the seeded dataset (30,010 transactions, 20,472 source outcomes) and the seeded baseline
+policy come back.
 
 Compose starts eight services. One deviation from the pre-split wording: `ledger` and `simopt`
 must be running before `init` finishes, because `init` calls simopt's `POST /admin/drain`; both boot
@@ -139,14 +158,15 @@ runtime.
 | --- | --- |
 | Service | Compose `clickhouse`, image `clickhouse/clickhouse-server:26.8.62.8-alpine`, HTTP interface on host `8123`, named volume `clickhouse-data`, healthcheck `clickhouse-client … --query "SELECT 1"` |
 | Credentials | development defaults `spendlab` / `spendlab`, database `spendlab` (same convention as the Postgres stores; see `.env.example`) |
-| Tables | `spendlab.policy_feature_rows`: `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')` timestamps, integer cents (`Int64`), `LowCardinality(String)` label columns, `Bool`/`UInt32` flags and counts, `Float64` z-score, and `created_at DateTime64(3, 'UTC') DEFAULT now64(3)`. `spendlab.ingest_state`: `ReplacingMergeTree(updated_at)` ordered by `id`, one `current` row holding the consumer watermark and processed-event counter |
-| Client | `apps/simopt/src/clickhouse/` — `@clickhouse/client` connection (lazy, so a dead store never blocks boot), a `SELECT 1` health probe reported as `analytics`/`clickhouse` in `GET /health`, a typed `FeatureRowInput` ↔ snake_case mapper, and the batched insert/`FINAL` read seam |
-| Bootstrap | `npm run clickhouse:bootstrap`: `CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS` for both tables, then verifies engine, sort key, and column types. Idempotent — a second run creates nothing and exits 0. `init` runs it after the Prisma migrations |
-| Removed | The `db-analytics` Postgres service, its host port `5436`, its schema (`prisma/analytics`), and the `analytics-data` volume |
+| Tables | `spendlab.policy_feature_rows`: `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')` timestamps, integer cents (`Int64`), `Bool`/`UInt32` flags and counts, `Float64` z-score, the report-only risk-engine columns, and `created_at DateTime64(3, 'UTC') DEFAULT now64(3)` — **no label columns**. `spendlab.transaction_outcomes`: the append-only outcome **replica**, deduplicated by outcome id and transaction. `spendlab.ingest_state` and `spendlab.outcome_ingest_state`: `ReplacingMergeTree(updated_at)` ordered by `id`, one `current` row each holding that lane's watermark and processed-event counter |
+| Client | `apps/simopt/src/clickhouse/` — `@clickhouse/client` connection (lazy, so a dead store never blocks boot), a `SELECT 1` health probe reported as `analytics`/`clickhouse` in `GET /health`, typed snake_case mappers for both tables, and the batched insert/`FINAL` read seam |
+| Bootstrap | `npm run clickhouse:bootstrap`: `CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS` for the feature, outcome-replica, and watermark tables, then verifies engine, sort key, and column types. Idempotent — a second run creates nothing and exits 0. `init` runs it after the Prisma migrations |
+| Removed | The `db-analytics` Postgres service, its host port `5436`, its schema (`prisma/analytics`), and the `analytics-data` volume. There is no Postgres analytics store and no rollback path |
 
 The tables are derived and rebuildable: they hold no snapshot, dataset version, or backup artifact.
-If the layout drifts, the bootstrap fails with the exact mismatch instead of adopting it; drop the
-tables, re-run the bootstrap, and drain the ledger to rebuild.
+The outcome replica is rebuilt from the ledger's source rows by republishing the `OutcomeObserved`
+stream (a reset does exactly that). If the layout drifts, the bootstrap fails with the exact mismatch
+instead of adopting it; drop the tables, re-run the bootstrap, and drain the ledger to rebuild.
 
 ```bash
 export CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_DATABASE=spendlab \
@@ -159,38 +179,49 @@ npm run clickhouse:bootstrap   # safe to run any number of times
 1. Dashboard: baseline review rate, bad approvals, review cost, dataset and pipeline state.
 2. Simulator: run the active policy over the analytics feature rows; open any decision to see its checks.
 3. Single-transaction builder (`/simulator/one`): fill every policy input, derive the time fields from the occurrence timestamp, and evaluate one hypothetical transaction. The action, reason, matched and suppressed hits, and every check appear in place; nothing is stored and a reload discards the result.
-4. Data screen: send one **real** transaction from the manual transaction builder — pick a seeded employee and merchant, set the amount and occurrence time, submit, and watch the ledger count, feature rows, and lag. Accepted is queued: the feature row appears once the consumer applies the event. The row is unlabeled (`unknown`/`pending`), so it is never counted as clean or bad.
-5. Optimizer: select knobs, pick the target and the bad-approval measure, set the caps, run the search, inspect the target cut, the diff, and the flips.
-6. Accept the candidate as a draft from the optimizer.
-7. Re-run the simulator with the draft against v1.
-8. Activate the draft — or save and activate from the version editor in one confirmed step; the dashboard and simulator default to the new active version.
-9. Reset: counts, analytics rows, the fingerprint, the manual transaction, and the active `pv_baseline` policy return to the seeded baseline after a drain.
+4. Data screen — **outcome feedback**: the *Outcome feedback* panel already shows the seeded source/replica counts (20,472 each), the outcome lag, and the label coverage (100%). Paste a transaction id (a seeded one, or one the manual builder created), choose the source, outcome, and risk type, set an observed time inside the 2025 window, and submit. The emerald banner is the ledger's `201` — the **source** accepted the observation; the banner below it stays *source accepted, replica pending* until the `OutcomeObserved` event is applied, then turns into *replica applied* with the new lag and coverage. The label is derived from the replica, so until then the row keeps its previous label.
+5. Data screen — **manual transaction**: send one **real** transaction from the manual transaction builder — pick a seeded employee and merchant, set the amount and occurrence time, submit, and watch the ledger count, feature rows, and lag. Accepted is queued: the feature row appears once the consumer applies the event. It has no observation yet, so its derived label is `unknown`/`pending` and it is never counted as clean or bad; recording an outcome for it (step 4) turns it into a labeled row.
+6. Simulator — open any decision and use **Record outcome** in the drawer: the selected transaction is prefilled, the same form posts through the same endpoint, and the current simulation result is preserved. Close and re-run after the replica catches up to see the row's derived outcome and the metrics change; the drawer never evaluates a policy or rewrites a feature row.
+7. Optimizer: select knobs, pick the target and the bad-approval measure, set the caps, run the search, inspect the target cut, the diff, and the flips.
+8. Accept the candidate as a draft from the optimizer.
+9. Re-run the simulator with the draft against v1.
+10. Activate the draft — or save and activate from the version editor in one confirmed step; the dashboard and simulator default to the new active version.
+11. Reset: counts, analytics rows (feature rows and the outcome replica), the fingerprint, both watermarks and lags, the manual transaction with its observations, and the active `pv_baseline` policy return to the seeded baseline.
 
 Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run — target manual approvals, measure rate — reaches 20.4% review with lower bad approvals and an unchanged deny rate.
 
 ## Labels and the risk score
 
-Transactions are not judged against a stored oracle. The deterministic ledger seed derives each
-label as of a label date with a 90-day maturation window and ships it in the `TransactionCreated`
-event; simopt stores it on the analytics feature row (the split removed the `OutcomeEvent` table):
+Transactions are not judged against a stored oracle, and no label is stored on a feature row. Each
+label is **derived at read time** from the transaction's append-only observations and the label date:
 
 | `riskOutcome` | Meaning | `outcomeSource` |
 | --- | --- | --- |
-| `bad` | a bad outcome was observed at or before the label date | `chargeback`, `audit_finding` |
+| `bad` | a bad outcome was observed at or before the label date | `chargeback`, `audit_finding`, `manager_override` |
 | `clean` | the window elapsed with no bad outcome | `manager_override`, `assumed_clean` |
 | `unknown` | the window is still open | `pending` |
 
-The default label date is `2026-02-28` (dataset end + 90 days), where every seeded row is matured.
-An earlier date leaves rows `unknown`: they are reported as coverage (labeled rows / total rows) and
-excluded from label-dependent rates, never counted as clean. Bad approvals divide by matured allows
-and false rejections by matured rows.
+The deterministic seed writes 20,472 observations to `db-ledger.transaction_outcomes` (3,440
+chargebacks, 1,960 audit findings, 15,072 manager overrides) through the same feedback path the UI
+uses, and publishes one `OutcomeObserved` per observation; the ClickHouse replica holds them and the
+derivation joins it to each row's `occurredAt`. The rule is `deriveLabels` in `packages/domain`:
+observations at or before the label date only, most severe decision wins, then the latest of the
+deciding severity. `labelMaturedAt = occurredAt + 90 days`.
 
-`riskScore` (0–100, `risk-engine-sim@1`) is a decision-time estimate, not a label. It is report-only
-in this build: it never enters `PolicyContext`, no policy rule or optimizer knob references it, and
-per-band calibration on the dashboard and data screen is diagnostic. See `docs/labels.md`.
+The default label date is `2026-02-28` (dataset end + 90 days), where every seeded row is matured and
+the derived distribution is the documented 5,400 bad / 24,610 clean (100% coverage). An earlier date
+leaves rows `unknown`: they are reported as coverage (labeled rows / total rows) and excluded from
+label-dependent rates, never counted as clean. Bad approvals divide by matured allows and false
+rejections by matured rows. A row with no observation is `unknown`/`pending`, never fabricated — that
+is the state a manual transaction starts in.
 
-After the split, label and score fields travel in the `TransactionCreated` payload so the consumer can
-persist them for metrics. They still never enter `PolicyContext` or the evaluator.
+`riskScore` (0–100, `risk-engine-sim@1`) is a decision-time estimate, not a label. It stays on the
+feature row as a report-only input: it never enters `PolicyContext`, no policy rule or optimizer knob
+references it, and per-band calibration on the dashboard and data screen is diagnostic. See
+`docs/labels.md`.
+
+Labels never enter `PolicyContext` or the evaluator: recording an outcome does not change a decision,
+only the metrics, the coverage, and the optimizer's inputs.
 
 ## Stack
 
@@ -202,28 +233,39 @@ Store ownership:
 
 | Store | Tables | Purpose |
 | --- | --- | --- |
-| `db-ledger` | `Transaction`, `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the seed fingerprint is ledger-side |
-| `db-queue` | `pgboss` schema | `TransactionCreated` v1 events only |
+| `db-ledger` | `Transaction`, `TransactionOutcome` (`transaction_outcomes`), `Department`, `Employee`, `Merchant`, seed metadata | Transactions and master data; the **authoritative, append-only** outcome observations; the seed fingerprint is ledger-side |
+| `db-queue` | `pgboss` schema | `TransactionCreated` and `OutcomeObserved` v1 events only |
 | `db-control` | `Policy`, `PolicyVersion` | Stable policy identity, immutable versions with version name/description and config, one active version, and optional metrics |
-| `clickhouse` | `policy_feature_rows`, `ingest_state` | The analytics store: one live row per delivered transaction (policy inputs, aggregates, label fields, report-only risk-engine score) and the ingest watermark. The Postgres `db-analytics` store of the split is retired. |
+| `clickhouse` | `policy_feature_rows`, `transaction_outcomes`, `ingest_state`, `outcome_ingest_state` | The analytics store: one live feature row per delivered transaction (policy inputs, aggregates, report-only risk-engine score, **no label columns**), the derived outcome replica, and one watermark per lane. The Postgres `db-analytics` store of the split is retired. |
 
-No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and `featureVersion`; labels pin `labelAsOf`. The analytics table is live and derived: it lags the ledger and its row count can be lower when events are lost. There is no decision-history or approval table: decisions are simulation response bodies, approvals are out of scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the root schema.
+No dataset snapshots, no `datasetVersion`, no files. Simulators pin `occurredAt <= asOf` and
+`featureVersion`; labels pin `labelAsOf` and are derived from the outcome replica. The analytics tables
+are live and derived: they lag the ledger and their row counts can be lower when events are lost. There
+is no decision-history or approval table: decisions are simulation response bodies, approvals are out of
+scope, and the split deleted the pre-split `TransactionDecision` and `ApprovalRequest` models with the
+root schema.
 
-A manual transaction from the data screen (§ [Manual transaction builder](#manual-transaction-builder)) joins the same live tables: one `Transaction` row in `db-ledger`, one event, and one unlabeled feature row in ClickHouse once the consumer applies it. It is `unknown`/`pending`, so it is excluded from label-dependent rates instead of being counted as clean, and a reset removes it with the rest of the seeded state.
+A manual transaction from the data screen (§ [Manual transaction builder](#manual-transaction-builder))
+joins the same live tables: one `Transaction` row in `db-ledger`, one event, and one feature row in
+ClickHouse once the consumer applies it. It has no observation yet, so its derived label is
+`unknown`/`pending` and it is excluded from label-dependent rates instead of being counted as clean.
+Recording an outcome for it appends to `transaction_outcomes` in both stores; a reset removes the
+transaction, the feature row, and the observations.
 
 ## API
 
-The paths and payloads of the pre-split API are unchanged except for version metadata: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, the policy-level rename (`PATCH /api/policies/:id`) was removed, and `POST /api/policies/:id/versions/activate` is the editor's Save and Activate action — the same payload with a different control transaction; the draft path and existing-draft activation are unchanged. Simopt serves the API behind the Next rewrites.
+The paths and payloads of the pre-split API are unchanged except for version metadata and the outcome feedback endpoint: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, the policy-level rename (`PATCH /api/policies/:id`) was removed, `POST /api/policies/:id/versions/activate` is the editor's Save and Activate action — the same payload with a different control transaction; the draft path and existing-draft activation are unchanged — and `POST /transactions/:id/outcomes` is the ledger's append-only feedback write behind the web's `/ledger/transactions/:id/outcomes`. Simopt serves the product API behind the Next rewrites.
 
 | Endpoint | Owner | Purpose |
 | --- | --- | --- |
 | `POST /transactions` | ledger | Batch intake; persists, commits, then publishes events |
+| `POST /transactions/:id/outcomes` | ledger | Append one outcome observation `{ source, outcome, riskType, observedAt, amountCents? }` for an existing transaction, then publish `OutcomeObserved` v1. `201` committed, `400 INVALID_OUTCOME`, `404 TRANSACTION_NOT_FOUND` |
 | `GET /master-data` | ledger | Read-only departments, employees, and merchants for the manual transaction builder (`/ledger/master-data` through the web) |
-| `GET /health` | ledger, simopt | Per-service store status; simopt adds dataset metadata, watermark, and lag |
+| `GET /health` | ledger, simopt | Per-service store status; the ledger adds its source outcome count, simopt adds dataset metadata plus both watermarks, row counts, and lags |
 | `POST /admin/reset` | ledger, simopt | Per-service reset steps; internal, orchestrated by the data-screen reset |
-| `POST /admin/drain` | simopt | Process queued events; deterministic test seam, not a job lifecycle |
+| `POST /admin/drain` | simopt | Process both event queues; deterministic test seam, not a job lifecycle |
 | `GET /api/health` | simopt | DB and dataset status, proxied by web |
-| `GET /api/data/summary` | simopt | Counts, baseline summary, label coverage, story sample, pipeline state |
+| `GET /api/data/summary` | simopt | Counts, derived label coverage, story sample, both lanes' watermarks and lags, pipeline state |
 | `POST /api/data/reset` | simopt | Orchestrated sandbox reset across services |
 | `GET /api/policies`, `/api/policies/:id` | simopt | Policy versions |
 | `POST /api/policies/:id/versions` | simopt | Save a named draft version `{ config, name, description? }` (policy editor or optimizer accept) |
@@ -231,7 +273,7 @@ The paths and payloads of the pre-split API are unchanged except for version met
 | `POST /api/policies/:id/activate` | simopt | Activate an existing draft; archives the previous active |
 | `GET /api/policies/:id/compare?from=&to=` | simopt | Structural diff |
 | `POST /api/simulate` | simopt | Full replay; metrics + compact decisions + flips |
-| `GET /api/evaluate` | simopt | One stored transaction's full check list |
+| `GET /api/evaluate` | simopt | One stored transaction's full check list and its derived label |
 | `POST /api/evaluate` | simopt | Hypothetical transaction: `{ policyVersionId, context }` → the decision and every check; nothing is stored |
 | `POST /api/optimize` | simopt | Guarded coordinate hill climb; returns a proposal |
 
@@ -246,7 +288,7 @@ reads the policy version from `db-control`, calls the pure evaluator, and return
 `{ decision, policyVersion }` with all 12 checks. It writes no transaction, feature
 row, label, or result; the analytics store is not read. Invalid payloads answer
 `400 INVALID_PAYLOAD`, unknown versions `404 POLICY_VERSION_NOT_FOUND`. Outcome
-labels and risk-engine fields are not part of the schema: a payload that carries
+labels and risk-engine fields are not part of the request schema: a payload that carries
 them is rejected, and the evaluator never reads them. The builder at
 `/simulator/one` derives `hourOfDay`, `dayOfWeek`, and `isWeekend` from the chosen
 timestamp in UTC and keeps the result in component state only, so a reload loses
@@ -254,8 +296,8 @@ it.
 
 Label fields in responses:
 
-- Compact decisions and the evaluation detail carry `riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`, and the risk-engine score (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`). `expectedAction` is no longer returned.
-- Simulation and optimizer responses report `labelAsOf`, labeled rows, unknown rows, coverage, the ingest watermark, and lag; the data summary and health endpoint report the same metadata plus the calibration bands.
+- Compact decisions and the evaluation detail carry the **derived** `riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`, plus the risk-engine score (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`). `expectedAction` is no longer returned.
+- Simulation and optimizer responses report `labelAsOf`, labeled rows, unknown rows, coverage, both watermarks (`ingest`, `outcomeIngest`), and both lags (`lag`, `outcomeLag`); the data summary and health endpoint report the same metadata, and a `400`/`404` from the feedback endpoint stores nothing.
 
 ## Optimizer contract
 
@@ -329,7 +371,7 @@ route handler of its own.
 ## Docs
 
 - `openspec/specs/` — current behavior contract; start here.
-- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` is archived under `openspec/changes/archive/`.
+- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` is archived under `openspec/changes/archive/`, and `transaction-outcomes` is in flight (phases 1–5 implemented, not archived).
 - [`docs/architecture.md`](docs/architecture.md) — current diagrams (containers, deployment, components, ingestion, evaluation, simulation, optimizer, lifecycle, data model) and the API inventory; explanatory, not a contract.
 - `docs/demo.md` — current demo script.
 - `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.

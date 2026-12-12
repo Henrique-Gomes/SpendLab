@@ -17,28 +17,32 @@
 
 ## Current topology
 
-`split-ledger-and-simopt` (archived) moved the system from one package to three deployables, and
-`adopt-clickhouse-analytics` (archived) replaced the analytics Postgres store with ClickHouse. The
-result is three deployables over three Postgres stores plus ClickHouse. Both changes are archived;
-the current `openspec/specs/` are the baseline, and this table is orientation only.
+`split-ledger-and-simopt` (archived) moved the system from one package to three deployables,
+`adopt-clickhouse-analytics` (archived) replaced the analytics Postgres store with ClickHouse, and
+`transaction-outcomes` (implemented, not archived) made outcomes an append-only source with a
+ClickHouse replica and read-time labels. The result is three deployables over three Postgres stores
+plus ClickHouse. The current `openspec/specs/` are the baseline, and this table is orientation only.
 
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
 | `apps/web` | Next.js UI only; no Prisma. Rewrites `/api/*` to simopt and `/ledger/*` to the ledger. | web on host `3000` |
-| `apps/ledger` | Fastify intake, deterministic seed, `TransactionCreated` v1 publisher, health, reset. | `db-ledger` on host `5433` |
-| `apps/simopt` | Fastify ingestion consumer plus the synchronous policy, simulation, evaluation, and optimization API; drain and reset. | `db-control` `5435`, ClickHouse `8123` (analytics store); queue `db-queue` `5434` |
+| `apps/ledger` | Fastify intake, append-only outcome feedback (`POST /transactions/:id/outcomes`), deterministic seed (transactions and outcomes), `TransactionCreated` and `OutcomeObserved` v1 publisher, health, reset. | `db-ledger` on host `5433` |
+| `apps/simopt` | Fastify ingestion consumer for both event streams plus the synchronous policy, simulation, evaluation, and optimization API over derived labels; drain and reset. | `db-control` `5435`, ClickHouse `8123` (analytics store); queue `db-queue` `5434` |
 | `init` | One-shot: the ledger and control Prisma chains, the ClickHouse bootstrap, then seeds through the ledger. `web` never migrates. | — |
 
-Ingestion is fire-and-forget: one event per committed transaction, no outbox, relay, automatic retry,
-dead-letter queue, or backoff; loss is accepted and visible as lag, and the consumer inserts by
-`transactionId` into ClickHouse, where `ReplacingMergeTree` + `FINAL` collapse duplicates. Simulation
+Ingestion is fire-and-forget: one event per committed transaction and one per outcome observation, no
+outbox, relay, automatic retry, dead-letter queue, or backoff; loss is accepted and visible as lag in
+its lane. The consumer inserts by `transactionId` and by outcome id into ClickHouse, where
+`ReplacingMergeTree` + `FINAL` collapse duplicates, and it writes one watermark per lane. Simulation
 and optimization stay synchronous with no run record, progress, or cancel. The analytics store is
-ClickHouse; the split's `db-analytics` Postgres database, its schema, and its volume are gone.
+ClickHouse; the split's `db-analytics` Postgres database, its schema, and its volume are gone, and so
+is the rollback path.
 
-Status: both the split and ClickHouse changes are archived. The runtime is three deployables over
-three Postgres stores plus ClickHouse, with the ClickHouse parity, reset, Compose/init switch, and
-e2e verified. The reference feature rows live in ClickHouse; there is no Postgres analytics store
-or rollback path.
+Status: the split and ClickHouse changes are archived, and `transaction-outcomes` phases 1–5 are
+implemented and verified (source and feedback endpoint, replica, seeded outcomes and derived labels,
+read surfaces, demo UI, e2e, docs). The reference feature rows, the outcome replica, and both
+watermarks live in ClickHouse; the authoritative outcome observations live in `db-ledger`. There is no
+Postgres analytics store.
 
 ## Commands
 
@@ -79,9 +83,9 @@ openspec view               # dashboard
 
 | File | Purpose |
 | --- | --- |
-| [`architecture.md`](architecture.md) | Current topology, deployment, components, ingestion and behavior flows, data model, and the API inventory as committed Mermaid diagrams; links the specs, schemas, and route sources |
-| `demo.md` | Three-minute demo script using the current seed and optimizer result |
-| `labels.md` | Outcome-event labels, the 90-day window, the risk-engine score, and assumptions |
+| [`architecture.md`](architecture.md) | Current topology, deployment, components, ingestion and outcome feedback flows, data model, and the API inventory as committed Mermaid diagrams; links the specs, schemas, and route sources |
+| `demo.md` | Three-minute demo script using the current seed, outcome feedback, and optimizer result |
+| `labels.md` | Outcome observations, the source/replica, the derived label view, the 90-day window, the risk-engine score, and assumptions |
 | `decisions.md` | Current decisions, rejected alternatives, and upgrade paths |
 | `backlog.md` | Deferred options, follow-ups, and revisit triggers |
 | `research/` | Historical research; async-era assumptions are labeled |
