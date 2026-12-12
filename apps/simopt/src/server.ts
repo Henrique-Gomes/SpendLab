@@ -7,10 +7,17 @@
  * - the ingestion consumer (`src/ingest/`) reads `TransactionCreated` v1 events
  *   from `db-queue` in ordered micro-batches and upserts `PolicyFeatureRow` rows
  *   plus the `IngestState` watermark in `db-analytics`;
- * - `GET /health` probes all three stores.
+ * - `GET /health` probes all three stores and reports the dataset metadata, the
+ *   ingest watermark, and lag against the ledger (`src/health/routes.ts`);
+ * - `GET /api/data/summary` is the data screen's read model
+ *   (`src/data/routes.ts`).
  *
- * Watermark/lag reporting, `POST /admin/drain`, `POST /admin/reset`, the policy
- * API, simulation, evaluation, and optimization land later in task group 4.
+ * The ledger is a peer service, not a store: simopt reads its transaction totals
+ * over HTTP at `LEDGER_URL` to compute lag, and a missing or unreachable ledger
+ * reports the ledger as unknown with `lag: null` instead of failing health.
+ *
+ * `POST /admin/drain`, `POST /admin/reset`, the policy API, simulation,
+ * evaluation, and optimization land later in task group 4.
  *
  * Every store URL is optional at boot: a missing URL makes health report that
  * store down and disables the consumer, instead of failing the process.
@@ -18,22 +25,21 @@
 
 import { pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
+import { createAnalyticsStatsStore } from "./analytics/stats.js";
 import { loadConfig, type SimoptConfig } from "./config.js";
+import { registerDataRoutes } from "./data/routes.js";
+import { registerHealthRoutes } from "./health/routes.js";
 import { createIngestionConsumer, type IngestionConsumer } from "./ingest/consumer.js";
 import { createPrismaFeatureStore } from "./ingest/store.js";
-import { createPostgresStore, type Store, type StoreStatus } from "./stores.js";
+import { createLedgerClient } from "./ledger/client.js";
+import { createPostgresStore, type Store } from "./stores.js";
 
 export const SERVICE_NAME = "simopt";
 export const SERVICE_VERSION = "0.1.0";
 
-/** Body returned by `GET /health`. */
-export interface HealthBody {
-  ok: boolean;
-  service: string;
-  version: string;
-  stores: StoreStatus[];
-  error?: string;
-}
+export type { DataSummaryBody } from "./data/routes.js";
+export type { HealthBody } from "./health/routes.js";
+export type { StoreStatus } from "./stores.js";
 
 /** Optional build overrides; tests silence the request log. */
 export interface BuildServiceOptions {
@@ -68,12 +74,19 @@ export function buildService(
     createPostgresStore("queue", "QUEUE_DATABASE_URL", config.queueDatabaseUrl),
   ];
 
-  // The analytics writer and the health probe are separate clients: a batch
-  // upsert must not starve (or be starved by) `/health`.
+  // The analytics writer and the health/summary reads are separate clients: a
+  // batch upsert must not starve (or be starved by) a read of the pipeline state.
   const featureStore = createPrismaFeatureStore({
     analyticsDatabaseUrl: config.analyticsDatabaseUrl,
     logger: app.log,
   });
+  const statsStore = createAnalyticsStatsStore({
+    analyticsDatabaseUrl: config.analyticsDatabaseUrl,
+  });
+  // The ledger client is lazy: nothing is contacted until health or the summary
+  // is requested, and an unset URL reports the ledger as unknown.
+  const ledgerClient = createLedgerClient({ ledgerUrl: config.ledgerUrl });
+
   const ingestion = createIngestionConsumer({
     queueDatabaseUrl: config.queueDatabaseUrl,
     store: featureStore,
@@ -83,35 +96,22 @@ export function buildService(
   app.addHook("onClose", async () => {
     // Stop consuming before closing the clients the batches write through.
     await ingestion.stop();
-    await Promise.all([...stores.map((store) => store.close()), featureStore.close()]);
+    await Promise.all([
+      ...stores.map((store) => store.close()),
+      featureStore.close(),
+      statsStore.close(),
+    ]);
   });
 
-  app.get("/health", async (_request, reply) => {
-    const statuses = await Promise.all(stores.map((store) => store.check()));
-    const failed = statuses.filter((status) => !status.ok);
-
-    if (failed.length > 0) {
-      const error = failed
-        .map((status) => `${status.name} store unavailable: ${status.error ?? "unknown error"}`)
-        .join("; ");
-      const body: HealthBody = {
-        ok: false,
-        service: SERVICE_NAME,
-        version: SERVICE_VERSION,
-        error,
-        stores: statuses,
-      };
-      return reply.code(503).send(body);
-    }
-
-    const body: HealthBody = {
-      ok: true,
-      service: SERVICE_NAME,
-      version: SERVICE_VERSION,
-      stores: statuses,
-    };
-    return reply.code(200).send(body);
+  registerHealthRoutes(app, {
+    service: SERVICE_NAME,
+    version: SERVICE_VERSION,
+    stores,
+    stats: statsStore,
+    ledger: ledgerClient,
   });
+
+  registerDataRoutes(app, { stats: statsStore, ledger: ledgerClient });
 
   return { app, ingestion };
 }

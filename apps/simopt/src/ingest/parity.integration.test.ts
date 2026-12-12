@@ -63,8 +63,10 @@ import {
   generateDataset,
   toIngestRequests,
 } from "../../../ledger/src/seed/dataset.js";
+import { createAnalyticsStatsStore } from "../analytics/stats.js";
 import { createIngestionConsumer, type IngestionConsumer } from "./consumer.js";
 import { createPrismaFeatureStore, type FeatureStore } from "./store.js";
+import { computeLag } from "../pipeline/state.js";
 
 const run = promisify(execFile);
 
@@ -557,6 +559,34 @@ describeWithStores("analytics parity with the reference dataset", () => {
       expect(state).toMatchObject({ processedEventCount: EXPECTED_TRANSACTIONS });
       expect(state?.lastEventId).not.toBeNull();
       expect(state?.lastProcessedEventAt).not.toBeNull();
+
+      // Pipeline state (task 4.5): the reader health and the data summary use
+      // reports the same caught-up store, and lag — ledger transactions minus
+      // analytics feature rows — is zero after the parity drain.
+      const stats = createAnalyticsStatsStore({ analyticsDatabaseUrl: analyticsUrl });
+      try {
+        const pipeline = await stats.read();
+        expect(pipeline.featureRows).toBe(EXPECTED_TRANSACTIONS);
+        expect(pipeline.transactions.count).toBe(EXPECTED_TRANSACTIONS);
+        expect(pipeline.transactions.amountCents).toBe(EXPECTED_TOTAL_AMOUNT_CENTS);
+        expect(pipeline.transactions.firstAt).toBe(received[0]?.occurredAt);
+        expect(pipeline.transactions.lastAt).toBe(received[received.length - 1]?.occurredAt);
+        expect(pipeline.dataset).toMatchObject({
+          featureVersion: FEATURE_VERSION,
+          fingerprint: REFERENCE_FINGERPRINT,
+          rowCount: EXPECTED_TRANSACTIONS,
+        });
+        expect(pipeline.ingest.processedEventCount).toBe(EXPECTED_TRANSACTIONS);
+
+        // The ledger's own count is what lag is measured against; simopt never
+        // reads this table, the test does.
+        const { rows: ledgerCounts } = await ledger.query<{ transactions: string }>(
+          'SELECT count(*)::text AS "transactions" FROM "Transaction"',
+        );
+        expect(computeLag(Number(ledgerCounts[0]?.transactions), pipeline.featureRows)).toBe(0);
+      } finally {
+        await stats.close();
+      }
 
       // The documented demo metrics, recomputed from the analytics rows with the
       // default policy: a feature drift that kept the row count intact would

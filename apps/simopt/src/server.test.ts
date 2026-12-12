@@ -16,6 +16,7 @@ const UNCONFIGURED: SimoptConfig = {
   controlDatabaseUrl: undefined,
   analyticsDatabaseUrl: undefined,
   queueDatabaseUrl: undefined,
+  ledgerUrl: undefined,
 };
 
 describe("simopt server without store URLs", () => {
@@ -78,6 +79,23 @@ describe("simopt server without store URLs", () => {
         ["analytics", false],
         ["queue", false],
       ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("serves the data summary route with the stable envelope when analytics is unset", async () => {
+    const app = buildServer(UNCONFIGURED, { logger: false });
+    try {
+      const response = await app.inject({ method: "GET", url: "/api/data/summary" });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({
+        error: {
+          code: "STORE_UNAVAILABLE",
+          message: "analytics store unavailable: ANALYTICS_DATABASE_URL is not set",
+        },
+      });
     } finally {
       await app.close();
     }

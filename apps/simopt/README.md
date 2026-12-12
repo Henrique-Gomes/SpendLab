@@ -5,17 +5,19 @@ Fastify service that owns `db-control` and `db-analytics` and connects to
 lag, policy and policy-version API, synchronous simulation, evaluation,
 optimization, health, drain, and reset.
 
-> **Status: phase 4.4 feature pipeline and parity.** `GET /health` is the only
-> route so far. `prisma/analytics/schema.prisma` and
-> `prisma/control/schema.prisma` (each with its initial migration) define the
+> **Status: phase 4.5 ingest watermark and lag.** `GET /health` and
+> `GET /api/data/summary` are the routes so far. `prisma/analytics/schema.prisma`
+> and `prisma/control/schema.prisma` (each with its initial migration) define the
 > `db-analytics` and `db-control` stores and their dedicated Prisma clients, and
 > `npm run db:generate:analytics` / `npm run db:migrate:analytics` plus
 > `npm run db:generate:control` / `npm run db:migrate:control` operate them. The
 > `TransactionCreated` v1 consumer reads `db-queue` in ordered micro-batches,
 > upserts `PolicyFeatureRow`, recomputes every computed feature column from the
-> persisted rows, and advances the `IngestState` watermark in one transaction;
-> watermark/lag reporting is 4.5, `POST /admin/drain` and `POST /admin/reset` are
-> 4.6, and the policy/simulation/optimization API is 4.7.
+> persisted rows, and advances the `IngestState` watermark in one transaction.
+> Health and the summary report the `FeatureMeta` dataset metadata, the ingest
+> watermark, the feature-row count, the ledger totals, and lag.
+> `POST /admin/drain` and `POST /admin/reset` are 4.6, and the
+> policy/simulation/optimization API is 4.7.
 
 ## Environment
 
@@ -24,12 +26,14 @@ optimization, health, drain, and reset.
 | `CONTROL_DATABASE_URL` | yes for a healthy service | — | `db-control` connection string (Compose: host port `5435`) |
 | `ANALYTICS_DATABASE_URL` | yes for a healthy service | — | `db-analytics` connection string (Compose: host port `5436`) |
 | `QUEUE_DATABASE_URL` | yes for a healthy service | — | `db-queue` connection string (Compose: host port `5434`); transport only |
+| `LEDGER_URL` | no | — | Ledger service base URL (e.g. `http://ledger:4010`); lag is measured against its totals. Unset or unreachable ⇒ ledger unknown, `lag: null` |
 | `PORT` | no | `4020` | HTTP port |
 | `HOST` | no | `127.0.0.1` | Bind interface. Compose sets `0.0.0.0`; nothing publishes ports yet |
 
 Store URLs are service-specific so one process never guesses which store a
 shared `DATABASE_URL` meant. Simopt never reads the ledger store: it compares
-against ledger totals through the ledger's API, not its database.
+against ledger totals through the ledger's `GET /health` over HTTP, not its
+database. `LEDGER_URL` is optional on purpose — see *Ingest watermark and lag*.
 
 ## Scripts
 
@@ -237,9 +241,11 @@ compares **every column of every feature row** with the reference dataset the
 ledger seed generates in memory (38 columns; only the storage-only `createdAt`
 is ignored). It also checks the 30,010 distinct rows, the dataset metadata
 (`FeatureMeta`: fingerprint `63ada325…d7fb`, seed, row count, label as-of,
-risk-engine version), the ingest watermark, and the documented demo metrics
-(57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost). It is
-skipped unless all three URLs are set:
+risk-engine version), the ingest watermark, the documented demo metrics
+(57.9% review, 11.8% bad approvals, 6.1% deny, $212,072 review cost), and — for
+task 4.5 — that the pipeline-state reader sees the same caught-up store with
+**zero lag** against the ledger's transaction count. It is skipped unless all
+three URLs are set:
 
 ```bash
 LEDGER_DATABASE_URL=$LEDGER_TEST_DATABASE_URL npm run db:migrate:ledger
@@ -257,41 +263,252 @@ the analytics store, so it cannot share a disposable store pair with the
 consumer integration suite (`npx vitest run apps/simopt/src/ingest` runs both
 files concurrently).
 
+### Pipeline-state integration suite
+
+`src/pipeline/pipeline.integration.test.ts` is the acceptance test for health and
+the data summary. It drives the real service against disposable
+`db-control`/`db-analytics`/`db-queue` stores and a **mock ledger** that serves the
+ledger's `GET /health` body, so lag is exercised through the same HTTP seam the
+split uses. It is skipped unless all three store URLs are set:
+
+```bash
+CONTROL_DATABASE_URL=$CONTROL_TEST_DATABASE_URL npm run db:migrate:control
+ANALYTICS_DATABASE_URL=$ANALYTICS_TEST_DATABASE_URL npm run db:migrate:analytics
+CONTROL_TEST_DATABASE_URL=postgresql://... \
+  ANALYTICS_TEST_DATABASE_URL=postgresql://... \
+  QUEUE_TEST_DATABASE_URL=postgresql://... \
+  npx vitest run apps/simopt/src/pipeline
+```
+
+Cases: health `200` with all three stores on an empty caught-up sandbox; summary
+and health reporting **positive lag** after events are published but before they
+are drained; **zero lag** plus caught-up dataset metadata, watermark, and
+processed count after the drain; an unreachable and an unset ledger reported as
+`unknown` with `lag: null` while the endpoint stays `200`; and health `503` when
+control, analytics, or the queue is unreachable. It truncates all three stores, so
+none of the URLs may point at the sandbox databases.
+
+## Ingest watermark and lag
+
+`IngestState` (single row, id `current`) is the pipeline watermark:
+
+| Field | Meaning |
+| --- | --- |
+| `lastProcessedEventAt` | Publication time of the newest event the consumer has fully applied. Advances monotonically (`GREATEST`), so a late batch cannot rewind it. |
+| `processedEventCount` | Applied **events**. A duplicate delivery counts again; the counter only increments. |
+| `lastEventId` | `eventId` of the event that carried `lastProcessedEventAt`. |
+| `updatedAt` | Last watermark write. |
+
+`FeatureMeta` (single row, id `current`) is the analytics dataset identity: feature
+version, deterministic fingerprint, seed, distinct row count, last transaction
+time, label as-of, and risk-engine version. It is `null` until the first batch
+lands.
+
+**Lag is defined as**
+
+```
+lag = max(0, ledger transactions − analytics feature rows)
+```
+
+i.e. the number of committed ledger transactions that have no analytics feature
+row yet — the undrained events. There is no separate "pending events" field
+because that is the same count. The processed-event counter is deliberately *not*
+used: duplicate deliveries inflate it, while the row count is idempotent by
+construction (one live `PolicyFeatureRow` per `transactionId`). Queue depth is not
+used either: failed jobs (`retryLimit: 0`, terminal) and never-published events are
+indistinguishable from the queue side.
+
+Consequences:
+
+- publishing events without draining shows a **positive** lag;
+- a complete drain shows **zero**, because the row count then equals the ledger
+  transaction count (asserted by the parity and pipeline-state suites);
+- a lost event is a *permanent* visible lag — the spec's "loss leaves a gap";
+- a feature-row surplus (a truncated ledger mid-reset) clamps to `0` instead of a
+  negative lag; both counts stay in the body;
+- **an unknown ledger reports `lag: null`, never `0`** — see below.
+
+### The ledger is a peer, not a store
+
+Simopt owns `db-control`, `db-analytics`, and (for queue operations) `db-queue`;
+it never reads `db-ledger`. Ledger totals come from the ledger service's
+`GET /health` body at `LEDGER_URL` (its only totals surface today), with a 2 s
+round-trip budget — the reads run in parallel with the analytics reads, so a dead
+ledger costs one timeout, not a cascade. A missing `LEDGER_URL`, a refused
+connection, a timeout, a non-200 answer, or a body without totals all resolve to
+`ledger.status: "unknown"` with the reason, and `lag: null`:
+
+- **health stays `200`** — the ledger is a peer, so its outage must not make the
+  simopt container unhealthy and restart-loop;
+- **lag is `null`, not `0`** — "unmeasured" and "caught up" must not look the same;
+- every ledger field is `null` and `ledger.error` carries the reason.
+
+Rejected alternatives: reading `db-ledger` directly (breaks store ownership);
+adding a `/totals` endpoint to the ledger in this task (more surface for a number
+the health body already carries); treating the ledger as a simopt store (couples
+the two services' health).
+
 ## `GET /health`
 
-Probes each store with `SELECT 1`: control and analytics database connectivity
-plus the queue connection. Skeleton-level only: dataset metadata, the ingest
-watermark, and lag are added by task 4.5.
+Probes each store with `SELECT 1` (control, analytics, queue) and, when all three
+answer, reads `db-analytics` (`FeatureMeta`, `IngestState`, feature-row count and
+totals) and the ledger totals in parallel. The probe and the reads are separate
+clients, so a slow ingest batch cannot starve health.
 
-`200` when every probe succeeds:
+`200` when every probe and the analytics reads succeed:
 
 ```json
 {
   "ok": true,
   "service": "simopt",
   "version": "0.1.0",
+  "control": "up",
+  "analytics": "up",
+  "queue": "up",
   "stores": [
     { "name": "control", "envVar": "CONTROL_DATABASE_URL", "ok": true, "latencyMs": 2 },
     { "name": "analytics", "envVar": "ANALYTICS_DATABASE_URL", "ok": true, "latencyMs": 2 },
     { "name": "queue", "envVar": "QUEUE_DATABASE_URL", "ok": true, "latencyMs": 1 }
-  ]
+  ],
+  "dataset": {
+    "featureVersion": "features-v1",
+    "fingerprint": "63ada325…d7fb",
+    "seed": 1337,
+    "rowCount": 30010,
+    "lastTransactionAt": "2025-11-30T23:56:00.000Z",
+    "labelAsOf": "2026-02-28T23:59:59.999Z",
+    "riskEngineVersion": "risk-engine-sim@1",
+    "calibration": null,
+    "updatedAt": "2026-01-02T03:04:05.000Z"
+  },
+  "ingest": {
+    "lastProcessedEventAt": "2025-11-30T23:56:01.000Z",
+    "processedEventCount": 30010,
+    "lastEventId": "8e0c…",
+    "updatedAt": "2026-01-02T03:04:05.000Z"
+  },
+  "featureRows": 30010,
+  "ledger": {
+    "status": "up",
+    "transactions": 30010,
+    "employees": 107,
+    "merchants": 207,
+    "departments": 8,
+    "totalAmountCents": 464058200,
+    "lastTransactionAt": "2025-11-30T23:56:00.000Z",
+    "seed": 1337,
+    "featureVersion": "features-v1",
+    "fingerprint": "63ada325…d7fb",
+    "rowCount": 30010,
+    "seededAt": "2026-01-02T03:04:05.000Z"
+  },
+  "lag": 0
 }
 ```
 
-`503` when any store URL is unset or any store is unreachable, with the failing
-stores named in `error`:
+An empty (never ingested) analytics store is healthy: `dataset: null`, a zeroed
+`ingest` block, `featureRows: 0`, and a lag equal to the ledger transaction count.
+`ingest` always uses the zero state instead of `null`, so consumers need no
+special case for a missing `IngestState` row.
+
+`503` when any of simopt's own stores is unset or unreachable, or when the
+analytics reads fail after the probe passed:
 
 ```json
 {
   "ok": false,
   "service": "simopt",
   "version": "0.1.0",
-  "error": "control store unavailable: CONTROL_DATABASE_URL is not set",
+  "control": "up",
+  "analytics": "up",
+  "queue": "down",
+  "error": "queue store unavailable: QUEUE_DATABASE_URL is not set",
   "stores": [
-    { "name": "control", "envVar": "CONTROL_DATABASE_URL", "ok": false, "latencyMs": 0, "error": "CONTROL_DATABASE_URL is not set" }
+    { "name": "control", "envVar": "CONTROL_DATABASE_URL", "ok": true, "latencyMs": 2 },
+    { "name": "analytics", "envVar": "ANALYTICS_DATABASE_URL", "ok": true, "latencyMs": 2 },
+    { "name": "queue", "envVar": "QUEUE_DATABASE_URL", "ok": false, "latencyMs": 0, "error": "QUEUE_DATABASE_URL is not set" }
   ]
 }
 ```
 
+A failure response reports store status only — no dataset, watermark, or lag, so a
+half-readable service never publishes numbers it could not read. The ledger being
+unknown is **not** a failure: that case is a `200` with `ledger.status: "unknown"`
+and `lag: null`.
+
 A missing store URL does not stop the process: the service boots, health reports
 that store as down, and it flips to `200` once all three stores are reachable.
+
+## `GET /api/data/summary`
+
+The data screen's read model (the Next rewrites of task 5.1 forward `/api/*`
+here). `200`:
+
+```json
+{
+  "dataset": {
+    "featureVersion": "features-v1",
+    "fingerprint": "63ada325…d7fb",
+    "seed": 1337,
+    "rowCount": 30010,
+    "lastTransactionAt": "2025-11-30T23:56:00.000Z",
+    "labelAsOf": "2026-02-28T23:59:59.999Z",
+    "riskEngineVersion": "risk-engine-sim@1",
+    "calibration": null,
+    "updatedAt": "2026-01-02T03:04:05.000Z"
+  },
+  "policy": null,
+  "transactions": {
+    "count": 30010,
+    "amountCents": 464058200,
+    "firstAt": "2025-01-02T08:00:00.000Z",
+    "lastAt": "2025-11-30T23:56:00.000Z",
+    "stories": 10
+  },
+  "featureRows": 30010,
+  "ingest": {
+    "lastProcessedEventAt": "2025-11-30T23:56:01.000Z",
+    "processedEventCount": 30010,
+    "lastEventId": "8e0c…",
+    "updatedAt": "2026-01-02T03:04:05.000Z"
+  },
+  "ledger": {
+    "status": "up",
+    "transactions": 30010,
+    "employees": 107,
+    "merchants": 207,
+    "departments": 8,
+    "totalAmountCents": 464058200,
+    "lastTransactionAt": "2025-11-30T23:56:00.000Z",
+    "seed": 1337,
+    "featureVersion": "features-v1",
+    "fingerprint": "63ada325…d7fb",
+    "rowCount": 30010,
+    "seededAt": "2026-01-02T03:04:05.000Z"
+  },
+  "lag": 0
+}
+```
+
+- `transactions` is the analytics store's own aggregate, not the ledger's:
+  `count` equals `featureRows` (one live row per delivered transaction), and
+  `firstAt`/`lastAt` are the occurrence window of the **present** rows.
+- `dataset` is `null` and every count is `0` before anything is ingested — a
+  missing seed is reported, never an error.
+- `policy` is a placeholder for the active policy block, which task 4.7 adds with
+  the control-plane read; it stays `null` so the data page can read one stable
+  shape.
+- The label-coverage fields the pre-split route derived (`labeledRows`,
+  `unknownRows`, `coverage`) are not part of this block: they are a page-level
+  derivation from `dataset.labelAsOf`, and task 5.2 adapts the data page when it
+  moves to the HTTP fetch helper.
+- `ledger.status: "unknown"` (with `lag: null` and every ledger total `null`)
+  means the ledger service could not be read; the analytics half of the summary is
+  still reported.
+
+Failures use the stable envelope `{ error: { code, message, details? } }`:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 503 | `STORE_UNAVAILABLE` | `ANALYTICS_DATABASE_URL` is unset or unreachable, or the reads fail. The summary is derived from analytics, so there is nothing honest to report without it. |
+| 500 | `SUMMARY_FAILED` | An unexpected failure while assembling the body. |

@@ -21,6 +21,16 @@ export const ANALYTICS_DATABASE_URL_VAR = "ANALYTICS_DATABASE_URL";
 /** Environment variable holding the queue database URL (db-queue, transport only). */
 export const QUEUE_DATABASE_URL_VAR = "QUEUE_DATABASE_URL";
 
+/**
+ * Environment variable holding the ledger service base URL (`http://ledger:4010`).
+ *
+ * Simopt never reads `db-ledger`: it asks the ledger service for the transaction
+ * totals lag is measured against. The URL is optional — an unset or unreachable
+ * ledger reports the ledger as unknown and lag as `null` instead of failing
+ * simopt's own health.
+ */
+export const LEDGER_URL_VAR = "LEDGER_URL";
+
 export interface SimoptConfig {
   /** Interface the HTTP server binds to. */
   host: string;
@@ -32,6 +42,8 @@ export interface SimoptConfig {
   analyticsDatabaseUrl: string | undefined;
   /** db-queue connection string; undefined when unset or empty. */
   queueDatabaseUrl: string | undefined;
+  /** Ledger service base URL (`LEDGER_URL`); undefined when unset or empty. */
+  ledgerUrl: string | undefined;
 }
 
 function readUrl(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -58,5 +70,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SimoptConfig {
     controlDatabaseUrl: readUrl(env, CONTROL_DATABASE_URL_VAR),
     analyticsDatabaseUrl: readUrl(env, ANALYTICS_DATABASE_URL_VAR),
     queueDatabaseUrl: readUrl(env, QUEUE_DATABASE_URL_VAR),
+    ledgerUrl: readUrl(env, LEDGER_URL_VAR),
   };
 }

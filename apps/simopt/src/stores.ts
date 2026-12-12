@@ -1,10 +1,11 @@
 /**
- * Store probes used by `GET /health`.
+ * Store probes used by `GET /health`, plus the lazily connected Postgres pool
+ * they and the read-only analytics statistics share.
  *
  * A probe is deliberately shallow: it runs `SELECT 1` against the store so the
  * health endpoint reports connectivity only. The queue probe checks that
  * db-queue accepts a Postgres connection; the pg-boss consumer lives in
- * `src/ingest/` and its watermark/lag reporting is still task 4.5.
+ * `src/ingest/`. The dataset/watermark/lag reads are `src/analytics/stats.ts`.
  */
 
 import { Pool } from "pg";
@@ -38,8 +39,24 @@ const PROBE_TIMEOUT_MS = 2_000;
 
 const IDLE_TIMEOUT_MS = 10_000;
 
-/** Clients per store: health probes are the only traffic in this phase. */
+/** Clients per store: health probes are the only traffic on this pool. */
 const POOL_SIZE = 2;
+
+/** Tunables a read-only pool can override (see `src/analytics/stats.ts`). */
+export interface PoolSettings {
+  /** Pool client ceiling; defaults to `POOL_SIZE`. */
+  max?: number;
+  /** Client-side query timeout; defaults to `PROBE_TIMEOUT_MS`. */
+  queryTimeoutMs?: number;
+}
+
+/** A connection pool that is created on first use and closable at shutdown. */
+export interface LazyPool {
+  /** The pool, created and cached on first call. Throws when the URL is unset. */
+  get(): Pool;
+  /** End the pool if it was ever created. Idempotent. */
+  close(): Promise<void>;
+}
 
 function describeError(error: unknown): string {
   if (error instanceof Error) {
@@ -49,20 +66,21 @@ function describeError(error: unknown): string {
 }
 
 /**
- * Create a lazily connected Postgres store probe.
+ * Create a lazily connected Postgres pool.
  *
  * A missing URL is not a startup failure: the service still boots and health
  * reports that store as down, which is what a container without its database
- * should look like.
+ * should look like. Nothing connects until `get()` is called.
  */
-export function createPostgresStore(
+export function createLazyPool(
   name: string,
   envVar: string,
   url: string | undefined,
-): Store {
+  settings: PoolSettings = {},
+): LazyPool {
   let pool: Pool | undefined;
 
-  function getPool(): Pool {
+  function get(): Pool {
     if (!url) {
       throw new Error(`${envVar} is not set`);
     }
@@ -70,12 +88,12 @@ export function createPostgresStore(
       pool = new Pool({
         connectionString: url,
         application_name: `spendlab-${name}`,
-        max: POOL_SIZE,
+        max: settings.max ?? POOL_SIZE,
         connectionTimeoutMillis: PROBE_TIMEOUT_MS,
         idleTimeoutMillis: IDLE_TIMEOUT_MS,
-        query_timeout: PROBE_TIMEOUT_MS,
+        query_timeout: settings.queryTimeoutMs ?? PROBE_TIMEOUT_MS,
       });
-      // An idle client error must not crash the process; the next probe
+      // An idle client error must not crash the process; the next query
       // reports the failure instead.
       pool.on("error", () => {});
     }
@@ -83,12 +101,32 @@ export function createPostgresStore(
   }
 
   return {
+    get,
+    async close(): Promise<void> {
+      const active = pool;
+      pool = undefined;
+      if (active) {
+        await active.end();
+      }
+    },
+  };
+}
+
+/** Create a Postgres store probe for `GET /health`. */
+export function createPostgresStore(
+  name: string,
+  envVar: string,
+  url: string | undefined,
+): Store {
+  const pool = createLazyPool(name, envVar, url);
+
+  return {
     name,
     envVar,
     async check(): Promise<StoreStatus> {
       const startedAt = performance.now();
       try {
-        await getPool().query(PROBE_QUERY);
+        await pool.get().query(PROBE_QUERY);
         return {
           name,
           envVar,
@@ -105,12 +143,6 @@ export function createPostgresStore(
         };
       }
     },
-    async close(): Promise<void> {
-      const active = pool;
-      pool = undefined;
-      if (active) {
-        await active.end();
-      }
-    },
+    close: () => pool.close(),
   };
 }
