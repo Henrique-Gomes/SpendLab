@@ -2,9 +2,9 @@
 
 ## 1. ClickHouse store and client
 
-- [ ] 1.1 Add the ClickHouse service to Compose with a healthcheck and the `policy_feature_rows` DDL (`ReplacingMergeTree`, order key `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')`, integer cents, low-cardinality labels); verify the table is created idempotently and the healthcheck passes.
-- [ ] 1.2 Add the ClickHouse client and a typed feature-row mapper to simopt; verify connection startup and the health probe.
-- [ ] 1.3 Add a bootstrap command for the ClickHouse DDL and document it; verify running it twice is idempotent.
+- [x] 1.1 Add the ClickHouse service to Compose with a healthcheck and the `policy_feature_rows` DDL (`ReplacingMergeTree`, order key `(feature_version, transaction_id)`, `DateTime64(3, 'UTC')`, integer cents, low-cardinality labels); verify the table is created idempotently and the healthcheck passes.
+- [x] 1.2 Add the ClickHouse client and a typed feature-row mapper to simopt; verify connection startup and the health probe.
+- [x] 1.3 Add a bootstrap command for the ClickHouse DDL and document it; verify running it twice is idempotent.
 
 ## 2. Consumer and read path
 

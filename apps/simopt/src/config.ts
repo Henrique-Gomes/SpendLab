@@ -2,9 +2,14 @@
  * Simulator/optimizer service configuration.
  *
  * Every value comes from the environment so the same image runs locally and in
- * the target Compose stack. The three stores are named explicitly: simopt owns
+ * the target Compose stack. The stores are named explicitly: simopt owns
  * db-control and db-analytics and talks to db-queue for queue operations only.
+ * ClickHouse is the target analytics store (`adopt-clickhouse-analytics` phase 1);
+ * its settings are optional so a config literal written before the swap still
+ * type-checks, and `loadConfig` resolves them from the environment.
  */
+
+import { loadClickHouseSettings, type ClickHouseSettings } from "./clickhouse/settings.js";
 
 /** Local development port for the simulator/optimizer service. */
 export const DEFAULT_PORT = 4020;
@@ -44,6 +49,13 @@ export interface SimoptConfig {
   queueDatabaseUrl: string | undefined;
   /** Ledger service base URL (`LEDGER_URL`); undefined when unset or empty. */
   ledgerUrl: string | undefined;
+  /**
+   * ClickHouse settings (`CLICKHOUSE_URL`, `CLICKHOUSE_DATABASE`,
+   * `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`). Optional in the type so callers
+   * that build a partial config keep compiling; an absent/empty URL means the
+   * ClickHouse probe is not registered.
+   */
+  clickhouse?: ClickHouseSettings;
 }
 
 function readUrl(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -71,5 +83,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): SimoptConfig {
     analyticsDatabaseUrl: readUrl(env, ANALYTICS_DATABASE_URL_VAR),
     queueDatabaseUrl: readUrl(env, QUEUE_DATABASE_URL_VAR),
     ledgerUrl: readUrl(env, LEDGER_URL_VAR),
+    clickhouse: loadClickHouseSettings(env),
   };
 }

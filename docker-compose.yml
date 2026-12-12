@@ -1,14 +1,21 @@
 name: spendlab
 
-# SpendLab stack (split phase 6.2): four stores, the ledger, simopt, the one-shot
-# init, and the web UI. Ledger and simopt publish no host ports; the browser
-# reaches them only through the Next rewrites on web:3000.
+# SpendLab stack (split phase 6.2 + adopt-clickhouse-analytics phase 1): four
+# Postgres stores, the ClickHouse analytics store, the ledger, simopt, the
+# one-shot init, and the web UI. Ledger and simopt publish no host ports; the
+# browser reaches them only through the Next rewrites on web:3000.
+#
+# ClickHouse is added in phase 1 of `adopt-clickhouse-analytics`: the service, its
+# volume, and the `policy_feature_rows` table exist and simopt probes it, but the
+# consumer and every read still use db-analytics Postgres until phase 2. Do not
+# remove db-analytics or its volume until the parity phase (3.3).
 #
 # Startup graph:
-#   db-ledger / db-queue / db-control / db-analytics  healthy
+#   db-ledger / db-queue / db-control / db-analytics / clickhouse  healthy
 #     -> ledger, simopt start (healthchecks fail until init has migrated them)
-#     -> init starts, migrates, seeds the ledger, waits for simopt health,
-#        drains, and seeds the baseline policy; then exits 0
+#     -> init starts, migrates the three Postgres chains, bootstraps ClickHouse,
+#        seeds the ledger, waits for simopt health, drains, and seeds the
+#        baseline policy; then exits 0
 #     -> web starts once init exited 0 and both services are healthy
 #
 # Deviation from the pre-split "init exits before services serve" wording: the
@@ -82,6 +89,37 @@ services:
       timeout: 3s
       retries: 30
 
+  # ClickHouse analytics feature store (adopt-clickhouse-analytics phase 1).
+  # `init` bootstraps the `policy_feature_rows` table idempotently; simopt probes
+  # the connection in /health. Reads and the consumer stay on db-analytics until
+  # phase 2, and db-analytics is removed only after the parity phase.
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8.62.8-alpine
+    environment:
+      # Development credentials, not secrets (same convention as the Postgres
+      # stores above and .env.example).
+      CLICKHOUSE_DB: spendlab
+      CLICKHOUSE_USER: spendlab
+      CLICKHOUSE_PASSWORD: spendlab
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      # HTTP interface: the Node client and `clickhouse-client --query` use it.
+      - "8123:8123"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      # ClickHouse's own client over the native port: it proves the server
+      # accepts authenticated queries, not just that the process is up.
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --user \"$${CLICKHOUSE_USER}\" --password \"$${CLICKHOUSE_PASSWORD}\" --query \"SELECT 1\"",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
+
   # --- services -----------------------------------------------------------
   ledger:
     build:
@@ -126,6 +164,12 @@ services:
       CONTROL_DATABASE_URL: postgresql://spendlab:spendlab@db-control:5432/spendlab_control?schema=public
       ANALYTICS_DATABASE_URL: postgresql://spendlab:spendlab@db-analytics:5432/spendlab_analytics?schema=public
       QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
+      # Analytics target (phase 1): probed by /health only; db-analytics above
+      # stays authoritative until the consumer/read swap in phase 2.
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: spendlab
+      CLICKHOUSE_USER: spendlab
+      CLICKHOUSE_PASSWORD: spendlab
       LEDGER_URL: http://ledger:4010
       NODE_ENV: production
       HOST: 0.0.0.0
@@ -136,6 +180,8 @@ services:
       db-analytics:
         condition: service_healthy
       db-queue:
+        condition: service_healthy
+      clickhouse:
         condition: service_healthy
       ledger:
         condition: service_started
@@ -163,6 +209,10 @@ services:
       QUEUE_DATABASE_URL: postgresql://spendlab:spendlab@db-queue:5432/spendlab_queue
       CONTROL_DATABASE_URL: postgresql://spendlab:spendlab@db-control:5432/spendlab_control?schema=public
       ANALYTICS_DATABASE_URL: postgresql://spendlab:spendlab@db-analytics:5432/spendlab_analytics?schema=public
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: spendlab
+      CLICKHOUSE_USER: spendlab
+      CLICKHOUSE_PASSWORD: spendlab
       SIMOPT_URL: http://simopt:4020
       INIT_HEALTH_WAIT_SECONDS: "300"
       INIT_DRAIN_TIMEOUT_SECONDS: "900"
@@ -174,6 +224,8 @@ services:
       db-control:
         condition: service_healthy
       db-analytics:
+        condition: service_healthy
+      clickhouse:
         condition: service_healthy
     restart: "no"
 
@@ -222,4 +274,7 @@ volumes:
   ledger-data:
   queue-data:
   control-data:
+  # Kept until the parity/removal phase (task 3.3): the Postgres analytics store
+  # is still authoritative in phase 1.
   analytics-data:
+  clickhouse-data:

@@ -41,7 +41,7 @@ Three deployables and four Postgres stores. Ownership is strict: each product st
 | `db-control` (Postgres, host 5435) | Policies, policy versions, the active pointer, and outcome-label records |
 | `db-analytics` (Postgres, host 5436) | Live `PolicyFeatureRow` rows, the ingest watermark, and analytics dataset metadata |
 
-`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine stays Postgres in this change; ClickHouse is the separate follow-up `adopt-clickhouse-analytics`.
+`packages/domain` and `packages/optimizer` hold the pure code; npm workspaces connect the packages. The analytics engine stays Postgres in this change; ClickHouse is the separate follow-up `adopt-clickhouse-analytics`. That follow-up's phase 1 is in place: Compose runs a `clickhouse` service (host 8123) with the `policy_feature_rows` schema and simopt probes it in health, but the consumer and every read still use `db-analytics` until phase 2.
 
 ## Hard rules
 
@@ -93,6 +93,7 @@ npm run db:generate              # ledger, control, and analytics Prisma clients
 npm run db:migrate               # the three migration chains, in that order
 npm run db:seed                  # ledger seed (alias of db:seed:ledger)
 npm run db:seed:simopt           # baseline policy; after db:seed:ledger and a drain
+npm run clickhouse:bootstrap     # create/verify the ClickHouse database and feature table (idempotent)
 openspec list --specs
 openspec validate --all
 docker compose up --build
@@ -113,8 +114,8 @@ Per-store: `db:{generate,migrate}:{ledger,control,analytics}` and `db:seed:ledge
 | `prisma/control` | Control schema and migration chain |
 | `prisma/analytics` | Analytics schema and migration chain |
 | `scripts/e2e.ts` | Golden path against the composed stack: health via the proxy, orchestrated reset with its drain, baseline/draft replays, optimizer, activation, final baseline reset |
-| `scripts/docker-init.sh` | One-shot Compose init: three migrations → ledger seed → drain → baseline policy |
-| `docker-compose.yml` | Eight services: four stores, ledger, simopt, one-shot init, web |
+| `scripts/docker-init.sh` | One-shot Compose init: three migrations → ClickHouse bootstrap → ledger seed → drain → baseline policy |
+| `docker-compose.yml` | Nine services: four Postgres stores, ClickHouse, ledger, simopt, one-shot init, web |
 | `Dockerfile` | Four final targets (`web`, `ledger`, `simopt`, `init`) over one shared build |
 | `.env.example` | Local store URLs, service URLs/ports, and the seed/drain order (development defaults, no secrets) |
 | `openspec/specs/` | Current behavior contract, one spec per capability |
@@ -149,8 +150,8 @@ Per-store: `db:{generate,migrate}:{ledger,control,analytics}` and `db:seed:ledge
 
 ## Local notes
 
-- Compose: `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, and `web` 3000; ledger and simopt are internal services reached through Next rewrites and publish no host ports. `docker compose up --build` runs all eight services, including the one-shot `init` (~3–4 min on a clean volume).
-- Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`) from one shared build stage. The web target uses `apps/web/.next/standalone/apps/web/server.js`; ledger and simopt ship `dist/server.js` plus their generated Prisma clients; init carries the migrations, seeds, `tsx`, and `curl`.
+- Compose: `db-ledger` 5433, `db-queue` 5434, `db-control` 5435, `db-analytics` 5436, `clickhouse` 8123, and `web` 3000; ledger and simopt are internal services reached through Next rewrites and publish no host ports. `docker compose up --build` runs all nine services, including the one-shot `init` (~3–4 min on a clean volume).
+- Dockerfile: four targets (`init`, `web`, `ledger`, `simopt`) from one shared build stage. The web target uses `apps/web/.next/standalone/apps/web/server.js`; ledger and simopt ship `dist/server.js` plus their generated Prisma clients (simopt also needs the external `@clickhouse/client`); init carries the migrations, seeds, the ClickHouse bootstrap, `tsx`, and `curl`.
 - Reset is orchestrated across ledger and simopt: purge the queue, truncate analytics, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger, republish, and drain synchronously (~2 min for 30k rows). Drafts and activations are lost; the seeded dataset and baseline policy come back.
 - Local values live in `.env.example` (development defaults; loaded with `set -a; . ./.env.example; set +a`). Compose supplies its own values and never reads the file.
 - The old async scaffold was deleted. Do not reintroduce `Run`, `RunDecision`, snapshots, or a worker for simulation and optimization.

@@ -40,6 +40,10 @@ optimization, health, drain, and reset.
 | `CONTROL_DATABASE_URL` | yes for a healthy service | — | `db-control` connection string (Compose: host port `5435`) |
 | `ANALYTICS_DATABASE_URL` | yes for a healthy service | — | `db-analytics` connection string (Compose: host port `5436`) |
 | `QUEUE_DATABASE_URL` | yes for a healthy service | — | `db-queue` connection string (Compose: host port `5434`); transport only |
+| `CLICKHOUSE_URL` | no (phase 1) | — | ClickHouse HTTP endpoint (Compose: host port `8123`). Unset ⇒ no ClickHouse probe is registered |
+| `CLICKHOUSE_DATABASE` | no | `spendlab` | ClickHouse database the bootstrap creates and the client targets |
+| `CLICKHOUSE_USER` | no | client default | ClickHouse user; Compose and `.env.example` use the development user `spendlab` |
+| `CLICKHOUSE_PASSWORD` | no | — | ClickHouse password; Compose and `.env.example` use the development password `spendlab` |
 | `LEDGER_URL` | no | — | Ledger service base URL (e.g. `http://ledger:4010`); lag is measured against its totals. Unset or unreachable ⇒ ledger unknown, `lag: null` |
 | `PORT` | no | `4020` | HTTP port |
 | `HOST` | no | `127.0.0.1` | Bind interface. Compose sets `0.0.0.0`; nothing publishes ports yet |
@@ -62,6 +66,7 @@ npm run db:migrate:analytics   # prisma migrate deploy against ANALYTICS_DATABAS
 npm run db:generate:control    # generate the control Prisma client
 npm run db:migrate:control     # prisma migrate deploy against CONTROL_DATABASE_URL
 npm run db:seed:simopt         # seed pol_corp_spend/pv_baseline from the drained analytics store
+npm run clickhouse:bootstrap   # create/verify the ClickHouse database + policy_feature_rows table
 ```
 
 Or from `apps/simopt`: `npm run dev`, `npm run build`, `npm run typecheck`,
@@ -91,6 +96,44 @@ from the `TransactionCreated` v1 payload plus previously persisted rows. Outcome
 labels (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) are stored
 for metrics and optimizer scoring only and never enter `PolicyContext` or the
 evaluator; `riskScore` is report-only.
+
+## ClickHouse client and bootstrap (phase 1)
+
+`adopt-clickhouse-analytics` moves the feature store to ClickHouse. Phase 1 adds
+the store, client, schema, and bootstrap; **the consumer and every read still use
+the `db-analytics` Prisma adapter above** until phase 2.
+
+`src/clickhouse/` is self-contained:
+
+| Module | Contents |
+| --- | --- |
+| `settings.ts` | `CLICKHOUSE_URL`/`_DATABASE`/`_USER`/`_PASSWORD` resolution; an empty URL means "unconfigured" |
+| `ddl.ts` | The single column list, `CREATE DATABASE IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS spendlab.policy_feature_rows`, and the `system.*` inspection statements the bootstrap verifies with |
+| `mapper.ts` | `FeatureRowInput` ↔ snake_case `ClickHouseFeatureRow`; `DateTime64(3, 'UTC')` text is formatted/parsed as UTC (a space-separated value is **not** read as local time), and nullable columns round-trip |
+| `client.ts` | Lazily connected `@clickhouse/client` (`@clickhouse/client` is a production dependency, external to the esbuild bundle), a `SELECT 1` probe bounded at 2 s, and the executor seam the bootstrap uses |
+| `bootstrap.ts` | `bootstrapClickHouse()` plus the `npm run clickhouse:bootstrap` CLI |
+
+The table is `ReplacingMergeTree` ordered by `(feature_version, transaction_id)`,
+with `DateTime64(3, 'UTC')` timestamps, integer cents, low-cardinality label
+columns, and the store-managed `created_at`. It is derived and rebuildable: no
+snapshot, dataset version, or backup artifact exists.
+
+The bootstrap creates the database and table with `IF NOT EXISTS` and then reads
+back the engine, sort key, and column types; a mismatched existing table raises
+`ClickHouseSchemaError` listing the drift instead of silently adopting it. Running
+it twice is harmless (the second run issues two no-op statements and verifies).
+`init` runs it after the Prisma migrations, and an operator runs it directly:
+
+```bash
+CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_DATABASE=spendlab \
+  CLICKHOUSE_USER=spendlab CLICKHOUSE_PASSWORD=spendlab \
+  npm run clickhouse:bootstrap
+```
+
+`GET /health` gains a `clickhouse: { name, envVar, ok, latencyMs, error? }` block
+when `CLICKHOUSE_URL` is set. It is **advisory in this phase**: a failed probe is
+reported but does not change the status code, because no read or write depends on
+ClickHouse yet. Phase 2 makes it authoritative.
 
 The schema generates its own Prisma client into `apps/simopt/generated/analytics`
 (gitignored) instead of the root `node_modules/@prisma/client` or the ledger
@@ -370,6 +413,12 @@ Probes each store with `SELECT 1` (control, analytics, queue) and, when all thre
 answer, reads `db-analytics` (`FeatureMeta`, `IngestState`, feature-row count and
 totals) and the ledger totals in parallel. The probe and the reads are separate
 clients, so a slow ingest batch cannot starve health.
+
+When `CLICKHOUSE_URL` is set, the response also carries a `clickhouse` block with
+`{ name, envVar, ok, latencyMs, error? }` from the same `SELECT 1` probe. Phase 1
+treats it as advisory — it is reported on both the 200 and 503 bodies and never
+changes the status code, because the Postgres analytics store is still what every
+read and the consumer use.
 
 `200` when every probe and the analytics reads succeed:
 

@@ -18,7 +18,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "npm run typecheck && npm run bundle",
-    "bundle": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node22 --sourcemap --outfile=dist/server.js --external:fastify --external:pg --external:pg-boss --external:zod --external:@prisma/client --external:#prisma --external:#prisma/*",
+    "bundle": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node22 --sourcemap --outfile=dist/server.js --external:fastify --external:pg --external:pg-boss --external:zod --external:@prisma/client --external:@clickhouse/client --external:#prisma --external:#prisma/*",
     "typecheck": "npm run db:generate && tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
     "db:generate": "npm run db:generate:analytics && npm run db:generate:control",
@@ -29,9 +29,11 @@
     "db:migrate:control": "prisma migrate deploy --schema ../../prisma/control/schema.prisma",
     "db:migrate:control:dev": "prisma migrate dev --schema ../../prisma/control/schema.prisma",
     "predb:seed": "npm run db:generate",
-    "db:seed": "tsx src/seed/main.ts"
+    "db:seed": "tsx src/seed/main.ts",
+    "clickhouse:bootstrap": "tsx src/clickhouse/bootstrap.ts"
   },
   "dependencies": {
+    "@clickhouse/client": "^1.26.0",
     "@prisma/client": "^6.19.3",
     "@spendlab/domain": "*",
     "@spendlab/optimizer": "*",

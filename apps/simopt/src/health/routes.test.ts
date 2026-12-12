@@ -139,6 +139,7 @@ const apps: FastifyInstance[] = [];
 function buildApp(
   options: {
     stores?: Store[];
+    clickhouse?: Store;
     stats?: FakeStats;
     ledger?: ReturnType<typeof fakeLedger>;
   } = {},
@@ -148,6 +149,7 @@ function buildApp(
     service: "simopt",
     version: "0.1.0",
     stores: options.stores ?? stores(),
+    ...(options.clickhouse === undefined ? {} : { clickhouse: options.clickhouse }),
     stats: (options.stats ?? fakeStats()).reader,
     ledger: (options.ledger ?? fakeLedger()).ledger,
   });
@@ -288,6 +290,51 @@ describe("GET /health", () => {
     expect(body.dataset).toBeNull();
     expect(body.featureRows).toBe(0);
     expect(body.lag).toBe(30_010);
+  });
+
+  it("reports the ClickHouse probe without changing the required-store contract", async () => {
+    const app = buildApp({ clickhouse: fakeStore("clickhouse", "CLICKHOUSE_URL") });
+
+    const response = await app.inject({ method: "GET", url: "/health" });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as HealthBody;
+    expect(body.ok).toBe(true);
+    expect(body.clickhouse).toEqual({
+      name: "clickhouse",
+      envVar: "CLICKHOUSE_URL",
+      ok: true,
+      latencyMs: 2,
+    });
+    // ClickHouse is not part of the three required-store details.
+    expect(body.stores.map((store) => store.name)).toEqual(["control", "analytics", "queue"]);
+  });
+
+  it("reports a down ClickHouse probe without failing health while db-analytics is authoritative", async () => {
+    const app = buildApp({
+      clickhouse: fakeStore("clickhouse", "CLICKHOUSE_URL", {
+        ok: false,
+        error: "connect ECONNREFUSED 127.0.0.1:8123",
+      }),
+    });
+
+    const response = await app.inject({ method: "GET", url: "/health" });
+
+    // Phase 1 keeps the Postgres analytics store authoritative, so a ClickHouse
+    // outage is visible but must not turn the service unhealthy.
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as HealthBody;
+    expect(body.ok).toBe(true);
+    expect(body.clickhouse?.ok).toBe(false);
+    expect(body.clickhouse?.error).toContain("ECONNREFUSED");
+  });
+
+  it("omits the ClickHouse block when the store is not configured", async () => {
+    const app = buildApp();
+
+    const body = (await app.inject({ method: "GET", url: "/health" })).json() as HealthBody;
+
+    expect(body.clickhouse).toBeUndefined();
   });
 
   it("reports every store down with 503 when no URL is configured", async () => {

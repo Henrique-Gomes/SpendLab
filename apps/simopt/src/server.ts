@@ -14,6 +14,10 @@
  * - the policy API (`src/policies/`), synchronous `POST /api/simulate`,
  *   `GET /api/evaluate`, and `POST /api/optimize` (`src/sim/`) read policies from
  *   `db-control` and feature rows from `db-analytics`;
+ * - the ClickHouse client (`src/clickhouse/`) is initialized and probed by
+ *   `/health` but is not on any read or write path yet: phase 1 of
+ *   `adopt-clickhouse-analytics` adds the store and the client, phase 2 moves the
+ *   consumer and the reads;
  * - `POST /admin/drain` processes everything queued synchronously
  *   (`src/admin/drain.ts`), and `POST /admin/reset` plus `POST /api/data/reset`
  *   run the two-service reset (`src/admin/reset.ts`).
@@ -37,6 +41,8 @@ import { createQueuePurger } from "./admin/queue.js";
 import { createResetService } from "./admin/reset.js";
 import { registerAdminRoutes } from "./admin/routes.js";
 import { createAnalyticsStatsStore } from "./analytics/stats.js";
+import { createClickHouseStore } from "./clickhouse/client.js";
+import { loadClickHouseSettings } from "./clickhouse/settings.js";
 import { loadConfig, type SimoptConfig } from "./config.js";
 import { registerDataRoutes } from "./data/routes.js";
 import { registerErrorEnvelope } from "./http/errors.js";
@@ -101,6 +107,21 @@ export function buildService(
     createPostgresStore("queue", "QUEUE_DATABASE_URL", config.queueDatabaseUrl),
   ];
 
+  // The ClickHouse analytics store added by `adopt-clickhouse-analytics` phase 1.
+  // It is probed for /health but is not yet on any read or write path: the
+  // Postgres db-analytics adapter below stays authoritative until phase 2. A
+  // missing CLICKHOUSE_URL simply means no probe is registered.
+  const clickhouseSettings = config.clickhouse ?? loadClickHouseSettings({});
+  const clickhouse = createClickHouseStore(clickhouseSettings, {
+    application: "spendlab-simopt",
+  });
+  if (clickhouse.configured) {
+    app.log.info(
+      { database: clickhouseSettings.database, url: clickhouseSettings.url },
+      "clickhouse client configured; analytics reads and ingestion stay on db-analytics in this phase",
+    );
+  }
+
   // The analytics writer and the health/summary reads are separate clients: a
   // batch upsert must not starve (or be starved by) a read of the pipeline state.
   const featureStore = createPrismaFeatureStore({
@@ -158,6 +179,7 @@ export function buildService(
     await ingestion.stop();
     await Promise.all([
       ...stores.map((store) => store.close()),
+      clickhouse.close(),
       featureStore.close(),
       statsStore.close(),
       controlStore.close(),
@@ -172,6 +194,7 @@ export function buildService(
     service: SERVICE_NAME,
     version: SERVICE_VERSION,
     stores,
+    ...(clickhouse.configured ? { clickhouse } : {}),
     stats: statsStore,
     ledger: ledgerClient,
   });

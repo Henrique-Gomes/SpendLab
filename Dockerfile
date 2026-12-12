@@ -11,10 +11,14 @@
 #           `#prisma`, and the runtime externals (fastify, pg, pg-boss).
 #   simopt  The same shape for `apps/simopt`: bundled `dist/server.js`, both
 #           generated clients (`apps/simopt/generated/{control,analytics}`),
-#           `#prisma/*` aliases, and fastify, pg, pg-boss, zod.
+#           `#prisma/*` aliases, and the runtime externals (fastify, pg, pg-boss,
+#           zod, @clickhouse/client). The ClickHouse client is external because the
+#           workspace install below puts it in node_modules; phase 1 only probes
+#           it, phase 2 adds the inserts and reads.
 #   init    One-shot migrations + seeds: the Prisma CLI (migrations), `tsx` (the
-#           seed entrypoints run TypeScript sources), the generated clients, and
-#           `curl` to wait for simopt and to call `POST /admin/drain`.
+#           seed entrypoints and the ClickHouse bootstrap run TypeScript sources),
+#           the generated clients, `curl` to wait for simopt and to call
+#           `POST /admin/drain`, and `@clickhouse/client` for the bootstrap.
 #
 # The web rewrites are compiled into the Next build (see `apps/web/next.config.ts`),
 # so `SIMOPT_URL` / `LEDGER_URL` are build args here and are also set as runtime
@@ -138,7 +142,9 @@ EXPOSE 4010
 CMD ["node", "apps/ledger/dist/server.js"]
 
 # ---------------------------------------------------------------------------
-# Simopt runtime: same pattern, with both generated clients and zod.
+# Simopt runtime: same pattern, with both generated clients, zod, and the
+# ClickHouse client (a production dependency since adopt-clickhouse-analytics
+# phase 1; the bundle leaves it external, so it must be installed here).
 # ---------------------------------------------------------------------------
 FROM node:22-alpine AS simopt
 
@@ -169,9 +175,10 @@ EXPOSE 4020
 CMD ["node", "apps/simopt/dist/server.js"]
 
 # ---------------------------------------------------------------------------
-# Init: one-shot. Migrations, the ledger seed, the simopt drain, and the
-# baseline policy seed all run from this image, so it needs the Prisma CLI, tsx,
-# the sources, the generated clients, and an HTTP client.
+# Init: one-shot. Migrations, the ClickHouse bootstrap, the ledger seed, the
+# simopt drain, and the baseline policy seed all run from this image, so it needs
+# the Prisma CLI, tsx, the sources, the generated clients, the ClickHouse client,
+# and an HTTP client.
 # ---------------------------------------------------------------------------
 FROM base AS init
 

@@ -25,12 +25,18 @@
  * `src/pipeline/state.ts` for the lag definition and
  * `src/ledger/client.ts` for the client contract.
  *
+ * ClickHouse (`CLICKHOUSE_URL`) is probed too, and its detail is reported as
+ * `clickhouse`. In `adopt-clickhouse-analytics` phase 1 the store is initialized
+ * and visible but not yet on a read or write path — `db-analytics` Postgres is
+ * still authoritative — so a failed ClickHouse probe is reported **without**
+ * turning the service unhealthy. Phase 2 makes it a required store.
+ *
  * Status contract:
- * - 200 `{ ok: true, control, analytics, queue, stores, dataset, ingest,
- *   featureRows, ledger, lag }`
- * - 503 `{ ok: false, control, analytics, queue, error, stores }` when one of
- *   simopt's own stores is unset or unreachable, or when the analytics reads
- *   fail after the probe passed.
+ * - 200 `{ ok: true, control, analytics, queue, clickhouse?, stores, dataset,
+ *   ingest, featureRows, ledger, lag }`
+ * - 503 `{ ok: false, control, analytics, queue, clickhouse?, error, stores }`
+ *   when one of simopt's required stores is unset or unreachable, or when the
+ *   analytics reads fail after the probe passed.
  *
  * The dataset is reported as it is: an empty (never ingested) analytics store is
  * a *healthy* service with `dataset: null`, zero counters, and — once the ledger
@@ -67,6 +73,12 @@ export interface HealthBody {
   queue: StoreHealth;
   /** Per-store detail, in probe order: control, analytics, queue. */
   stores: StoreStatus[];
+  /**
+   * ClickHouse connectivity detail, present when `CLICKHOUSE_URL` is configured.
+   * Advisory in this phase: it never decides the status code because no read or
+   * write uses the store yet.
+   */
+  clickhouse?: StoreStatus;
   /** `FeatureMeta`; `null` until the first batch is applied. Present on a 200. */
   dataset?: DatasetMetadata | null;
   /** `IngestState` watermark and counters. Present on a 200. */
@@ -87,6 +99,12 @@ export interface HealthRouteDeps {
   version: string;
   /** The stores to probe: control, analytics, queue. */
   stores: readonly Store[];
+  /**
+   * Optional ClickHouse probe, registered when `CLICKHOUSE_URL` is set. It is
+   * reported but does not gate the response while phase 1 keeps db-analytics
+   * authoritative.
+   */
+  clickhouse?: Store;
   /** Analytics totals and watermark reader, used only when every probe passed. */
   stats: { read(): Promise<AnalyticsStats> };
   /** Ledger totals client; never throws and never fails the endpoint. */
@@ -117,7 +135,13 @@ async function settleStats(
  */
 export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps): void {
   app.get("/health", async (_request, reply) => {
-    const statuses = await Promise.all(deps.stores.map((store) => store.check()));
+    // ClickHouse is probed beside the required stores but is advisory in this
+    // phase: its result is reported, never added to `failed`.
+    const [statuses, clickhouse] = await Promise.all([
+      Promise.all(deps.stores.map((store) => store.check())),
+      deps.clickhouse?.check(),
+    ]);
+    const clickhouseField = clickhouse === undefined ? {} : { clickhouse };
     const failed = statuses.filter((status) => !status.ok);
 
     if (failed.length > 0) {
@@ -132,6 +156,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
           .map((status) => `${status.name} store unavailable: ${status.error ?? "unknown error"}`)
           .join("; "),
         stores: statuses,
+        ...clickhouseField,
       };
       return reply.code(503).send(body);
     }
@@ -150,6 +175,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
         queue: storeHealth(statuses, QUEUE_STORE_NAME),
         error: `${ANALYTICS_STORE_NAME} store unavailable: ${describeError(stats.error)}`,
         stores: statuses,
+        ...clickhouseField,
       };
       return reply.code(503).send(body);
     }
@@ -163,6 +189,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: HealthRouteDeps
       analytics: storeHealth(statuses, ANALYTICS_STORE_NAME),
       queue: storeHealth(statuses, QUEUE_STORE_NAME),
       stores: statuses,
+      ...clickhouseField,
       dataset: state.dataset,
       ingest: state.ingest,
       featureRows: state.featureRows,
