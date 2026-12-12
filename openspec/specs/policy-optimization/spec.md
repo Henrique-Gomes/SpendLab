@@ -141,12 +141,12 @@ The search SHALL start from the baseline, try each selected knob's toggle or plu
 
 ### Requirement: Result reports the full optimization contract
 
-The response SHALL include baseline and candidate configurations with train, validation, and full metrics; the candidate hash; score; feasibility with review reductions and guardrail deltas; policy diffs; flips; history; warnings; budget; selected knob ids; thresholds; seed; algorithm version; and dataset metadata. The baseline score SHALL be 100, and the candidate score SHALL be the candidate full-dataset review rate divided by the baseline full-dataset review rate times 100.
+The response SHALL include baseline/candidate configs with train/validation/full metrics; hash; score; feasibility/reductions/deltas; diffs; flips; history; warnings; budget; knobs; thresholds; seed; algorithm version; and dataset metadata with transaction/outcome watermarks and lags. The baseline score SHALL be 100; the candidate review score SHALL be candidate/baseline full-dataset review rate × 100.
 
 #### Scenario: Result can be replayed
 
 - **WHEN** a client inspects a successful result
-- **THEN** it can identify the baseline, candidate config, dataset, watermark, seed, algorithm version, and budget
+- **THEN** it can identify the baseline, candidate config, dataset, transaction/outcome watermarks, seed, algorithm version, and budget
 
 #### Scenario: Candidate score is normalized to the baseline
 
@@ -155,8 +155,8 @@ The response SHALL include baseline and candidate configurations with train, val
 
 #### Scenario: Stale analytics is visible
 
-- **WHEN** ingestion lags during an optimization
-- **THEN** the result reports the watermark and lag used for the search
+- **WHEN** transaction or outcome ingestion lags during an optimization
+- **THEN** the result reports both watermarks/lags used for the search
 
 ### Requirement: Feasibility is reported explicitly
 
@@ -259,26 +259,36 @@ The optimizer SHALL return 404 for an unknown baseline version, 422 when the dat
 
 ### Requirement: Optimizer uses matured labels
 
-The optimizer SHALL restrict search and validation to rows whose label has matured at `labelAsOf`. Immature and unknown rows SHALL be excluded from guardrails and metrics. The request SHALL accept an optional label date and default it to 2026-02-28.
+The optimizer SHALL derive labels from the ClickHouse `transaction_outcomes` replica and restrict search and validation to rows whose label has matured at `labelAsOf`. Unknown rows SHALL be excluded from guardrails and scoring. When the matured labeled population is insufficient, it SHALL return 422 with `INSUFFICIENT_LABELED_DATA`.
 
 #### Scenario: Immature rows are excluded
 
 - **WHEN** the label date leaves some rows unknown
-- **THEN** those rows are excluded from the search and its metrics
+- **THEN** the optimizer evaluates only matured rows
 
 #### Scenario: Default date matches the fixture
 
 - **WHEN** a request omits the label date
 - **THEN** the optimizer uses 2026-02-28
 
+#### Scenario: Insufficient labels are rejected
+
+- **WHEN** fewer matured labeled rows exist than the minimum
+- **THEN** the optimizer returns 422
+
+#### Scenario: Label metadata is returned
+
+- **WHEN** an optimization completes
+- **THEN** the result reports `labelAsOf`, labeled rows, unknown rows, coverage, and the outcome watermark/lag used
+
 ### Requirement: Optimizer reports label metadata
 
-The result and dataset metadata SHALL report `labelAsOf`, labeled rows, unknown rows, and coverage. These values SHALL identify the label population used for the search.
+The result and dataset metadata SHALL report `labelAsOf`, labeled rows, unknown rows, coverage, the outcome watermark, and the outcome lag. These values SHALL identify the label population and outcome replica state used for the search.
 
 #### Scenario: Result reports label state
 
 - **WHEN** an optimization completes
-- **THEN** the result includes `labelAsOf`, labeled rows, unknown rows, and coverage
+- **THEN** the result includes `labelAsOf`, labeled rows, unknown rows, coverage, and outcome state
 
 #### Scenario: Changing the date changes the population
 

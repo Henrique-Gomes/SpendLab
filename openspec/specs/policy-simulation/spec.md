@@ -36,7 +36,7 @@ The request SHALL accept a required `policyVersionId`, an optional `baselineVers
 
 ### Requirement: Rows are pinned by feature version and cutoff
 
-The simulator SHALL read only rows from ClickHouse matching the dataset's current `featureVersion` and occurring within the requested range, using `FINAL` or an equivalent dedupe. `asOf` SHALL default to the dataset's last ingested transaction time, `to` SHALL be capped at `asOf`, and `from` SHALL be optional. Rows SHALL be ordered by occurrence time ascending. The deduplicated rows present at request time SHALL define the analytics state.
+The simulator SHALL read `FINAL` feature rows matching the current `featureVersion` and requested range from ClickHouse, plus the matching `FINAL` outcome rows from the replica. `asOf` SHALL default to the last ingested transaction time; `to` SHALL be capped at `asOf`; `from` SHALL be optional. Rows SHALL be ordered by occurrence time; the deduplicated rows plus outcomes SHALL define the replay state.
 
 #### Scenario: Cutoff excludes later rows
 
@@ -60,17 +60,17 @@ The simulator SHALL read only rows from ClickHouse matching the dataset's curren
 
 #### Scenario: FINAL dedupe defines the rows
 
-- **WHEN** duplicate rows exist before a background merge
-- **THEN** the `FINAL` view supplies one row per transaction to the replay
+- **WHEN** duplicate feature or outcome rows exist before a background merge
+- **THEN** the `FINAL` views supply one logical row per key to the replay
 
 ### Requirement: Response includes dataset and version context
 
-The response SHALL include the candidate policy version, the optional baseline version, and dataset metadata: feature version, fingerprint, row count, `asOf`, `from`, `to`, ingest watermark, and lag. This context SHALL identify the exact data and policy versions used for the replay.
+The response SHALL include the candidate policy version, the optional baseline version, and dataset metadata: feature version, fingerprint, row count, `asOf`, `from`, `to`, transaction watermark/lag, outcome watermark/lag, and label coverage. This context SHALL identify the data, outcome, and policy versions used.
 
 #### Scenario: Dataset context is present
 
 - **WHEN** a simulation succeeds
-- **THEN** the response names the feature version, fingerprint, row count, cutoffs, watermark, and lag
+- **THEN** the response names the feature version, fingerprint, row count, cutoffs, both watermarks/lags, and coverage
 
 #### Scenario: Baseline context is present when requested
 
@@ -93,7 +93,7 @@ The response SHALL report total transactions and counts and rates for allow, rev
 
 ### Requirement: Risk metrics are returned
 
-The response SHALL report bad approvals, bad-approval amount, and bad-approval rate, where a bad approval is a matured bad-labeled transaction that was allowed and the rate divides by matured allows. It SHALL report false rejections and false-rejection rate, where a false rejection is a matured clean-labeled transaction that was reviewed or denied and the rate divides by matured rows. It SHALL report `labelAsOf`, labeled rows, unknown rows, and coverage.
+The response SHALL derive labels from `transaction_outcomes` and report bad approvals, bad-approval amount, bad-approval rate, false rejections, false-rejection rate, `labelAsOf`, labeled rows, unknown rows, and coverage. Unknown labels SHALL be excluded from label-dependent rates.
 
 #### Scenario: Bad-approval rate uses allows as the denominator
 
@@ -126,7 +126,7 @@ The response SHALL report review cost as $12 per review plus $2 per deny, review
 
 ### Requirement: Compact decisions cover every evaluated row
 
-The response SHALL include one compact decision per evaluated row with transaction, employee, department, and merchant identity; amount; action; review tier; reason; primary hit; matched-hit count; baseline action; changed flag; story flag; label fields (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`); and risk-engine score fields (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`). The compact form SHALL be sufficient for the table without a second query per row.
+The response SHALL include one compact decision per evaluated row with transaction/employee/merchant identity, amount, action, reason, hits, baseline action, changed/story flags, label fields (`riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`) derived from the outcome replica, and the report-only risk-engine fields. The compact form SHALL be sufficient for the table without a second query per row.
 
 #### Scenario: Table can render from the response
 
@@ -136,7 +136,7 @@ The response SHALL include one compact decision per evaluated row with transacti
 #### Scenario: Comparison fields are present
 
 - **WHEN** a baseline is supplied
-- **THEN** each compact decision includes the baseline action and whether the action changed
+- **THEN** each compact decision includes the baseline action and changed flag
 
 ### Requirement: Flips summarize action changes
 
@@ -196,11 +196,11 @@ The simulator screen SHALL let the operator choose a policy version, optionally 
 
 ### Requirement: Simulation is deterministic
 
-For the same analytics rows, feature version, cutoff, policy versions, and cutoff, the simulator SHALL produce identical decisions, metrics, and flips. No wall-clock time or randomness SHALL affect the result.
+For the same feature rows, outcome replica state, feature version, cutoff, and policy versions, the simulator SHALL produce identical decisions, metrics, and flips. No wall-clock time or randomness SHALL affect the result.
 
 #### Scenario: Repeat request is identical
 
-- **WHEN** the same simulation request is sent twice against unchanged analytics rows
+- **WHEN** the same simulation request is sent twice against unchanged feature/outcome rows
 - **THEN** the decisions and metrics are identical
 
 #### Scenario: Baseline comparison is symmetric
@@ -210,8 +210,8 @@ For the same analytics rows, feature version, cutoff, policy versions, and cutof
 
 #### Scenario: Changed analytics state is a different input
 
-- **WHEN** ingestion has advanced between two requests
-- **THEN** the results may differ and each response identifies its own watermark
+- **WHEN** transaction or outcome ingestion advances between requests
+- **THEN** the results may differ and each response identifies its own watermarks
 
 ### Requirement: Single-transaction builder
 
@@ -236,3 +236,27 @@ The simulator SHALL provide a builder that lets an operator choose a policy vers
 
 - **WHEN** the operator opens the simulator
 - **THEN** a link to the single-transaction builder is available
+
+### Requirement: Decision drawer records outcomes
+
+The simulator decision drawer SHALL offer Record outcome for the selected transaction, with its id prefilled and the data-screen form fields. It SHALL submit to the ledger outcome endpoint and show the accepted response and outcome lag while preserving the current result. A re-run SHALL show the derived label/metrics; the action SHALL NOT auto-evaluate a policy or mutate the current result.
+
+#### Scenario: Drawer offers feedback
+
+- **WHEN** the operator opens a decision
+- **THEN** a Record outcome action is available with the transaction id prefilled
+
+#### Scenario: Feedback is accepted
+
+- **WHEN** the operator submits a valid outcome from the drawer
+- **THEN** the accepted result and outcome lag are shown without mutating the current simulation result
+
+#### Scenario: Re-run shows the derived label
+
+- **WHEN** the outcome replica catches up and the simulation is re-run
+- **THEN** the transaction's derived label and metrics reflect the new observation
+
+#### Scenario: Feedback failure is visible
+
+- **WHEN** the ledger rejects the feedback
+- **THEN** the drawer shows the error and keeps the current result
