@@ -150,10 +150,18 @@ export function computeMetrics(results: ScoredDecision[]): Metrics {
   };
 }
 
+/**
+ * Signed movement from `baseline` to `candidate`.
+ *
+ * Rate deltas are fractions (`candidate - baseline`); the compare screen renders
+ * them as percentage points.
+ */
 export function metricsDelta(candidate: Metrics, baseline: Metrics) {
   return {
     reviewRate: candidate.reviewRate - baseline.reviewRate,
     badApprovalRate: candidate.badApprovalRate - baseline.badApprovalRate,
+    falseRejectionRate: candidate.falseRejectionRate - baseline.falseRejectionRate,
+    denyRate: candidate.denyRate - baseline.denyRate,
     allowRate: candidate.allowRate - baseline.allowRate,
     reviewCostCents: candidate.reviewCostCents - baseline.reviewCostCents,
     reviewRelative: baseline.reviewRate === 0 ? 0 : candidate.reviewRate / baseline.reviewRate - 1,

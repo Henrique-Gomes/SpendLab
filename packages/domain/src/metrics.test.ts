@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { computeMetrics } from "./metrics";
+import { computeMetrics, metricsDelta } from "./metrics";
 import type { Decision } from "./evaluator";
-import type { ScoredRow } from "./metrics";
+import type { Metrics, ScoredRow } from "./metrics";
 
 function row(overrides: Partial<ScoredRow> = {}): ScoredRow {
   return {
@@ -38,6 +38,37 @@ function row(overrides: Partial<ScoredRow> = {}): ScoredRow {
     riskType: "none",
     riskScore: 0,
     riskOutcome: "clean",
+    ...overrides,
+  };
+}
+
+function metrics(overrides: Partial<Metrics> = {}): Metrics {
+  return {
+    total: 100,
+    labeled: 100,
+    unknown: 0,
+    coverage: 1,
+    allow: 30,
+    review: 60,
+    deny: 10,
+    allowRate: 0.3,
+    reviewRate: 0.6,
+    denyRate: 0.1,
+    badApprovals: 10,
+    badApprovalRate: 0.25,
+    badApprovalAmountCents: 10_000,
+    reviewCostCents: 74_000,
+    falseRejections: 5,
+    falseRejectionRate: 0.05,
+    unnecessaryReviews: 5,
+    unnecessaryReviewRate: 0.05,
+    reviewPrecision: 0.8,
+    riskCatchRate: 0.9,
+    spendCoverage: 0.4,
+    approvedAmountCents: 40_000,
+    totalAmountCents: 100_000,
+    byCategory: [],
+    topReasons: [],
     ...overrides,
   };
 }
@@ -186,5 +217,37 @@ describe("metrics", () => {
     expect(metrics.unnecessaryReviewRate).toBe(0);
     expect(metrics.reviewPrecision).toBe(0);
     expect(metrics.riskCatchRate).toBe(0);
+  });
+});
+
+describe("metricsDelta", () => {
+  it("is signed candidate minus baseline for every compare metric", () => {
+    const delta = metricsDelta(
+      metrics({
+        reviewRate: 0.62,
+        badApprovalRate: 0.2,
+        falseRejectionRate: 0.07,
+        denyRate: 0.12,
+        reviewCostCents: 78_000,
+      }),
+      metrics(),
+    );
+
+    expect(delta.reviewRate).toBeCloseTo(0.02, 10);
+    expect(delta.badApprovalRate).toBeCloseTo(-0.05, 10);
+    expect(delta.falseRejectionRate).toBeCloseTo(0.02, 10);
+    expect(delta.denyRate).toBeCloseTo(0.02, 10);
+    expect(delta.allowRate).toBeCloseTo(0, 10);
+    expect(delta.reviewCostCents).toBe(4_000);
+  });
+
+  it("keeps equal metrics at zero", () => {
+    const delta = metricsDelta(metrics(), metrics());
+
+    expect(delta.reviewRate).toBe(0);
+    expect(delta.badApprovalRate).toBe(0);
+    expect(delta.falseRejectionRate).toBe(0);
+    expect(delta.denyRate).toBe(0);
+    expect(delta.reviewCostCents).toBe(0);
   });
 });

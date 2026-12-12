@@ -4,6 +4,7 @@ import { comparePolicyVersions, getPolicy } from "@/lib/services";
 import type { Metrics } from "@spendlab/domain/metrics";
 import { dateOnly, money, percent } from "@/lib/format";
 import { VersionDiffTable } from "@/components/version-diff";
+import { MetricsDeltaPanel } from "@/components/metrics-delta-panel";
 import {
   PageHeader,
   StatusBadge,
@@ -111,6 +112,15 @@ export default async function ComparePage({
       <div className="grid gap-4 md:grid-cols-2">
         <MetricsColumn title="From" version={fromVersion.version} metrics={fromMetrics} />
         <MetricsColumn title="To" version={toVersion.version} metrics={toMetrics} />
+      </div>
+
+      <div className="mt-4">
+        <MetricsDeltaPanel
+          from={fromMetrics}
+          to={toMetrics}
+          fromVersion={fromVersion.version}
+          toVersion={toVersion.version}
+        />
       </div>
 
       <div className="mt-6">
