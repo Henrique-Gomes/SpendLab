@@ -221,7 +221,7 @@ The result SHALL echo `targetReviewReduction` for reporting. The enforced feasib
 
 ### Requirement: Accepting creates one draft
 
-Accepting a candidate SHALL post the candidate configuration plus a version name (1–80 characters) and an optional version description to the policy version endpoint and create exactly one draft version with that metadata. The default version name and description SHALL be explicit, and the operator SHALL be able to change them in the fixed-form editor by creating a new version. The stable policy name SHALL remain unchanged. Accepting SHALL NOT activate the draft, create a second version, or call an optimizer accept endpoint.
+Accepting SHALL post the candidate config, a version name (1–80), and an optional description, creating exactly one draft version with that metadata. Defaults SHALL be explicit; the editor SHALL allow a new version with different metadata. The stable policy name SHALL remain unchanged. Accepting SHALL NOT activate, create a second version, or call a separate accept endpoint.
 
 #### Scenario: Accept creates a draft
 

@@ -8,7 +8,7 @@ Lets a finance operator inspect versioned spending policies, save a draft from a
 
 ### Requirement: Policy versions are immutable
 
-Each policy version SHALL retain its version number, version name, version description, configuration, configuration hash, and optional stored metrics for the lifetime of the policy. Its status SHALL change only through activation. Editing a policy SHALL create a new version and SHALL NOT modify an existing version. The version name and description SHALL be metadata, not configuration, and SHALL be excluded from the configuration hash. The policy's stable name SHALL remain on the policy and SHALL NOT be copied or versioned.
+Each policy version SHALL retain its version number, name, description, config, config hash, and optional metrics for the policy's lifetime. Status SHALL change only through activation. Editing SHALL create a new version and SHALL NOT modify an existing one. Version metadata SHALL be excluded from the config hash; the stable policy name SHALL NOT be versioned.
 
 #### Scenario: Saving a change creates a new version
 
@@ -237,7 +237,7 @@ The compare screen SHALL report, for the `from` (baseline) and `to` versions, th
 
 ### Requirement: Policy version metadata is versioned
 
-Each `PolicyVersion` SHALL store a required version name and an optional version description alongside its configuration. The version name SHALL be 1–80 characters after trimming; the version description SHALL be at most 500 characters. They SHALL be returned with the version, shown on the version page and version history, and changed only by creating a new version. The `Policy` row SHALL retain its stable name and SHALL NOT store a policy description. The configuration hash SHALL exclude the version metadata.
+Each `PolicyVersion` SHALL store a required name (1–80 trimmed) and optional description (max 500) with its configuration. They SHALL be returned with the version, shown in the version page/history, and changed only by creating a new version. `Policy` SHALL keep its stable name and no description. The config hash SHALL exclude the version metadata.
 
 #### Scenario: Version metadata is created
 
@@ -261,7 +261,7 @@ Each `PolicyVersion` SHALL store a required version name and an optional version
 
 ### Requirement: Policy display combines the stable name and active version metadata
 
-The policy list, policy detail, and dashboard SHALL display the stable policy name together with the active version's version name and description. Activating a draft SHALL update the active version label/description but SHALL NOT change the policy name. Drafts and history entries SHALL display their own version metadata. The policy id SHALL remain the stable identity; no policy-level Rename action or `PATCH /api/policies/:id` endpoint SHALL exist, and the stable policy name is set at policy creation/seed.
+The policy list, detail, and dashboard SHALL show the stable policy name plus the active version's name/description. Activating a draft SHALL update the version metadata, not the policy name. History entries SHALL show their own metadata. The policy id SHALL remain the stable identity; no Rename action or `PATCH /api/policies/:id` SHALL exist; the stable name is set at creation/seed.
 
 #### Scenario: Stable policy name is shown with the active version
 
