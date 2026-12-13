@@ -100,15 +100,22 @@ function createFakeLedger(): FakeLedger {
         outcomeBatches.push(observations.length);
         const missing: string[] = [];
         const created: TransactionOutcomeRecord[] = [];
+        const storedIds = new Set(outcomeRows.map((row) => row.id));
         for (const observation of observations) {
           if (!rows.has(observation.transactionId)) {
             missing.push(observation.transactionId);
+            continue;
+          }
+          // The source table keys observations by id, so a stored id is
+          // skipped instead of appended twice.
+          if (storedIds.has(observation.id)) {
             continue;
           }
           const record: TransactionOutcomeRecord = {
             ...observation,
             createdAt: new Date("2026-01-02T03:04:05.000Z"),
           };
+          storedIds.add(record.id);
           outcomeRows.push(record);
           created.push(record);
         }
@@ -263,14 +270,19 @@ describe("deterministic ledger seed loader", () => {
         unknown: 0,
       });
 
-      // A second seed appends a second identical batch (outcomes are
-      // append-only; reset is the way back to one seeded set).
-      await seedLedger({
+      // A second seed appends nothing: the deterministic observation ids are
+      // already stored, so the store skips them and no event is republished.
+      // This is what makes restarting the Compose init against an existing
+      // ledger volume a no-op.
+      const second = await seedLedger({
         ingest: ledger.ingest,
         outcomes: ledger.outcomes,
         meta: ledger.meta,
       });
-      expect(ledger.outcomeRows).toHaveLength(2 * EXPECTED_OUTCOME_OBSERVATIONS);
+      expect(ledger.outcomeRows).toHaveLength(EXPECTED_OUTCOME_OBSERVATIONS);
+      expect(second.outcomes).toBe(0);
+      expect(second.outcomeEventsPublished).toBe(0);
+      expect(second.outcomeEventsFailed).toBe(0);
     },
     TIMEOUT_MS,
   );
@@ -289,6 +301,9 @@ describe("deterministic ledger seed loader", () => {
       expect(second.rejected).toBe(EXPECTED_TRANSACTIONS);
       expect(second.eventsPublished).toBe(0);
       expect(ledger.rows.size).toBe(EXPECTED_TRANSACTIONS);
+      expect(second.outcomes).toBe(0);
+      expect(second.outcomeEventsPublished).toBe(0);
+      expect(ledger.outcomeRows).toHaveLength(EXPECTED_OUTCOME_OBSERVATIONS);
       expect(second.fingerprint).toBe(REFERENCE_FINGERPRINT);
       expect(ledger.metaWrites).toHaveLength(2);
       expect(ledger.metaWrites[1]?.fingerprint).toBe(REFERENCE_FINGERPRINT);

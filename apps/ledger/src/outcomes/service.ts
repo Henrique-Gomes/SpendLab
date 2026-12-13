@@ -12,8 +12,8 @@
  * - `POST /transactions/:id/outcomes` appends one observation and lets the
  *   service generate its id;
  * - the deterministic seed appends a batch at a time with the ids the
- *   generator produced (`oe_<transactionId>`), so a reseed writes identical
- *   source rows and publishes one event per row.
+ *   generator produced (`oe_<transactionId>`), so a reseed converges on
+ *   identical source rows (stored ids are skipped, nothing is republished).
  *
  * The writer and the publisher are injected, so the route never sees Prisma or
  * the queue and the unit tests assert the ordering without a database.

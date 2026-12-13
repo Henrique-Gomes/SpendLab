@@ -71,8 +71,9 @@ export type NewTransactionOutcome = Omit<TransactionOutcomeRecord, "createdAt">;
  * One observation an append can take.
  *
  * The id is part of the observation because the deterministic seed owns it
- * (`oe_<transactionId>`), which is what makes a reseed produce identical source
- * rows; the feedback endpoint lets the store generate a UUID instead.
+ * (`oe_<transactionId>`), which is what makes a reseed converge on identical
+ * source rows (an id already stored is skipped); the feedback endpoint lets the
+ * store generate a UUID instead.
  */
 export type AppendableOutcome = NewTransactionOutcome;
 

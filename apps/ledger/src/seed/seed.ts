@@ -240,12 +240,14 @@ function toAppendable(outcome: SeedOutcome): AppendableOutcome {
 /**
  * Load the deterministic dataset into an empty (or partially seeded) ledger.
  *
- * Re-running against an already-seeded ledger is safe: committed ids come back
- * as row-level `rejected` duplicates, nothing is republished, and the ledger
- * fingerprint is unchanged. Outcomes are appended after the transactions, so a
- * second run appends a second identical batch of observations (outcomes are
- * append-only by contract; `POST /admin/reset` is the way back to one seeded
- * set, because it truncates the ledger — outcomes included — before reseeding).
+ * Re-running against an already-seeded ledger is safe: committed transaction
+ * ids come back as row-level `rejected` duplicates, and the deterministic
+ * observation ids (`oe_<transactionId>`) are skipped by the store because they
+ * are already present. Nothing is republished, and the ledger fingerprint is
+ * unchanged. A run that failed after writing some observations therefore
+ * recovers by appending only the missing ones; `POST /admin/reset` remains the
+ * way back to exactly one seeded set, because it truncates the ledger —
+ * outcomes included — before reseeding.
  */
 export async function seedLedger(deps: SeedLedgerDeps): Promise<SeedLedgerResult> {
   const { ingest, outcomes, meta, logger } = deps;

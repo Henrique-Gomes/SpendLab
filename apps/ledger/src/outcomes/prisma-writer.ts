@@ -12,7 +12,10 @@
  * `POST /transactions/:id/outcomes` cannot drift.
  *
  * Nothing is updated: outcomes are append-only, and a source row is never
- * rewritten.
+ * rewritten. An observation whose id is already stored is skipped rather than
+ * failing the batch, so re-running the deterministic seed against a seeded
+ * ledger converges to the same rows (the seed owns `oe_<transactionId>` ids)
+ * instead of tripping the primary key.
  *
  * The Prisma client is created lazily so the service still boots (and `/health`
  * reports the store down) without `LEDGER_DATABASE_URL`, and tests can point it
@@ -29,7 +32,7 @@ import type {
 
 /** What one batch append committed. */
 export interface AppendedOutcomes {
-  /** The committed rows, in input order. */
+  /** The rows this call inserted, in input order; stored ids are skipped. */
   created: TransactionOutcomeRecord[];
   /** Input transaction ids that do not exist; nothing was written for them. */
   missing: string[];
@@ -139,7 +142,14 @@ export function createPrismaOutcomeWriter(databaseUrl: string | undefined): Outc
           observedAt: outcome.observedAt,
           amountCents: outcome.amountCents,
         }));
-        const rows = await tx.transactionOutcome.createManyAndReturn({ data });
+        // `skipDuplicates` makes the deterministic reseed idempotent: the
+        // observation ids it reuses are the ones already stored. The endpoint
+        // generates a fresh UUID per append, so an observation is never
+        // silently dropped there.
+        const rows = await tx.transactionOutcome.createManyAndReturn({
+          data,
+          skipDuplicates: true,
+        });
 
         // `createManyAndReturn` does not promise the input order; the
         // observation ids make it deterministic again.
