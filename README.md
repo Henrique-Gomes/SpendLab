@@ -1,16 +1,111 @@
 # SpendLab
 
-Corporate spending policy manager: versioned policies, a deterministic simulator, and a guarded optimizer over seeded transaction history.
+SpendLab is a corporate spend-policy lab. It lets you simulate a policy configuration against transaction history, search for better configurations under explicit guardrails, and make spend-policy decisions from evidence instead of intuition. It runs as three deployables — a Next.js UI, a ledger service, and a simulator/optimizer service — over three Postgres stores and ClickHouse.
 
-Topology: three deployables — a Next.js UI (`apps/web`), a ledger service (`apps/ledger`), and a simulator/optimizer service (`apps/simopt`) — over three Postgres stores and the ClickHouse analytics store. Simulation and optimization are synchronous and stateless. Transaction ingestion is a fire-and-forget event stream: loss is accepted, duplicate deliveries collapse, and lag is visible. The diagrams for all of it — containers, deployment, components, ingestion, evaluation, simulation, optimizer, policy lifecycle, and the data model, plus the API inventory — are in [`docs/architecture.md`](docs/architecture.md).
+## The problem
 
-> **Status.** The split is implemented and archived: three deployables (`apps/web`, `apps/ledger`, `apps/simopt`), three Postgres stores plus ClickHouse, the multi-target Dockerfile, and the eight-service Compose stack. `scripts/e2e.ts` runs the golden path against the composed stack — health through the proxy (both event lanes), the orchestrated reset with its synchronous drain, the baseline replay and the seeded label distribution, the default optimizer, accept/compare/draft replay, the activation contract, Save and Activate, a manual transaction with its outcome feedback, and a final reset that restores the seeded baseline policy. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites.
->
-> **ClickHouse analytics store.** `openspec/changes/adopt-clickhouse-analytics` phases 1–3 are implemented and archived: Compose runs a `clickhouse` service (host `8123`, named volume, healthcheck), `init` bootstraps the `policy_feature_rows`, `transaction_outcomes`, and watermark tables idempotently, the ingestion consumer inserts feature rows and outcome-replica rows in ordered micro-batches, and simulation, optimization, evaluation, the data summary, and health all read ClickHouse with `FINAL`. The split's `db-analytics` Postgres service, schema, and named volume are **removed**; there is no Postgres analytics store, migration chain, or rollback path.
->
-> **Transaction outcomes.** `openspec/changes/transaction-outcomes` phases 1–5 are implemented (the change is not archived yet): `db-ledger.transaction_outcomes` is the append-only **source of truth** for outcome observations, `clickhouse.transaction_outcomes` is its **derived replica** fed by the `OutcomeObserved` v1 event, and `POST /transactions/:id/outcomes` is the feedback path behind the data screen's panel and the simulator drawer's **Record outcome** action. Feature rows carry **no label column**: each label is derived at read time from the replica plus the row's `occurredAt` (`bad` / `clean` / `unknown`, 90-day maturity, as-of label date) for metrics, coverage, simulation, evaluation, optimization, and the dashboard.
+Corporate spend policy is usually a static set of limits and rules, changed on intuition. Tighten it and reviewers drown while employees get blocked; loosen it and bad spend slips through. In practice, the feedback loop is a production incident: you learn whether a policy was too tight or too loose only after it has already affected employees and reviewers. SpendLab collapses that loop into one synchronous experiment: replay a year of spend against a candidate policy, show the decision mix, the review cost, and the observed bad-approval rate, then search the policy space under explicit guardrails.
 
-## Topology
+In my research, I did not find a spend-control product that offers this kind of simulation, let alone optimization. My impression is that most corporate spend policies are still based on intuition rather than tested against historical data, which makes this a promising product direction. I did not run an exhaustive market study, so I treat this as a working hypothesis rather than a proven market gap.
+
+## The approach
+
+A policy simulator is only useful if it is reproducible and honest. The same seed, policy, feature version, and analytics state must produce identical decisions. Trade-offs must be visible, and every decision must be explainable. Once those requirements were fixed, I built the rest of the system around them.
+
+My focus was on the simulator and the optimizer, since they are the core of the product. The spend-control system around them is intentionally a thin placeholder: I deliberately did not invest time in user management, authentication, permissions, or approval flows, because that system is not the product I am demonstrating. I needed a ledger as the source of truth, a queue to replicate transactions into the analytics store, and a UI with a stable contract to consume the simulator and optimizer.
+
+For the optimizer, I focused on the contract: one target, caps, a train/validation split, deterministic search, and a pure proposal. Conducting an in-depth optimization study in three days was not feasible, and it would have been pointless with synthetic data, so I prioritized defining a contract that future algorithms could satisfy. The current search is a coordinate hill climb. It is simple and can stop at a local optimum, but it produces coherent results, and the search sits behind a stable contract: the algorithm can be replaced later without changing the services or the response shape.
+
+The system has four components:
+
+- **Ledger** — the source of truth. It stores normalized transactions and master data, and publishes events per new transaction or new transaction outcomes to the queue for simopt to consume.
+- **Simopt** (a portmanteau of *simulator* and *optimizer*) — owns policy versions, replays them over transaction history, computes the decision mix (allow/review/deny), bad-approval and false-rejection rates, review cost, and label coverage, and runs the optimizer.
+- **Queue** — asynchronously carries new transactions and outcome-feedback events, so simopt can upsert them into its analytics store.
+- **UI** — Next.js and React; it talks to the services through same-origin HTTP routes.
+
+The services are isolated by ownership: no service reads another service's store, and the UI has no database access. The remaining coupling is HTTP and the versioned event envelope.
+
+The seeded dataset has 30,010 transactions. The baseline policy reviews 57.9% of them; the default optimizer run brings that to 20.4%, while bad approvals fall from 11.8% to 5.8% and the deny rate stays at 6.1%.
+
+## Key decisions
+
+I placed the simulator and optimizer in a separate service with its own stores because:
+
+- I did not want policy simulations to interfere with the transactional path.
+- I expected simulation and optimization to have a bursty load pattern rather than the gradual load of a transaction service, so they need their own scaling configuration.
+- Simulation and optimization are data-intensive and need a denormalized feature-row model optimized for columnar access and large scans, so a separate derived dataset was justified regardless.
+
+On the other hand, because the simulator and the optimizer share the same data model and load pattern, I kept both in the same service (simopt).
+
+Replication from the ledger to simopt is asynchronous and fire-and-forget. The analytics view can tolerate gaps in a way the ledger cannot, so an outbox, automatic retries, or a dead-letter queue would add complexity without protecting anything critical in that path. Simulation and optimization also stay synchronous: the response is the result, and at this dataset size a run lifecycle would add more machinery than value.
+
+All three deployables are written in TypeScript. Only the UI uses Next.js; the services use Fastify. A single language keeps the codebase approachable for both me and the coding agent.
+
+## Trade-offs
+
+- **Synchronous, stateless simulation and optimization.**
+  - Why: if the dataset outgrows a single request, the first question is whether the full history is really needed; capping the evaluated window may be enough. Only if it is not would I move to an asynchronous run lifecycle. Async is therefore a situational evolution, not a default.
+  - What it costs: a 19 MB response, client-side paging, and no run history or progress; this is not a 3M-row architecture.
+- **Three deployables, one owner per store, and no database access from the UI.**
+  - Why: each service has a clear owner and reason to change; the UI cannot reach a store; a service written in another language could replace one side behind the same contract later.
+  - What it costs: more moving parts, initialization ordering, HTTP hops, and two service logs instead of one stack trace.
+- **Fire-and-forget ingestion with accepted loss.**
+  - Why: intake must never wait on the analytics path, and small, visible gaps are acceptable for simulation and optimization.
+  - What it costs: a lost event leaves a permanent gap until a reset or a re-drain; lag is the only signal.
+- **ClickHouse for derived rows.**
+  - Why: the rows are scan-heavy and rebuildable from the event stream; a separate analytics store also keeps large scans away from the transactional databases.
+  - What it costs: a second storage engine and operational surface, and every analytics read pays for `FINAL` deduplication.
+- **Fixed-form policy with max-severity aggregation.**
+  - Why: order-independent, typed, diffable, explainable, and compatible with a bounded knob search.
+  - What it costs: less expressive than a condition builder; unusual policies require a schema change.
+- **Observed outcomes with a 90-day maturity window.**
+  - Why: real systems see delayed, incomplete outcomes, not a counterfactual oracle; a stored label such as `expectedAction` would hide provenance and maturity.
+  - What it costs: labels are unknown until maturity, and selection bias from reviewed rows is a stated assumption rather than a corrected one.
+- **Risk score is report-only.**
+  - Why: the score is an imperfect decision-time input, not the judge; a rule would change the fixed policy schema, the editor, the knob contract, and the documented demo numbers. Tight SLAs may also require policy evaluation and risk assessment to run in parallel rather than sequentially, so keeping the score report-only avoids coupling the evaluator to the risk engine's latency.
+  - What it costs: the score does not influence decisions or optimization in this build.
+- **One optimizer target plus caps, with a deterministic search and a train/validation split.**
+  - Why: one target keeps acceptance, sorting, feasibility, and the score explainable; caps encode the harms the target must not trade away; determinism makes the run reproducible.
+  - What it costs: the initial hill-climbing search can stop at a local optimum, and there is no Pareto front or weighted multi-objective search; the wall-clock and evaluation budgets can also truncate a run.
+
+## How I used AI tools
+
+I used Command Code as the primary implementation agent, with a workflow designed around one fact: an agent has no memory of yesterday's decisions unless the repository carries them. I set the product direction and the architecture, wrote and approved the contracts, reviewed each change, and ran the acceptance. The agent did most of the code, tests, and documentation inside those boundaries. The history shows the shape of it: 63 commits over three days, mostly implement/archive pairs.
+
+Every behavior change starts as an OpenSpec change with a proposal, design, spec delta, and task list. The agent works the tasks in order, verifies, and archives. The archived changes keep the rationale, so a later session can pick up a capability without re-deriving why it exists.
+
+The agents can use `npm run verify` (lint, unit tests, production build) plus the golden-path end-to-end run for validations; the seed fingerprint and the documented rates acted as regression tests against behavior drift. The specs and `AGENTS.md` also carry the hard non-goals — no outbox, no run model, no snapshots, no generic rule builder — which helped keep the agent from reintroducing deleted machinery.
+
+One change at a time: topology first, then the storage engine, then smaller product changes. Each landed with its own verification before the next began.
+
+## What I'd do next
+
+- **Deepen the product.**
+  - Scenario comparison.
+  - Scheduled re-optimization with drift detection.
+  - Policy scoping by department, merchant, or employee group (a high-priority gap; today the policy is org-wide).
+- **Adapt to real data.**
+  - Feature availability will differ by organization, so the policy schema and feature pipeline need to handle missing or differently sourced inputs.
+- **Production readiness** (once real usage data is available).
+  - **Identity and tenancy** Tenant isolation and authentication/authorization if the API ever becomes public.
+  - **Release engineering.** CI gates, reproducible signed images, staging environment, secrets management, versioned migrations, and a tested rollback for both application and schema changes.
+  - **Observability and SLOs.** Define targets for ingest freshness and lag, simulation p95 latency, optimizer completion, and label coverage; trace requests across web, ledger, and simopt; alert on lag, lost events, failed drains, and stale analytics; keep runbooks for the on-call path.
+  - **Reliability and scale.** Load-test realistic concurrency, scale the consumer with backpressure, size ClickHouse from measured scans, move decision paging or results server-side, isolate optimizer work if it competes with simulations, and verify graceful degradation when analytics is stale.
+  - **Data lifecycle and disaster recovery.** Define RPO/RTO, rehearse backup and restore for Postgres and ClickHouse, and prove that the analytics store can be rebuilt from the event stream.
+  - **Security and compliance.** Threat model, PII and retention policy, encryption in transit and at rest, least-privilege database roles, dependency and image scanning, audit-log retention, and a compliance review before handling real employee data.
+  - **Rollout.** Start in shadow mode (compute decisions without enforcing them) with one design-partner tenant, canary policy activations, a kill switch, and a rollback path that restores the previous active policy in one transaction.
+
+---
+
+## Technical reference
+
+The rest of this README is the technical reference: topology, ingestion, data and API contracts, the optimizer, how to run it, and the demo flow.
+
+### Status
+
+The implementation is complete and every planned change is archived under `openspec/changes/archive/`: the split into three deployables, the ClickHouse analytics store, and transaction outcomes. The runtime is `web` + `ledger` + `simopt` over `db-ledger`, `db-queue` (transport only), `db-control`, and ClickHouse. `apps/web` is UI-only: no Prisma dependency, no `app/api/**` route handlers, and no seed or backend logic — every read goes to the services over HTTP and every client `/api/*` call is proxied by the rewrites. `scripts/e2e.ts` runs the golden path against the running stack — health through the proxy (both event lanes), the orchestrated reset with its synchronous drain, the baseline replay and the seeded label distribution, the default optimizer, accept/compare/draft replay, the activation contract, Save and Activate, a manual transaction with its outcome feedback, and a final reset that restores the seeded baseline policy. `npm run verify` (lint, unit tests, production build) and `npm run e2e` are the acceptance gates.
+
+### Topology
 
 | Deployable | Role | Stores / ports |
 | --- | --- | --- |
@@ -26,7 +121,7 @@ Packages and schemas:
 - `packages/domain` and `packages/optimizer` receive the pure code unchanged; npm workspaces connect the packages to the apps.
 - `prisma/ledger` and `prisma/control` hold the runtime schemas and migration chains. `db-queue` is managed by pg-boss, not Prisma; ClickHouse's schema is created by `npm run clickhouse:bootstrap`, not Prisma.
 
-## Ingestion
+### Ingestion
 
 Two event lanes, one pattern. The ledger commits, then publishes; simopt consumes, then reports a watermark and a lag per lane.
 
@@ -38,7 +133,7 @@ Two event lanes, one pattern. The ledger commits, then publishes; simopt consume
 - `POST /admin/drain` processes everything currently queued in both lanes and returns the processed counts and both lags: a deterministic readiness seam, not a job lifecycle. There is no run id, progress endpoint, status URL, or cancel.
 - Reset is orchestrated across the two services: purge both queues, truncate the ClickHouse feature rows, the outcome replica, and both watermarks, delete every non-baseline policy version and restore `pv_baseline`, truncate and reseed the ledger (transactions and outcomes), republish both event streams, and drain them synchronously.
 
-## Outcome feedback
+### Outcome feedback
 
 Outcomes are observations, not label columns. The data screen's **Outcome feedback** panel and the simulator decision drawer's **Record outcome** action both post one observation to `POST /ledger/transactions/:id/outcomes` (the ledger's `POST /transactions/:id/outcomes` through the rewrite):
 
@@ -48,7 +143,7 @@ Outcomes are observations, not label columns. The data screen's **Outcome feedba
 - **Derived label.** The read path joins the replica to the feature row by `transactionId` and derives `bad`/`clean`/`unknown` at the label date, with the 90-day maturity window, `riskType`, `outcomeSource`, and `labelMaturedAt`. The evaluator never reads it.
 - **Demo surfaces.** The panel shows the source/replica counts, the outcome lag, and the derived coverage; the drawer action keeps the current simulation result and asks the operator to re-run once the replica catches up. Neither surface evaluates a policy, updates a feature row, or invents a label before the replica holds the observation.
 
-## Manual transaction builder
+### Manual transaction builder
 
 The data screen (`/data`) can send one real transaction through the live pipeline
 without reseeding. It is the operator's way to exercise ledger → pg-boss → consumer
@@ -86,7 +181,7 @@ without reseeding. It is the operator's way to exercise ledger → pg-boss → c
   row, and its observations go with the rest of the sandbox state. There is no
   separate delete endpoint.
 
-## Run
+### Run
 
 Docker (three Postgres stores + the ClickHouse analytics store, one-shot migrations + bootstrap + seed + drain + baseline, then the three deployables):
 
@@ -148,7 +243,7 @@ must be running before `init` finishes, because `init` calls simopt's `POST /adm
 against the stores (answering 503 until the migrations land) and are healthy before `web` is allowed
 to start.
 
-## ClickHouse analytics store
+### ClickHouse analytics store
 
 The analytics store is ClickHouse: the consumer writes it and every read (simulation, optimization,
 evaluation, the data summary, health) goes through it. `db-analytics` Postgres is gone from the
@@ -174,7 +269,7 @@ export CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_DATABASE=spendlab \
 npm run clickhouse:bootstrap   # safe to run any number of times
 ```
 
-## Demo flow
+### Demo flow
 
 1. Dashboard: baseline review rate, bad approvals, review cost, dataset and pipeline state.
 2. Simulator: run the active policy over the analytics feature rows; open any decision to see its checks.
@@ -188,9 +283,9 @@ npm run clickhouse:bootstrap   # safe to run any number of times
 10. Activate the draft — or save and activate from the version editor in one confirmed step; the dashboard and simulator default to the new active version.
 11. Reset: counts, analytics rows (feature rows and the outcome replica), the fingerprint, both watermarks and lags, the manual transaction with its observations, and the active `pv_baseline` policy return to the seeded baseline.
 
-Current seed: 30,010 transactions, 107 employees, 207 merchants, 57.9% baseline review rate, 11.8% bad approvals. The optimizer's default 3-knob run — target manual approvals, measure rate — reaches 20.4% review with lower bad approvals and an unchanged deny rate.
+Current seed: 30,010 transactions, 107 employees, 207 merchants.
 
-## Labels and the risk score
+### Labels and the risk score
 
 Transactions are not judged against a stored oracle, and no label is stored on a feature row. Each
 label is **derived at read time** from the transaction's append-only observations and the label date:
@@ -223,11 +318,11 @@ references it, and per-band calibration on the dashboard and data screen is diag
 Labels never enter `PolicyContext` or the evaluator: recording an outcome does not change a decision,
 only the metrics, the coverage, and the optimizer's inputs.
 
-## Stack
+### Stack
 
 Next.js 16.5 · React 19 · TypeScript · Fastify · Prisma 6 · Postgres 16 (three stores) · ClickHouse (analytics store) · pg-boss · Tailwind 4 · Vitest · npm workspaces · Docker Compose.
 
-## Data
+### Data
 
 Store ownership:
 
@@ -252,7 +347,7 @@ ClickHouse once the consumer applies it. It has no observation yet, so its deriv
 Recording an outcome for it appends to `transaction_outcomes` in both stores; a reset removes the
 transaction, the feature row, and the observations.
 
-## API
+### API
 
 The paths and payloads of the pre-split API are unchanged except for version metadata and the outcome feedback endpoint: `POST /api/policies/:id/versions` now takes the required version `name` and optional `description`, the policy-level rename (`PATCH /api/policies/:id`) was removed, `POST /api/policies/:id/versions/activate` is the editor's Save and Activate action — the same payload with a different control transaction; the draft path and existing-draft activation are unchanged — and `POST /transactions/:id/outcomes` is the ledger's append-only feedback write behind the web's `/ledger/transactions/:id/outcomes`. Simopt serves the product API behind the Next rewrites.
 
@@ -299,7 +394,7 @@ Label fields in responses:
 - Compact decisions and the evaluation detail carry the **derived** `riskOutcome`, `riskType`, `outcomeSource`, `labelMaturedAt`, plus the risk-engine score (`riskScore`, `riskEngineVersion`, `riskScoreAsOf`). `expectedAction` is no longer returned.
 - Simulation and optimizer responses report `labelAsOf`, labeled rows, unknown rows, coverage, both watermarks (`ingest`, `outcomeIngest`), and both lags (`lag`, `outcomeLag`); the data summary and health endpoint report the same metadata, and a `400`/`404` from the feedback endpoint stores nothing.
 
-## Optimizer contract
+### Optimizer contract
 
 - One selectable target per run: manual approvals (`review_rate`, default), bad approvals
   (`bad_approvals`), denials (`deny_rate`), or review cost (`review_cost`). Bad approvals are
@@ -326,7 +421,7 @@ Label fields in responses:
 - Accepting creates exactly one draft; activation is a separate explicit step; no `Run` record.
 - Hard wall-clock budget; no retries, no background job.
 
-## Commands
+### Commands
 
 Root commands (from the repository root; they cover every workspace):
 
@@ -368,10 +463,10 @@ migrations, no `prisma.seed` config, and no `db:push`: each schema lives under `
 applied by `npm run clickhouse:bootstrap`, and the web app has neither a Prisma dependency nor a
 route handler of its own.
 
-## Docs
+### Docs
 
 - `openspec/specs/` — current behavior contract; start here.
-- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` is archived under `openspec/changes/archive/`, and `transaction-outcomes` is in flight (phases 1–5 implemented, not archived).
+- `openspec/changes/` — planned changes and archived baselines; `adopt-clickhouse-analytics` and `transaction-outcomes` are archived under `openspec/changes/archive/`.
 - [`docs/architecture.md`](docs/architecture.md) — current diagrams (containers, deployment, components, ingestion, evaluation, simulation, optimizer, lifecycle, data model) and the API inventory; explanatory, not a contract.
 - `docs/demo.md` — current demo script.
 - `docs/labels.md` — outcome labels, the risk-engine score, and their assumptions.
@@ -379,6 +474,6 @@ route handler of its own.
 - `docs/research/` — historical research; not authoritative.
 - `AGENTS.md` — operating rules for future changes.
 
-## Non-goals
+### Non-goals
 
 Auth, approval inbox, card-network/virtual cards/PO matching, multi-tenancy, outbox, retries, DLQ, snapshots, Redis, Kafka/RabbitMQ, an aggregate cube, 3M scale, mobile. ClickHouse is the analytics store, not a general-purpose store: policies stay in `db-control` and transactions in `db-ledger`. Ingestion events are not a run lifecycle: no run record, progress, or cancel.
